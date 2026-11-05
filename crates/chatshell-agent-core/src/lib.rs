@@ -14,6 +14,7 @@ pub mod history;
 pub mod image_fit;
 pub mod judgment;
 pub mod mcp;
+pub mod mxc_launch;
 pub mod net_policy;
 pub mod office;
 pub mod openai_compat;
