@@ -296,28 +296,35 @@ fn build_messages(
         .find(|message| message.role == MessageRole::System)
         .map(|message| message.content.clone());
 
-    // The last non-system message is the prompt; everything else (except the
-    // system message) becomes history. This supports both the normal path
-    // (last message is the user's input) and the client-side tool path (last
-    // message is a tool result).
-    let last_prompt_index = messages
-        .iter()
-        .rposition(|message| message.role != MessageRole::System)
-        .ok_or(AgentError::MissingUserMessage)?;
-
-    let mut history = Vec::new();
-    for (index, message) in messages.iter().enumerate() {
-        if message.role == MessageRole::System || index == last_prompt_index {
+    // Consecutive tool-role messages answer one assistant turn, so they merge
+    // into a single rig message holding every tool result - the shape rig's
+    // own multi-turn loop produces. Kept apart, each result converts on its
+    // own, and anything a wire moves out of a result (tool-result images
+    // become user content on Chat Completions) lands between the results:
+    // strict endpoints (MiniMax, DeepSeek) reject an assistant `tool_calls`
+    // message not followed by all of its tool messages.
+    let mut converted: Vec<Message> = Vec::new();
+    let mut previous_was_tool = false;
+    for message in messages {
+        if message.role == MessageRole::System {
             continue;
         }
-        history.push(to_rig_message(message));
+        let is_tool = message.role == MessageRole::Tool;
+        let rig_message = to_rig_message(message);
+        match (previous_was_tool && is_tool, converted.last_mut(), rig_message) {
+            (true, Some(Message::User { content: group }), Message::User { content }) => {
+                group.extend(content);
+            }
+            (_, _, rig_message) => converted.push(rig_message),
+        }
+        previous_was_tool = is_tool;
     }
 
-    Ok((
-        to_rig_message(&messages[last_prompt_index]),
-        history,
-        system_prompt,
-    ))
+    // The last message is the prompt; everything before it becomes history.
+    // This supports both the normal path (last message is the user's input)
+    // and the client-side tool path (last message holds the tool results).
+    let prompt = converted.pop().ok_or(AgentError::MissingUserMessage)?;
+    Ok((prompt, converted, system_prompt))
 }
 
 fn to_rig_message(message: &ChatMessage) -> Message {
