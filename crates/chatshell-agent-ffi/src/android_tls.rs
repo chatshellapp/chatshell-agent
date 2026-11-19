@@ -8,10 +8,9 @@
 use jni::objects::{JClass, JObject};
 use jni::sys::jboolean;
 use jni::{Env, EnvUnowned};
-
-/// JNI entry point: `com.chatshell.app.ffi.AgentFfi.androidInit(context: Context): Boolean`.
+/// JNI entry point: `app.chatshell.android.ffi.AgentFfi.androidInit(context: Context): Boolean`.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_chatshell_app_ffi_AgentFfi_androidInit<'local>(
+pub extern "system" fn Java_app_chatshell_android_ffi_AgentFfi_androidInit<'local>(
     mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     context: JObject<'local>,
