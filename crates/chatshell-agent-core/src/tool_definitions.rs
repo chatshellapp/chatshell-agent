@@ -24,6 +24,7 @@ pub fn web_search_definition() -> ClientToolDefinition {
         name: "web_search".to_string(),
         description: "Search the web for information using a search engine. \
             Returns a list of relevant search results with titles, URLs, and snippets. \
+            If the provider fails or returns nothing, the other providers are tried. \
             Use this when you need to find current information, facts, or references from the web."
             .to_string(),
         parameters_json: serde_json::json!({
@@ -40,7 +41,7 @@ pub fn web_search_definition() -> ClientToolDefinition {
                 "provider": {
                     "type": "string",
                     "enum": ["duckduckgo", "yahoo", "bing"],
-                    "description": "Search provider to use (default: duckduckgo)"
+                    "description": "Search provider to use (defaults to the user's configured engine)"
                 }
             },
             "required": ["query"]
