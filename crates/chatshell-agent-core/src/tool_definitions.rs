@@ -39,7 +39,7 @@ pub fn web_search_definition() -> ClientToolDefinition {
                 },
                 "provider": {
                     "type": "string",
-                    "enum": ["duckduckgo", "yahoo", "baidu"],
+                    "enum": ["duckduckgo", "yahoo", "bing"],
                     "description": "Search provider to use (default: duckduckgo)"
                 }
             },

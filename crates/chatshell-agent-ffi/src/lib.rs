@@ -954,42 +954,13 @@ pub fn resolve_duckduckgo_redirect_url(href: String) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Web search - Brave API (async) + Yahoo/Baidu parsing (sync, pure functions).
+// Web search - Yahoo/Bing parsing (sync, pure functions).
 // ---------------------------------------------------------------------------
-
-/// Search via the Brave Search API. Requires an API key.
-#[uniffi::export]
-pub async fn search_brave(
-    query: String,
-    api_key: String,
-    max_results: u64,
-) -> Result<Vec<SearchResult>, AgentError> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    RUNTIME.spawn(async move {
-        let result = core::web_search::search_brave(&query, &api_key, max_results as usize).await;
-        let _ = tx.send(result);
-    });
-    rx.await
-        .map_err(|e| AgentError::Provider {
-            message: e.to_string(),
-        })?
-        .map_err(|e| AgentError::Provider { message: e })
-        .map(|results| results.into_iter().map(Into::into).collect())
-}
 
 /// Parse Yahoo HTML search results. Pure function - caller fetches the HTML.
 #[uniffi::export]
 pub fn parse_yahoo_results(html: String, max: u64) -> Vec<SearchResult> {
     core::web_search::parse_yahoo_results(&html, max as usize)
-        .into_iter()
-        .map(Into::into)
-        .collect()
-}
-
-/// Parse Baidu HTML search results. Pure function - caller fetches the HTML.
-#[uniffi::export]
-pub fn parse_baidu_results(html: String, max: u64) -> Vec<SearchResult> {
-    core::web_search::parse_baidu_results(&html, max as usize)
         .into_iter()
         .map(Into::into)
         .collect()
