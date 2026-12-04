@@ -15,7 +15,7 @@ chatshell-agent-core = { path = "../chatshell-agent-core" }
 # MIT-licensed (Microsoft). Model types compile on every platform, so the
 # policy translation is unit-tested off Windows; the native runner and the
 # PSEC probe are Windows-only.
-mxc-sdk = { git = "https://github.com/microsoft/mxc", rev = "b21120168d70befe12356411423266bfef168446" }
+mxc-sdk = { git = "https://github.com/microsoft/mxc", rev = "cfc27d9e7e627ba1ed7d978e9727cac7023a4f36" }
 
 [target.'cfg(windows)'.dependencies]
 flatbuffers = "25"

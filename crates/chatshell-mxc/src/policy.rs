@@ -14,7 +14,7 @@ use anyhow::{Result, bail, ensure};
 use chatshell_agent_core::mxc_launch::MxcLaunch;
 use mxc_sdk::mxc_common::cmdline::{CommandLineContext, cmdline_from_argv_for_context};
 use mxc_sdk::mxc_common::models::{
-    BaseProcessUiConfig, ContainerPolicy, ExecutionRequest, FallbackPolicy, NetworkAction,
+    BaseProcessUiConfig, ContainerPolicy, ExecutionRequest, NetworkAction,
     NetworkCidr, NetworkEgressPolicy, NetworkIngressPolicy, NetworkPeer, NetworkRule, UiPolicy,
 };
 use std::collections::BTreeSet;
@@ -117,10 +117,6 @@ pub fn build_request(launch: &MxcLaunch, env: Vec<String>, host: &Host<'_>) -> R
             readwrite_paths: unicode_all(&writable)?,
             readonly_paths: unicode_all(&read_only)?,
             denied_paths: unicode_all(&denied)?,
-            // Never fall back to editing host ACLs.
-            fallback: FallbackPolicy {
-                allow_dacl_mutation: false,
-            },
             network_egress: Some(egress),
             network_ingress: Some(NetworkIngressPolicy {
                 default: NetworkAction::Deny,
@@ -201,7 +197,6 @@ mod tests {
         assert_eq!(policy.readwrite_paths, vec!["/scratch", "/work"]);
         assert_eq!(policy.readonly_paths, vec!["/", "/work/.git/hooks"]);
         assert_eq!(policy.denied_paths, vec!["/work/.env"]);
-        assert!(!policy.fallback.allow_dacl_mutation);
         assert_eq!(request.working_directory, "/work");
         assert_eq!(request.script_code, "bash --noprofile");
         assert_eq!(request.env.as_ref().unwrap().len(), 3);

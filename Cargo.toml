@@ -2,6 +2,7 @@
 members = [
     "crates/chatshell-agent-core",
     "crates/chatshell-agent-ffi",
+    "crates/chatshell-mxc",
 ]
 resolver = "2"
 

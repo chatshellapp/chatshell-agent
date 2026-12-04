@@ -8,9 +8,9 @@
 //! own stdio, so the bash stdin/stdout protocol passes straight through.
 //!
 //! Only PSEC (`BaseContainerRunner`) is used: never MXC's AppContainer
-//! dispatcher, ACL edits (`allow_dacl_mutation = false`), sandbox users, or
-//! elevation. [`is_available`] is a runtime create/close probe, not a build
-//! number check.
+//! dispatcher, ACL edits (native PSEC never mutates host ACLs), sandbox
+//! users, or elevation. [`is_available`] is a runtime create/close probe,
+//! not a build number check.
 
 pub mod policy;
 #[cfg(windows)]
