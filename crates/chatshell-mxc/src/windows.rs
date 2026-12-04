@@ -121,7 +121,8 @@ fn local_read_roots(cwd: &Path) -> Result<Vec<PathBuf>> {
         .map(|index| PathBuf::from(format!("{}:\\", (b'A' + index) as char)))
         .filter(|root| {
             let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
-            unsafe { GetDriveTypeW(wide.as_ptr()) } != DRIVE_REMOTE
+            let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
+            drive_type != DRIVE_REMOTE
         })
         .collect();
     if let Some(cwd_root) = cwd.ancestors().last()
