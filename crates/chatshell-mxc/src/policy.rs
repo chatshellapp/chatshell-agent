@@ -14,8 +14,8 @@ use anyhow::{Result, bail, ensure};
 use chatshell_agent_core::mxc_launch::MxcLaunch;
 use mxc_sdk::mxc_common::cmdline::{CommandLineContext, cmdline_from_argv_for_context};
 use mxc_sdk::mxc_common::models::{
-    BaseProcessUiConfig, ContainerPolicy, ExecutionRequest, NetworkAction,
-    NetworkCidr, NetworkEgressPolicy, NetworkIngressPolicy, NetworkPeer, NetworkRule, UiPolicy,
+    BaseProcessUiConfig, ContainerPolicy, ExecutionRequest, NetworkAction, NetworkCidr,
+    NetworkEgressPolicy, NetworkIngressPolicy, NetworkPeer, NetworkRule, UiPolicy,
 };
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -36,9 +36,16 @@ pub struct Host<'a> {
 
 /// Build the native request. `env` is the command's environment as
 /// `KEY=VALUE` entries (transport variables already removed).
-pub fn build_request(launch: &MxcLaunch, env: Vec<String>, host: &Host<'_>) -> Result<ExecutionRequest> {
+pub fn build_request(
+    launch: &MxcLaunch,
+    env: Vec<String>,
+    host: &Host<'_>,
+) -> Result<ExecutionRequest> {
     ensure!(!launch.command.is_empty(), "sandbox command is empty");
-    ensure!(launch.cwd.is_absolute(), "sandbox working directory must be absolute");
+    ensure!(
+        launch.cwd.is_absolute(),
+        "sandbox working directory must be absolute"
+    );
     for required in REQUIRED_ENV {
         let present = env.iter().any(|entry| {
             entry
@@ -255,7 +262,17 @@ mod tests {
         let mut odd = launch(false);
         odd.denied.push(PathBuf::from("/scratch"));
         let request = build(&odd, &no_aliases);
-        assert!(!request.policy.readwrite_paths.contains(&"/scratch".to_string()));
-        assert!(request.policy.denied_paths.contains(&"/scratch".to_string()));
+        assert!(
+            !request
+                .policy
+                .readwrite_paths
+                .contains(&"/scratch".to_string())
+        );
+        assert!(
+            request
+                .policy
+                .denied_paths
+                .contains(&"/scratch".to_string())
+        );
     }
 }

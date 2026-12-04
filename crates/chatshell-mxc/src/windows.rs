@@ -61,9 +61,15 @@ fn psec_probe() -> bool {
     let spec = spec.pack(&mut builder);
     finish_process_security_environment_buffer(&mut builder, spec);
     ProcessSecurityEnvironmentApi::load()
-        .and_then(|api| api.create(builder.finished_data(), PROCESS_SECURITY_ENVIRONMENT_FLAG_NONE))
+        .and_then(|api| {
+            api.create(
+                builder.finished_data(),
+                PROCESS_SECURITY_ENVIRONMENT_FLAG_NONE,
+            )
+        })
         .and_then(|environment| {
-            let startup = SecurityEnvironmentStartupInfo::new(Default::default(), environment.raw(), &[]);
+            let startup =
+                SecurityEnvironmentStartupInfo::new(Default::default(), environment.raw(), &[]);
             environment.close();
             startup.map(drop)
         })
@@ -73,7 +79,10 @@ fn psec_probe() -> bool {
 /// Helper body: decode the request from the environment, build the native
 /// policy, run the command with inherited stdio, and return its exit code.
 pub(crate) fn run() -> Result<i32> {
-    ensure!(is_available(), "the Windows process security environment is unavailable");
+    ensure!(
+        is_available(),
+        "the Windows process security environment is unavailable"
+    );
     let mut env = std::env::vars_os()
         .map(|(key, value)| {
             let key = key
@@ -144,14 +153,18 @@ fn hardlink_names(path: &Path) -> Vec<PathBuf> {
     let mut buffer = vec![0u16; 32_768];
     let mut names = Vec::new();
     let mut length = buffer.len() as u32;
-    let handle: HANDLE = unsafe { FindFirstFileNameW(wide.as_ptr(), 0, &mut length, buffer.as_mut_ptr()) };
+    let handle: HANDLE =
+        unsafe { FindFirstFileNameW(wide.as_ptr(), 0, &mut length, buffer.as_mut_ptr()) };
     if handle == INVALID_HANDLE_VALUE {
         let _ = unsafe { GetLastError() };
         return names;
     }
     loop {
         // Names are volume-relative (`\dir\file`) and NUL-terminated.
-        let end = buffer.iter().position(|&c| c == 0).unwrap_or(length as usize);
+        let end = buffer
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(length as usize);
         let relative = OsString::from_wide(&buffer[..end]);
         let relative = relative.to_string_lossy();
         names.push(volume.join(relative.trim_start_matches('\\')));
