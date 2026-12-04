@@ -1,0 +1,341 @@
+//! End-to-end smoke tests for the MXC helper on a PSEC-capable Windows host.
+//!
+//! Each test starts the real `chatshell-mxc-helper` binary with a launch
+//! request built by `chatshell_agent_core::sandbox::mxc_launch` (the
+//! canonical profile, exactly what the bash tool would send) and checks the
+//! profile from the outside. The workload is one PowerShell script, so no
+//! other shell is needed.
+//!
+//! Opt-in, and they need PSEC: on any other host each test fails instead of
+//! skipping, so a green run means the sandbox really ran:
+//!
+//! ```text
+//! cargo test -p chatshell-mxc --test windows_smoke -- --ignored --test-threads=1
+//! ```
+
+#![cfg(windows)]
+
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::Duration;
+
+use chatshell_agent_core::mxc_launch::{self, MxcLaunch};
+use chatshell_agent_core::process_api::SpawnSpec;
+use chatshell_agent_core::sandbox::{SandboxPolicy, mxc_launch};
+use chatshell_mxc::MXC_HELPER_FLAG;
+
+const HELPER: &str = env!("CARGO_BIN_EXE_chatshell-mxc-helper");
+const POWERSHELL: &str = "powershell.exe";
+
+/// The workload script ran and its operation succeeded.
+const DONE: i32 = 0;
+/// The workload script caught a refusal (an access denial or a failed
+/// connection).
+const REFUSED: i32 = 3;
+/// The helper's own exit code when the sandbox could not start.
+const NOT_SANDBOXED: i32 = 126;
+
+/// Scripts the workload runs. Paths arrive in `SMOKE_*` variables.
+const WRITE: &str =
+    "try { [IO.File]::WriteAllText($env:SMOKE_TARGET, 'hi') } catch { exit 3 }; exit 0";
+const READ: &str =
+    "try { [void][IO.File]::ReadAllText($env:SMOKE_SOURCE) } catch { exit 3 }; exit 0";
+const FETCH: &str = "try { [void](Invoke-WebRequest -UseBasicParsing -Uri 'https://example.com' -TimeoutSec 20) } catch { exit 3 }; exit 0";
+const CONNECT: &str = "try { $client = [Net.Sockets.TcpClient]::new('127.0.0.1', [int]$env:SMOKE_PORT); $client.Close() } catch { exit 3 }; exit 0";
+// The background process gets its own redirected handles, so it holds no
+// handle of the helper's stdio and cannot keep the test's pipes open.
+const SPAWN: &str = "$info = [Diagnostics.ProcessStartInfo]::new('cmd.exe', '/C ping -n 6000 127.0.0.1 > NUL'); \
+                    $info.UseShellExecute = $false; $info.CreateNoWindow = $true; \
+                    $info.RedirectStandardInput = $true; $info.RedirectStandardOutput = $true; \
+                    $info.RedirectStandardError = $true; \
+                    $child = [Diagnostics.Process]::Start($info); \
+                    [IO.File]::WriteAllText($env:SMOKE_TARGET, [string]$child.Id); exit 0";
+
+/// A workspace (the only writable root) and an outside directory, both
+/// temporary and spelled in long form (what the sandbox sees). The workspace
+/// holds the workload script, a blocked `.env` with a hard-link alias of it,
+/// and a `.git/hooks` directory, so the launch snapshot covers them.
+struct Fixture {
+    workspace: tempfile::TempDir,
+    outside: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new(script: &str) -> Self {
+        let fixture = Self {
+            workspace: tempfile::tempdir().unwrap(),
+            outside: tempfile::tempdir().unwrap(),
+        };
+        let root = fixture.workspace();
+        std::fs::write(root.join("smoke.ps1"), script).unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+        std::fs::hard_link(root.join(".env"), root.join("alias.txt")).unwrap();
+        std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
+        std::fs::write(fixture.outside().join("note.txt"), "outside").unwrap();
+        fixture
+    }
+
+    fn workspace(&self) -> PathBuf {
+        long_form(self.workspace.path())
+    }
+
+    fn outside(&self) -> PathBuf {
+        long_form(self.outside.path())
+    }
+
+    /// The launch request for the workload under the canonical profile.
+    fn launch(&self, allow_network: bool) -> MxcLaunch {
+        let root = self.workspace();
+        let mut spec = SpawnSpec::new(POWERSHELL, &root);
+        spec.args = vec![
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-ExecutionPolicy".into(),
+            "Bypass".into(),
+            "-File".into(),
+            root.join("smoke.ps1").display().to_string(),
+        ];
+        mxc_launch(
+            &SandboxPolicy {
+                writable_roots: vec![root],
+                allow_network,
+                home: None,
+                private_dirs: Vec::new(),
+                private_exceptions: Vec::new(),
+                temp_scratch: None,
+            },
+            &spec,
+        )
+        .unwrap()
+    }
+}
+
+/// The resolved, non-verbatim spelling of `path`, as the sandbox builder
+/// passes its roots.
+fn long_form(path: &Path) -> PathBuf {
+    let resolved = path.canonicalize().unwrap();
+    match resolved
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+    {
+        Some(plain) => PathBuf::from(plain),
+        None => resolved,
+    }
+}
+
+/// Run `launch` through the helper. `extra_env` reaches the workload;
+/// `without` names variables removed from the inherited environment first.
+fn run(launch: &MxcLaunch, extra_env: &[(&str, String)], without: &[&str]) -> Output {
+    let mut env: Vec<(String, String)> = std::env::vars()
+        .filter(|(key, _)| !without.iter().any(|name| key.eq_ignore_ascii_case(name)))
+        .collect();
+    env.extend(
+        extra_env
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone())),
+    );
+    mxc_launch::encode(launch, &mut env).unwrap();
+    Command::new(HELPER)
+        .arg(MXC_HELPER_FLAG)
+        .env_clear()
+        .envs(env)
+        .output()
+        .expect("the helper binary must start")
+}
+
+fn code(output: &Output) -> i32 {
+    output.status.code().unwrap_or(-1)
+}
+
+fn report(output: &Output) -> String {
+    format!(
+        "exit {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        code(output),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// Fail, naming the Windows build, when this host cannot create a PSEC.
+fn require_psec() {
+    assert!(
+        chatshell_mxc::is_available(),
+        "this host cannot create a process security environment: {}",
+        windows_version()
+    );
+}
+
+fn windows_version() -> String {
+    match Command::new("cmd.exe").args(["/C", "ver"]).output() {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// Whether `tasklist` lists a process with this PID.
+fn process_alive(pid: &str) -> bool {
+    let output = Command::new("tasklist.exe")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .expect("tasklist must start");
+    let listed = format!("\"{pid}\"");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.split(',').nth(1) == Some(listed.as_str()))
+}
+
+#[test]
+#[ignore = "needs a PSEC-capable Windows host; run with --ignored"]
+fn writes_inside_the_writable_root_succeed() {
+    require_psec();
+    let fixture = Fixture::new(WRITE);
+    let target = fixture.workspace().join("ok.txt");
+    let output = run(
+        &fixture.launch(false),
+        &[("SMOKE_TARGET", target.display().to_string())],
+        &[],
+    );
+    assert_eq!(code(&output), DONE, "{}", report(&output));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "hi");
+}
+
+#[test]
+#[ignore = "needs a PSEC-capable Windows host; run with --ignored"]
+fn writes_outside_the_writable_roots_fail() {
+    require_psec();
+    let fixture = Fixture::new(WRITE);
+    let target = fixture.outside().join("leak.txt");
+    let output = run(
+        &fixture.launch(false),
+        &[("SMOKE_TARGET", target.display().to_string())],
+        &[],
+    );
+    assert_eq!(code(&output), REFUSED, "{}", report(&output));
+    assert!(
+        !target.exists(),
+        "the write landed outside the writable roots"
+    );
+}
+
+#[test]
+#[ignore = "needs a PSEC-capable Windows host; run with --ignored"]
+fn reads_outside_the_writable_roots_stay_open() {
+    require_psec();
+    let fixture = Fixture::new(READ);
+    let source = fixture.outside().join("note.txt");
+    let output = run(
+        &fixture.launch(false),
+        &[("SMOKE_SOURCE", source.display().to_string())],
+        &[],
+    );
+    assert_eq!(code(&output), DONE, "{}", report(&output));
+}
+
+#[test]
+#[ignore = "needs a PSEC-capable Windows host; run with --ignored"]
+fn git_hooks_stay_read_only() {
+    require_psec();
+    let fixture = Fixture::new(WRITE);
+    let target = fixture
+        .workspace()
+        .join(".git")
+        .join("hooks")
+        .join("pre-commit");
+    let output = run(
+        &fixture.launch(false),
+        &[("SMOKE_TARGET", target.display().to_string())],
+        &[],
+    );
+    assert_eq!(code(&output), REFUSED, "{}", report(&output));
+    assert!(!target.exists(), "a hook was planted in the repository");
+}
+
+#[test]
+#[ignore = "needs a PSEC-capable Windows host; run with --ignored"]
+fn denied_files_are_unreadable_even_through_hard_links() {
+    require_psec();
+    let fixture = Fixture::new(READ);
+    std::fs::write(fixture.workspace().join(".env.example"), "EXAMPLE=1\n").unwrap();
+    for (name, expected) in [
+        (".env.example", DONE),
+        (".env", REFUSED),
+        ("alias.txt", REFUSED),
+    ] {
+        let source = fixture.workspace().join(name);
+        let output = run(
+            &fixture.launch(false),
+            &[("SMOKE_SOURCE", source.display().to_string())],
+            &[],
+        );
+        assert_eq!(code(&output), expected, "{name}: {}", report(&output));
+    }
+}
+
+#[test]
+#[ignore = "needs a PSEC-capable Windows host; run with --ignored"]
+fn public_network_is_blocked_unless_allowed() {
+    require_psec();
+    let blocked = Fixture::new(FETCH);
+    let output = run(&blocked.launch(false), &[], &[]);
+    assert_eq!(code(&output), REFUSED, "{}", report(&output));
+
+    // The second half needs internet access from the host.
+    let allowed = Fixture::new(FETCH);
+    let output = run(&allowed.launch(true), &[], &[]);
+    assert_eq!(code(&output), DONE, "{}", report(&output));
+}
+
+#[test]
+#[ignore = "needs a PSEC-capable Windows host; run with --ignored"]
+fn loopback_stays_reachable_without_network_access() {
+    require_psec();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let fixture = Fixture::new(CONNECT);
+    let output = run(&fixture.launch(false), &[("SMOKE_PORT", port)], &[]);
+    assert_eq!(code(&output), DONE, "{}", report(&output));
+}
+
+#[test]
+#[ignore = "needs a PSEC-capable Windows host; run with --ignored"]
+fn background_processes_die_with_the_sandbox() {
+    require_psec();
+    let fixture = Fixture::new(SPAWN);
+    let target = fixture.workspace().join("pid.txt");
+    let output = run(
+        &fixture.launch(false),
+        &[("SMOKE_TARGET", target.display().to_string())],
+        &[],
+    );
+    assert_eq!(code(&output), DONE, "{}", report(&output));
+    let pid = std::fs::read_to_string(&target).unwrap();
+    let mut alive = process_alive(&pid);
+    let mut waits = 0;
+    while alive && waits < 50 {
+        std::thread::sleep(Duration::from_millis(200));
+        alive = process_alive(&pid);
+        waits += 1;
+    }
+    if alive {
+        let _ = Command::new("taskkill.exe")
+            .args(["/PID", &pid, "/T", "/F"])
+            .output();
+    }
+    assert!(!alive, "process {pid} outlived the sandbox");
+}
+
+#[test]
+#[ignore = "needs a PSEC-capable Windows host; run with --ignored"]
+fn a_refused_launch_never_runs_the_command_bare() {
+    let fixture = Fixture::new("[IO.File]::WriteAllText($env:SMOKE_TARGET, 'hi'); exit 0");
+    let target = fixture.workspace().join("bare.txt");
+    // Without a startup variable the policy translation refuses the launch.
+    let output = run(
+        &fixture.launch(false),
+        &[("SMOKE_TARGET", target.display().to_string())],
+        &["SYSTEMROOT"],
+    );
+    assert_eq!(code(&output), NOT_SANDBOXED, "{}", report(&output));
+    assert!(!target.exists(), "the command ran without its sandbox");
+}
