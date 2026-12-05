@@ -14,8 +14,8 @@
 
 use super::JudgmentRequest;
 use super::evidence::NetworkClass;
-use crate::bash_security;
 use crate::permission::GateContext;
+use crate::shell_dialect;
 use crate::tools::bash_sandbox::ExecutionDelta;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -71,7 +71,7 @@ pub fn escape_delta(args: &Value, ctx: &GateContext, egress: Option<&str>) -> Es
 
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut unbounded: Vec<PathBuf> = Vec::new();
-    for target in bash_security::outside_write_targets(command, root, cwd, &scratch) {
+    for target in shell_dialect::outside_write_targets(ctx.dialect, command, root, cwd, &scratch) {
         // A write into an existing directory (`cp a DIR`, `cp a DIR/`)
         // creates an entry inside it: the directory itself must be
         // writable, not its parent (which may be `$HOME`, unboundable).
@@ -85,7 +85,9 @@ pub fn escape_delta(args: &Value, ctx: &GateContext, egress: Option<&str>) -> Es
             None => unbounded.push(target),
         }
     }
-    if let Some(target) = bash_security::outside_deletion_target(command, root, cwd, &scratch) {
+    if let Some(target) =
+        shell_dialect::outside_deletion_target(ctx.dialect, command, root, cwd, &scratch)
+    {
         let dir = if target.is_dir() && DIRECTORY_ROOT_DELETABLE {
             existing_dir(&target)
         } else {
@@ -166,6 +168,7 @@ mod tests {
             scratch_dir: None,
             cwd_drifted: false,
             mcp_tool_hints: Default::default(),
+            dialect: Default::default(),
         };
         (dir, ctx, outside)
     }

@@ -1,8 +1,13 @@
 //! Bash tool for LLM agents
 //!
-//! Provides a persistent bash session where environment variables, working directory,
-//! and other state persist between calls. The session is lazily created on first use
-//! and automatically recreated if it dies or times out.
+//! On macOS and Linux: a persistent bash session where environment
+//! variables, working directory, and other state persist between calls. The
+//! session is lazily created on first use and automatically recreated if it
+//! dies or times out.
+//!
+//! On Windows the tool keeps its identity (`bash`) but runs PowerShell, one
+//! process per command, with the directory carried by the host (ADR 11; see
+//! [`super::powershell_driver`]).
 
 use rig::agent::tool::Tool;
 use serde::{Deserialize, Serialize};
@@ -13,18 +18,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Mutex as TokioMutex;
 
-use crate::bash_security::{self, SecurityVerdict};
+use crate::bash_security::{self, CommandClassification, SecurityVerdict};
 use crate::process_api::{ShellProcess, ShellSpawner, SpawnSpec, TokioSpawner};
 use crate::sandbox::{self, SandboxPolicy};
+use crate::shell_dialect;
 use crate::shell_env;
+use crate::shell_resolver::ShellProfile;
 use crate::tool_fs::{Fs, StdFs};
 use crate::tools::bash_output::{Captured, OutputCapture, SpillTarget, spill_notice};
 use crate::tools::bash_sandbox::{
     BashSandbox, EscalationDecision, EscalationKind, EscalationRequest, ExecutionDelta,
     NOTE_NETWORK_ALLOWED, NOTE_RETRIED_UNSANDBOXED, NOTE_RUN_ANYWAY_UNSANDBOXED,
-    NOTE_SANDBOX_UNAVAILABLE, detect_denial, host_refusal, note_delta, note_denied,
-    note_host_refused, note_reported,
+    NOTE_SANDBOX_UNAVAILABLE, detect_denial, detect_startup_failure, host_refusal, note_delta,
+    note_denied, note_host_refused, note_reported,
 };
+use crate::tools::powershell_driver::{self, ProcessTree, PsRun, PsSession, RunError, ScriptPlan};
 use std::sync::atomic::Ordering;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -69,9 +77,56 @@ enum ShellDir {
     Unknown,
 }
 
+/// The per-conversation shell state behind the shared handle: the
+/// persistent bash session (macOS, Linux), or the PowerShell session state
+/// (Windows: the carried directory and the held process trees).
+pub struct SessionSlot<P: ShellProcess> {
+    bash: Option<BashSession<P>>,
+    powershell: Option<PsSession>,
+}
+
+impl<P: ShellProcess> Default for SessionSlot<P> {
+    fn default() -> Self {
+        Self {
+            bash: None,
+            powershell: None,
+        }
+    }
+}
+
+impl<P: ShellProcess> SessionSlot<P> {
+    /// Whether a shell session exists.
+    pub fn is_live(&self) -> bool {
+        self.bash.is_some() || self.powershell.is_some()
+    }
+
+    /// End the session: kill the bash process, or end PowerShell's held
+    /// process trees and reset its directory. Returns whether one existed.
+    pub async fn kill(&mut self) -> bool {
+        let existed = self.is_live();
+        if let Some(mut session) = self.bash.take() {
+            session.kill().await;
+        }
+        if let Some(mut session) = self.powershell.take() {
+            session.kill();
+        }
+        existed
+    }
+
+    /// Synchronous kill for app shutdown hooks.
+    pub fn kill_sync(&mut self) {
+        if let Some(session) = self.bash.as_mut() {
+            session.kill_sync();
+        }
+        if let Some(mut session) = self.powershell.take() {
+            session.kill();
+        }
+    }
+}
+
 /// Shared session handle for a spawner `S`, used by `BashTool`,
 /// `KillShellTool`, and the session manager.
-pub type SharedSession<S> = Arc<TokioMutex<Option<BashSession<<S as ShellSpawner>::Shell>>>>;
+pub type SharedSession<S> = Arc<TokioMutex<SessionSlot<<S as ShellSpawner>::Shell>>>;
 
 /// Concrete shared handle over the default tokio process backend.
 pub type SharedBashSession = SharedSession<TokioSpawner>;
@@ -365,6 +420,9 @@ pub struct BashTool<S: ShellSpawner = TokioSpawner> {
     /// Where output past the inline cap streams to.
     #[serde(skip, default = "SpillTarget::temp")]
     spill: SpillTarget,
+    /// The shell this tool runs (bash, or PowerShell on Windows).
+    #[serde(skip)]
+    shell: ShellProfile,
 }
 
 impl<S: ShellSpawner> fmt::Debug for BashTool<S> {
@@ -386,7 +444,7 @@ impl<S: ShellSpawner + Default> BashTool<S> {
         Self {
             default_cwd: None,
             spawner: S::default(),
-            session: Arc::new(TokioMutex::new(None)),
+            session: Arc::new(TokioMutex::new(SessionSlot::default())),
             temp_files: Arc::new(Mutex::new(Vec::new())),
             abort_notify: None,
             project_root: None,
@@ -394,6 +452,7 @@ impl<S: ShellSpawner + Default> BashTool<S> {
             env_passthrough: None,
             sandbox: None,
             spill: SpillTarget::temp(),
+            shell: ShellProfile::Bash,
         }
     }
 
@@ -428,6 +487,12 @@ impl<S: ShellSpawner + Default> BashTool<S> {
     /// directory, cleaned up at the end of the generation).
     pub fn with_spill_target(mut self, target: SpillTarget) -> Self {
         self.spill = target;
+        self
+    }
+
+    /// Run `shell` instead of bash (PowerShell on Windows, ADR 11).
+    pub fn with_shell(mut self, shell: ShellProfile) -> Self {
+        self.shell = shell;
         self
     }
 
@@ -522,7 +587,7 @@ impl<S: ShellSpawner + Default> BashTool<S> {
                 dirs.push(dir);
             }
         }
-        if bash_security::changes_directory(command)
+        if shell_dialect::changes_directory(self.shell.dialect(), command)
             && let Some(home) = dirs::home_dir()
             && !dirs.contains(&home)
         {
@@ -537,7 +602,7 @@ impl<S: ShellSpawner + Default> BashTool<S> {
     fn output_warning(
         &self,
         command: &str,
-        classification: &bash_security::CommandClassification,
+        classification: &CommandClassification,
         workdir: Option<&str>,
         drifted: bool,
     ) -> Option<String> {
@@ -553,7 +618,7 @@ impl<S: ShellSpawner + Default> BashTool<S> {
             roots: vec![launch.clone(), sandbox.scratch_dir.clone()],
             cwd: bash_security::BashCwd::new(workdir, Some(&launch), drifted),
         };
-        bash_security::effective_warning(command, classification, &scope)
+        shell_dialect::effective_warning(self.shell.dialect(), command, classification, &scope)
     }
 
     /// Ensure `*guard` contains a live session, creating one if needed.
@@ -631,6 +696,13 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
         } else {
             String::new()
         };
+        if let ShellProfile::PowerShell { edition, .. } = &self.shell {
+            let jailed = self
+                .sandbox
+                .as_ref()
+                .is_some_and(|sandbox| sandbox.backend.is_some());
+            return powershell_description(&self.shell.display_name(), *edition, jailed, &cwd_note);
+        }
         format!(
             "Execute a bash command in a persistent session. \
                  Environment variables and working directory persist between calls. \
@@ -646,7 +718,11 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "The bash command to execute"
+                    "description": if self.shell.dialect().is_powershell() {
+                        "The PowerShell command to execute"
+                    } else {
+                        "The bash command to execute"
+                    }
                 },
                 "timeout": {
                     "type": "number",
@@ -658,7 +734,11 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
                 },
                 "workdir": {
                     "type": "string",
-                    "description": "Working directory to run this command in. The command runs in a sub-shell so the session's cwd is not changed."
+                    "description": if self.shell.dialect().is_powershell() {
+                        "Working directory to run this command in. The session's directory is not changed."
+                    } else {
+                        "Working directory to run this command in. The command runs in a sub-shell so the session's cwd is not changed."
+                    }
                 }
             },
             "required": ["command"]
@@ -678,7 +758,7 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
             args.workdir
         );
 
-        let mut guard = self.session.lock().await;
+        let mut slot = self.session.lock().await;
 
         let command = args
             .command
@@ -689,11 +769,18 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
         // --- security checks (dangerous patterns + compound analysis + injection) ---
         // Memoized: the approval gate classified this exact command a moment
         // ago, so the pipeline does not run twice per call.
-        let classification = bash_security::classify_command(command);
+        let dialect = self.shell.dialect();
+        let classification = shell_dialect::classify_command(dialect, command);
         if let SecurityVerdict::Block(msg) = &classification.verdict {
             tracing::warn!("🛡️ [bash] Command blocked: {}", command);
             return Err(BashError(msg.clone()));
         }
+        if dialect.is_powershell() {
+            return self
+                .call_powershell(&mut slot, command, &args, &classification)
+                .await;
+        }
+        let guard = &mut slot.bash;
         let shell_dir = guard.as_ref().map_or(ShellDir::Fresh, |s| s.dir.clone());
         let drifted = guard.as_ref().is_some_and(|s| s.drifted());
         let security_warning =
@@ -705,7 +792,7 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
         // --- write-target blocklist (redirect targets + write commands),
         // against every directory the command may run in ---
         let check_dirs = self.write_check_dirs(command, args.workdir.as_deref(), &shell_dir);
-        if let Err(msg) = bash_security::check_write_targets(command, &check_dirs) {
+        if let Err(msg) = shell_dialect::check_write_targets(dialect, command, &check_dirs) {
             tracing::warn!("🛡️ [bash] Write target blocked: {} — {}", msg, command);
             return Err(BashError(msg));
         }
@@ -750,20 +837,20 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
 
         // --- ensure session (respawned when the launch config changed) ---
         let launch = self.launch_spec(self.sandbox.as_ref(), delta.as_ref())?;
-        self.ensure_session(&mut guard, &launch.spec).await?;
+        self.ensure_session(guard, &launch.spec).await?;
         let mut notes: Vec<String> = launch.note.into_iter().collect();
         if let Some(delta) = &delta {
             notes.push(note_delta(delta));
         }
 
-        let result = self.run_in(&mut guard, &effective_command, timeout).await;
+        let result = self.run_in(guard, &effective_command, timeout).await;
         self.publish_drift(guard.as_ref());
         // A delta covers this one execution: respawn the session with its
         // normal profile right away, so nothing started under the delta
         // (background jobs included) keeps the wider access.
         if delta.is_some() {
             let restored = match self.launch() {
-                Ok(normal) => self.ensure_session(&mut guard, &normal.spec).await.is_ok(),
+                Ok(normal) => self.ensure_session(guard, &normal.spec).await.is_ok(),
                 Err(_) => false,
             };
             if !restored {
@@ -792,11 +879,14 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
             && !cmd.timed_out
             && cmd.exit_code != 0
             && let Some(sandbox) = &self.sandbox
-            && let Some((kind, detail)) = detect_denial(
-                &cmd.captured.scan_text,
-                sandbox.network_allowed.load(Ordering::SeqCst)
-                    || delta.as_ref().is_some_and(|delta| delta.network),
-            )
+            && let Some((kind, detail)) =
+                detect_startup_failure(Some(cmd.exit_code), &cmd.captured.scan_text).or_else(|| {
+                    detect_denial(
+                        &cmd.captured.scan_text,
+                        sandbox.network_allowed.load(Ordering::SeqCst)
+                            || delta.as_ref().is_some_and(|delta| delta.network),
+                    )
+                })
         {
             // macOS privacy controls (and SIP) refuse the whole app with the
             // same EPERM a Seatbelt denial produces: when the host is refused
@@ -843,8 +933,8 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
                     Some(EscalationDecision::AllowNetworkSession) => {
                         sandbox.network_allowed.store(true, Ordering::SeqCst);
                         let relaunch = self.launch()?;
-                        self.ensure_session(&mut guard, &relaunch.spec).await?;
-                        let rerun = self.run_in(&mut guard, &effective_command, timeout).await;
+                        self.ensure_session(guard, &relaunch.spec).await?;
+                        let rerun = self.run_in(guard, &effective_command, timeout).await;
                         self.publish_drift(guard.as_ref());
                         match rerun {
                             Ok(rerun) => cmd = rerun,
@@ -899,8 +989,21 @@ impl<S: ShellSpawner + Default> BashTool<S> {
         sandbox: Option<&BashSandbox>,
         delta: Option<&ExecutionDelta>,
     ) -> Result<Launch, BashError> {
+        self.launch_spec_for("bash", Vec::new(), sandbox, delta)
+    }
+
+    /// [`Self::launch_spec`] for any program and arguments (the one-shot
+    /// PowerShell driver launches a new process per command).
+    fn launch_spec_for(
+        &self,
+        program: &str,
+        args: Vec<String>,
+        sandbox: Option<&BashSandbox>,
+        delta: Option<&ExecutionDelta>,
+    ) -> Result<Launch, BashError> {
         let cwd = self.resolve_cwd();
-        let mut spec = SpawnSpec::new("bash", &cwd);
+        let mut spec = SpawnSpec::new(program, &cwd);
+        spec.args = args;
         if let Some(passthrough) = &self.env_passthrough {
             spec.env = Some(shell_env::minimized_env(passthrough, |name| {
                 std::env::var(name).ok()
@@ -927,11 +1030,17 @@ impl<S: ShellSpawner + Default> BashTool<S> {
             ))
         })?;
         if let Some(env) = spec.env.as_mut() {
-            env.retain(|(name, _)| name != "TMPDIR");
-            env.push((
-                "TMPDIR".to_string(),
-                sandbox.scratch_dir.display().to_string(),
-            ));
+            // Temp files go to the scratch directory, which the jail can
+            // write (`TEMP` / `TMP` are the Windows names).
+            let names: &[&str] = if cfg!(windows) {
+                &["TMPDIR", "TEMP", "TMP"]
+            } else {
+                &["TMPDIR"]
+            };
+            env.retain(|(name, _)| !names.iter().any(|n| n.eq_ignore_ascii_case(name)));
+            for name in names {
+                env.push((name.to_string(), sandbox.scratch_dir.display().to_string()));
+            }
         }
         let mut policy = SandboxPolicy::for_bash(
             self.default_cwd.as_deref().map(std::path::Path::new),
@@ -981,6 +1090,231 @@ impl<S: ShellSpawner + Default> BashTool<S> {
         Err(BashError("Command aborted: generation was stopped.".into()))
     }
 
+    /// One bash-tool call on Windows: one PowerShell process with the
+    /// session's directory carried in (ADR 11 Decision 3).
+    async fn call_powershell(
+        &self,
+        slot: &mut SessionSlot<S::Shell>,
+        command: &str,
+        args: &BashArgs,
+        classification: &CommandClassification,
+    ) -> Result<String, BashError> {
+        let dialect = self.shell.dialect();
+        let launch_dir = PathBuf::from(self.resolve_cwd());
+        // A new launch directory (the workspace changed) starts over.
+        if slot
+            .powershell
+            .as_ref()
+            .is_some_and(|session| session.launch_dir != launch_dir)
+        {
+            slot.powershell = None;
+        }
+        let session = slot
+            .powershell
+            .get_or_insert_with(|| PsSession::new(launch_dir.clone()));
+        let drifted = session.drifted();
+        let workdir = args.workdir.as_deref();
+
+        let security_warning = self.output_warning(command, classification, workdir, drifted);
+        if let Some(msg) = &security_warning {
+            tracing::warn!("🛡️ [bash] Security warning: {} — {}", msg, command);
+        }
+        let shell_dir = if drifted {
+            ShellDir::Known(session.dir().to_path_buf())
+        } else {
+            ShellDir::Fresh
+        };
+        let check_dirs = self.write_check_dirs(command, workdir, &shell_dir);
+        if let Err(msg) = shell_dialect::check_write_targets(dialect, command, &check_dirs) {
+            tracing::warn!("🛡️ [bash] Write target blocked: {} — {}", msg, command);
+            return Err(BashError(msg));
+        }
+
+        let timeout_secs = args.timeout.unwrap_or(DEFAULT_TIMEOUT_SECS).clamp(1, 600);
+        let timeout = Duration::from_secs(timeout_secs);
+        let warn_prefix = security_warning
+            .as_ref()
+            .map(|w| format!("{}\n", w))
+            .unwrap_or_default();
+
+        let delta = self
+            .sandbox
+            .as_ref()
+            .and_then(|sandbox| sandbox.deltas.take(command, workdir));
+        if delta.as_ref().is_some_and(|delta| delta.unsandboxed) {
+            let (run, _) = self
+                .run_powershell(session, command, workdir, None, None, timeout)
+                .await?;
+            let notes = vec![NOTE_RUN_ANYWAY_UNSANDBOXED.to_string()];
+            self.publish_ps_drift(session);
+            return Ok(self.render(run_output(run), timeout_secs, &warn_prefix, &notes));
+        }
+        let delta = delta.filter(|_| {
+            self.sandbox
+                .as_ref()
+                .is_some_and(|sandbox| sandbox.backend.is_some())
+        });
+
+        let (mut run, launch) = self
+            .run_powershell(
+                session,
+                command,
+                workdir,
+                self.sandbox.as_ref(),
+                delta.as_ref(),
+                timeout,
+            )
+            .await?;
+        let mut notes: Vec<String> = launch.note.into_iter().collect();
+        if let Some(delta) = &delta {
+            notes.push(powershell_note_delta(delta));
+        }
+
+        // --- sandbox escalation ---
+        if launch.sandboxed
+            && !run.timed_out
+            && run.exit_code != 0
+            && let Some(sandbox) = &self.sandbox
+            && let Some((kind, detail)) =
+                detect_startup_failure(run.process_code, &run.captured.scan_text).or_else(|| {
+                    detect_denial(
+                        &run.captured.scan_text,
+                        sandbox.network_allowed.load(Ordering::SeqCst)
+                            || delta.as_ref().is_some_and(|delta| delta.network),
+                    )
+                })
+        {
+            tracing::info!("🛡️ [bash] Sandbox denial ({kind:?}): {detail}");
+            let decision = match &sandbox.escalator {
+                Some(escalator) => Some(
+                    escalator
+                        .escalate(EscalationRequest {
+                            command: command.to_string(),
+                            kind,
+                            detail,
+                        })
+                        .await,
+                ),
+                None => None,
+            };
+            match decision {
+                Some(EscalationDecision::RetryUnsandboxed) => {
+                    let (rerun, _) = self
+                        .run_powershell(session, command, workdir, None, None, timeout)
+                        .await?;
+                    run = rerun;
+                    notes.push(NOTE_RETRIED_UNSANDBOXED.to_string());
+                }
+                Some(EscalationDecision::AllowNetworkSession) => {
+                    sandbox.network_allowed.store(true, Ordering::SeqCst);
+                    let (rerun, _) = self
+                        .run_powershell(session, command, workdir, Some(sandbox), None, timeout)
+                        .await?;
+                    run = rerun;
+                    notes.push(NOTE_NETWORK_ALLOWED_POWERSHELL.to_string());
+                }
+                Some(EscalationDecision::Deny) => notes.push(note_denied(kind, true)),
+                Some(EscalationDecision::Reported) => notes.push(note_reported(kind)),
+                None => notes.push(note_denied(kind, false)),
+            }
+        }
+        self.publish_ps_drift(session);
+
+        // --- withheld-variable hint (env minimization) ---
+        if !run.timed_out
+            && run.exit_code != 0
+            && let Some(passthrough) = &self.env_passthrough
+            && let Some(hint) =
+                shell_env::missing_variable_hint(&run.captured.scan_text, passthrough, |name| {
+                    std::env::var(name).ok()
+                })
+        {
+            notes.push(hint);
+        }
+        Ok(self.render(run_output(run), timeout_secs, &warn_prefix, &notes))
+    }
+
+    /// Run `command` once in a new PowerShell process under `sandbox`
+    /// (widened by `delta`), then carry the directory it ended in and hold
+    /// its process tree.
+    async fn run_powershell(
+        &self,
+        session: &mut PsSession,
+        command: &str,
+        workdir: Option<&str>,
+        sandbox: Option<&BashSandbox>,
+        delta: Option<&ExecutionDelta>,
+        timeout: Duration,
+    ) -> Result<(PsRun, Launch), BashError> {
+        let ShellProfile::PowerShell { program, .. } = &self.shell else {
+            return Err(BashError("PowerShell is not this tool's shell".into()));
+        };
+        let work_dir = match sandbox {
+            Some(sandbox) => sandbox.scratch_dir.join(".chatshell-pwsh"),
+            None => std::env::temp_dir().join("chatshell-pwsh"),
+        };
+        std::fs::create_dir_all(&work_dir).map_err(|e| {
+            BashError(format!(
+                "Cannot create the command directory {}: {e}",
+                work_dir.display()
+            ))
+        })?;
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let status = work_dir.join(format!("status-{id}.txt"));
+        let launch_dir = session.launch_dir.clone();
+        let script = powershell_driver::build_script(
+            command,
+            &ScriptPlan {
+                carried: session.dir(),
+                launch: &launch_dir,
+                workdir,
+                status: &status,
+            },
+        )
+        .map_err(BashError)?;
+        let (ps_args, script_file) = powershell_driver::launch_args(&script, &work_dir, &id)
+            .map_err(|e| BashError(format!("Cannot prepare the command: {e}")))?;
+        let launch =
+            self.launch_spec_for(&program.display().to_string(), ps_args, sandbox, delta)?;
+        let result = powershell_driver::run(
+            &launch.spec,
+            timeout,
+            self.abort_notify.as_deref(),
+            Some(self.spill.clone()),
+            &status,
+        )
+        .await;
+        if let Some(file) = script_file {
+            let _ = std::fs::remove_file(file);
+        }
+        let (run, tree) = match result {
+            Ok(done) => done,
+            Err(RunError::Aborted) => {
+                tracing::info!("🛑 [bash] Command aborted: generation was stopped");
+                return Err(BashError("Command aborted: generation was stopped.".into()));
+            }
+            Err(RunError::Spawn(message)) => return Err(BashError(message)),
+        };
+        if workdir.is_none()
+            && let Some(location) = run.status.as_ref().and_then(|s| s.location.clone())
+        {
+            session.carry(location);
+        }
+        if let Some(tree) = tree {
+            hold_tree(session, tree);
+        }
+        Ok((run, launch))
+    }
+
+    /// Share the carried directory's drift with the permission gate.
+    fn publish_ps_drift(&self, session: &PsSession) {
+        if let Some(sandbox) = &self.sandbox {
+            sandbox
+                .cwd_drifted
+                .store(session.drifted(), Ordering::SeqCst);
+        }
+    }
+
     /// Format a command result for the model.
     fn render(
         &self,
@@ -1007,11 +1341,19 @@ impl<S: ShellSpawner + Default> BashTool<S> {
         let warn_prefix = format!("{warn_prefix}{notes_prefix}");
 
         if cmd.timed_out {
-            let timeout_note = format!(
-                "[command timed out after {}s — session was reset; \
-                 partial output below (the command may still have been running)]\n",
-                timeout_secs
-            );
+            let timeout_note = if self.shell.dialect().is_powershell() {
+                format!(
+                    "[command timed out after {}s — its processes were stopped; \
+                     partial output below]\n",
+                    timeout_secs
+                )
+            } else {
+                format!(
+                    "[command timed out after {}s — session was reset; \
+                     partial output below (the command may still have been running)]\n",
+                    timeout_secs
+                )
+            };
             return format!("{warn_prefix}{timeout_note}{text}{file_notice}");
         }
 
@@ -1030,6 +1372,82 @@ impl<S: ShellSpawner + Default> BashTool<S> {
             )
         }
     }
+}
+
+fn hold_tree(session: &mut PsSession, tree: ProcessTree) {
+    session.hold(tree);
+}
+
+/// A PowerShell run as the shared renderer takes it.
+fn run_output(run: PsRun) -> CommandOutput {
+    CommandOutput {
+        captured: run.captured,
+        exit_code: run.exit_code,
+        timed_out: run.timed_out,
+    }
+}
+
+/// Result annotation: the command ran with a per-execution delta (the
+/// PowerShell session keeps its directory; there is no shell to restart).
+fn powershell_note_delta(delta: &ExecutionDelta) -> String {
+    format!(
+        "[auto mode: this command ran with {} for this one execution.]",
+        delta.describe()
+    )
+}
+
+/// Result annotation: the user allowed network for the session.
+const NOTE_NETWORK_ALLOWED_POWERSHELL: &str = "[sandbox escalation: the user allowed network \
+access for the rest of this session; the command ran again with it.]";
+
+/// The tool description on Windows: the PowerShell profile (ADR 11
+/// Decision 5).
+fn powershell_description(
+    shell: &str,
+    edition: crate::shell_dialect::PsEdition,
+    jailed: bool,
+    cwd_note: &str,
+) -> String {
+    let chains = match edition {
+        crate::shell_dialect::PsEdition::Core => {
+            "`&&` and `||` chain commands on success and failure."
+        }
+        crate::shell_dialect::PsEdition::Desktop => {
+            "This is Windows PowerShell 5.1: there is no `&&` or `||`; separate commands with `;` \
+             and check `$?` or `$LASTEXITCODE` between them."
+        }
+    };
+    let background = if jailed {
+        "Commands run in a sandbox. Anything a command starts in the background (`Start-Process`, \
+         `Start-Job`, a server) ends when that command ends, so start and use a server in the \
+         same command. Programs built on MSYS2 or Cygwin (Git's `bash.exe`, `sh.exe`, and \
+         `ssh.exe`, and Git operations that start them, such as `git fetch` over SSH) cannot \
+         start inside the sandbox; prefer native tools."
+    } else {
+        ""
+    };
+    format!(
+        "Execute a PowerShell command. The shell is {shell} on Windows: write PowerShell, not bash \
+         (use `Get-ChildItem`, `Remove-Item`, `$env:NAME`; there is no `export`, `grep`, or `&` \
+         at the end of a line). Each call runs in a new PowerShell process: the working \
+         directory persists between calls (`Set-Location` carries over), but variables, \
+         functions, and `$env:` changes do not. {chains} Quote paths that contain variables \
+         (`\"$HOME\\.config\"`). Returns combined output and errors. Always prefer \
+         non-interactive commands.\n\
+         Windows safety rules:\n\
+         - Do not compose destructive filesystem commands across shells. Do not enumerate paths \
+         in PowerShell and then pass them to `cmd /c`, batch builtins, or another shell for \
+         deletion or moving. Use one shell end-to-end, prefer native PowerShell cmdlets such as \
+         `Remove-Item` / `Move-Item` with `-LiteralPath`, and avoid string-built shell commands \
+         for file operations.\n\
+         - Before any recursive delete or move, verify the resolved absolute target paths stay \
+         within the intended workspace or explicitly named target directory. Never issue a \
+         recursive delete or move against a computed path if the final target has not been \
+         checked.\n\
+         - When using `Start-Process` to launch a background helper or service, pass \
+         `-WindowStyle Hidden` unless the user explicitly asked for a visible window.\n\
+         {background}{cwd_note}"
+    )
 }
 
 #[cfg(test)]
@@ -1145,6 +1563,210 @@ mod tests {
         assert!(BashTool::<TokioSpawner>::check_dangerous("rm -rf /var/log/old").is_none());
         assert!(BashTool::<TokioSpawner>::check_dangerous("rm file.txt").is_none());
         assert!(BashTool::<TokioSpawner>::check_dangerous("chmod -R 777 /tmp").is_none());
+    }
+
+    /// Driver tests against a real `pwsh` (PS-3): `CHATSHELL_TEST_PWSH`, or
+    /// `pwsh` on `PATH`. Skipped when neither exists.
+    mod powershell {
+        use super::*;
+        use crate::shell_dialect::PsEdition;
+        use std::time::Instant;
+
+        fn pwsh() -> Option<PathBuf> {
+            if let Some(path) = std::env::var_os("CHATSHELL_TEST_PWSH") {
+                return Some(PathBuf::from(path));
+            }
+            let path = std::env::var_os("PATH")?;
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(if cfg!(windows) { "pwsh.exe" } else { "pwsh" }))
+                .find(|candidate| candidate.is_file())
+        }
+
+        fn tool(dir: &std::path::Path) -> Option<BashTool> {
+            let program = pwsh()?;
+            Some(
+                BashTool::with_working_directory(dir.display().to_string()).with_shell(
+                    ShellProfile::PowerShell {
+                        program,
+                        edition: PsEdition::Core,
+                        version: None,
+                    },
+                ),
+            )
+        }
+
+        async fn run(tool: &BashTool, command: &str) -> String {
+            run_with(tool, json!({ "command": command, "timeout": 60 })).await
+        }
+
+        async fn run_with(tool: &BashTool, args: serde_json::Value) -> String {
+            let args: BashArgs = serde_json::from_value(args).unwrap();
+            match tool
+                .call(&mut rig::agent::tool::ToolContext::default(), args)
+                .await
+            {
+                Ok(out) => out,
+                Err(e) => format!("ERR {e}"),
+            }
+        }
+
+        #[cfg(unix)]
+        fn alive(pid: &str) -> bool {
+            let pid: i32 = pid.trim().parse().unwrap();
+            unsafe { libc::kill(pid, 0) == 0 }
+        }
+
+        #[tokio::test]
+        async fn the_directory_persists_and_variables_do_not() {
+            let dir = tempfile::tempdir().unwrap();
+            let Some(tool) = tool(dir.path()) else { return };
+            std::fs::create_dir(dir.path().join("sub")).unwrap();
+            run(&tool, "Set-Location sub; $env:CHATSHELL_X = 'set'").await;
+            let out = run(&tool, "(Get-Location).Path; \"x=[$env:CHATSHELL_X]\"").await;
+            assert!(out.contains("sub"), "{out}");
+            assert!(out.contains("x=[]"), "{out}");
+            // `workdir` runs elsewhere without moving the session.
+            std::fs::create_dir(dir.path().join("other")).unwrap();
+            let out = run_with(
+                &tool,
+                json!({ "command": "(Get-Location).Path", "workdir": "../other" }),
+            )
+            .await;
+            assert!(out.contains("other"), "{out}");
+            let out = run(&tool, "(Get-Location).Path").await;
+            assert!(out.trim_end().ends_with("sub"), "{out}");
+        }
+
+        #[tokio::test]
+        async fn exit_codes_follow_natives_cmdlets_and_exit() {
+            let dir = tempfile::tempdir().unwrap();
+            let Some(tool) = tool(dir.path()) else { return };
+            let native = if cfg!(windows) {
+                "cmd /c exit 3"
+            } else {
+                "sh -c 'exit 3'"
+            };
+            assert!(run(&tool, native).await.contains("[exit code: 3]"));
+            let out = run(&tool, "Get-Item ./does-not-exist").await;
+            assert!(out.contains("[exit code: 1]"), "{out}");
+            assert!(!out.contains('\u{1b}'), "ANSI escapes leaked: {out:?}");
+            assert!(run(&tool, "Write-Output ok").await.contains("ok"));
+            std::fs::create_dir(dir.path().join("sub")).unwrap();
+            let out = run(&tool, "Set-Location sub; exit 7").await;
+            assert!(out.contains("[exit code: 7]"), "{out}");
+            // `exit` skipped the trailer: the directory did not move.
+            let out = run(&tool, "(Get-Location).Path").await;
+            assert!(!out.trim_end().ends_with("sub"), "{out}");
+            let out = run(&tool, "throw 'boom'").await;
+            assert!(
+                out.contains("boom") && out.contains("[exit code: 1]"),
+                "{out}"
+            );
+        }
+
+        #[tokio::test]
+        async fn output_is_utf8_and_stdin_is_closed() {
+            let dir = tempfile::tempdir().unwrap();
+            let Some(tool) = tool(dir.path()) else { return };
+            let out = run(&tool, "Write-Output 'Grüße Ωμέγα ✓'").await;
+            assert!(out.contains("Grüße Ωμέγα ✓"), "{out}");
+            let started = Instant::now();
+            let reader = if cfg!(windows) {
+                "findstr x"
+            } else {
+                "/bin/cat"
+            };
+            run(&tool, reader).await;
+            assert!(started.elapsed() < Duration::from_secs(20));
+        }
+
+        #[tokio::test]
+        async fn a_vanished_directory_falls_back_to_the_launch_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            let Some(tool) = tool(dir.path()) else { return };
+            std::fs::create_dir(dir.path().join("gone")).unwrap();
+            run(&tool, "Set-Location gone").await;
+            std::fs::remove_dir(dir.path().join("gone")).unwrap();
+            let out = run(&tool, "Write-Output still-here").await;
+            assert!(out.contains("no longer exists"), "{out}");
+            assert!(out.contains("still-here"), "{out}");
+        }
+
+        #[tokio::test]
+        async fn a_param_block_is_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            let Some(tool) = tool(dir.path()) else { return };
+            let out = run(&tool, "param($x)\nWrite-Output $x").await;
+            assert!(out.contains("param() block"), "{out}");
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_grandchild_holding_the_pipe_does_not_block_completion() {
+            let dir = tempfile::tempdir().unwrap();
+            let Some(tool) = tool(dir.path()) else { return };
+            let started = Instant::now();
+            let out = run(&tool, "sh -c 'sleep 30 & echo started'").await;
+            assert!(out.contains("started"), "{out}");
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "{:?}",
+                started.elapsed()
+            );
+            // The sleeper is held, and `kill_shell` ends it.
+            let session = tool.session_handle();
+            assert!(session.lock().await.kill().await);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_timeout_kills_the_whole_tree() {
+            let dir = tempfile::tempdir().unwrap();
+            let Some(tool) = tool(dir.path()) else { return };
+            let out = run_with(
+                &tool,
+                json!({ "command": "sh -c 'echo $$ > child.pid; exec sleep 60'", "timeout": 3 }),
+            )
+            .await;
+            assert!(out.contains("timed out"), "{out}");
+            let pid = std::fs::read_to_string(dir.path().join("child.pid")).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!alive(&pid), "child {pid} outlived the timeout");
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn background_processes_live_until_kill_shell() {
+            let dir = tempfile::tempdir().unwrap();
+            let Some(tool) = tool(dir.path()) else { return };
+            run(
+                &tool,
+                "sh -c 'sleep 60 > /dev/null 2>&1 & echo $! > bg.pid'",
+            )
+            .await;
+            let pid = std::fs::read_to_string(dir.path().join("bg.pid")).unwrap();
+            assert!(alive(&pid), "background process ended with its command");
+            let kill = crate::tools::KillShellTool::new(tool.session_handle()).for_powershell(true);
+            let out = kill
+                .call(
+                    &mut rig::agent::tool::ToolContext::default(),
+                    crate::tools::KillShellArgs {},
+                )
+                .await
+                .unwrap();
+            assert!(out.contains("PowerShell session reset"), "{out}");
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!alive(&pid), "background process {pid} survived kill_shell");
+        }
+
+        #[tokio::test]
+        async fn long_scripts_run_from_a_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let Some(tool) = tool(dir.path()) else { return };
+            let padding = "#".repeat(40_000);
+            let out = run(&tool, &format!("{padding}\nWrite-Output long-ok")).await;
+            assert!(out.contains("long-ok"), "{out}");
+        }
     }
 
     #[tokio::test]

@@ -28,7 +28,7 @@ struct SessionEntry {
 impl SessionEntry {
     fn new() -> Self {
         Self {
-            session: Arc::new(tokio::sync::Mutex::new(None)),
+            session: Arc::new(tokio::sync::Mutex::new(Default::default())),
             abort_handle: Arc::new(tokio::sync::Notify::new()),
             network_allowed: Arc::new(AtomicBool::new(false)),
             cwd_drifted: Arc::new(AtomicBool::new(false)),
@@ -126,9 +126,7 @@ impl BashSessionManager {
             entry.abort_handle.notify_waiters();
             match tokio::time::timeout(Duration::from_millis(100), entry.session.lock()).await {
                 Ok(mut guard) => {
-                    if let Some(mut session) = guard.take() {
-                        session.kill().await;
-                    }
+                    guard.kill().await;
                     return;
                 }
                 Err(_) if Instant::now() < deadline => continue,
@@ -169,8 +167,7 @@ impl BashSessionManager {
 
         for (conv_id, session) in stale {
             let mut guard = session.lock().await;
-            if let Some(mut s) = guard.take() {
-                s.kill().await;
+            if guard.kill().await {
                 tracing::info!("🖥️ [bash] Swept idle session for conversation {}", conv_id);
             }
         }
@@ -183,9 +180,9 @@ impl BashSessionManager {
         let mut map = self.sessions.lock().unwrap();
         for (conv_id, entry) in map.drain() {
             if let Ok(mut guard) = entry.session.try_lock()
-                && let Some(ref mut s) = *guard
+                && guard.is_live()
             {
-                s.kill_sync();
+                guard.kill_sync();
                 tracing::info!(
                     "🖥️ [bash] Killed session for conversation {} on shutdown",
                     conv_id
@@ -204,8 +201,7 @@ impl BashSessionManager {
 
         for (conv_id, session) in all {
             let mut guard = session.lock().await;
-            if let Some(mut s) = guard.take() {
-                s.kill().await;
+            if guard.kill().await {
                 tracing::info!(
                     "🖥️ [bash] Killed session for conversation {} on shutdown",
                     conv_id
@@ -318,8 +314,11 @@ mod tests {
 
         manager.sweep_idle(Duration::from_millis(10)).await;
 
-        assert!(stale.lock().await.is_none(), "stale session must be killed");
-        assert!(fresh.lock().await.is_some(), "fresh session must survive");
+        assert!(
+            !stale.lock().await.is_live(),
+            "stale session must be killed"
+        );
+        assert!(fresh.lock().await.is_live(), "fresh session must survive");
         let (after, _) = manager.get_or_create("stale");
         assert!(
             !Arc::ptr_eq(&stale, &after),
@@ -341,7 +340,7 @@ mod tests {
         manager.kill_all().await;
 
         for handle in &handles {
-            assert!(handle.lock().await.is_none());
+            assert!(!handle.lock().await.is_live());
         }
     }
 

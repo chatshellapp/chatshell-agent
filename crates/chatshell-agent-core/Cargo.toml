@@ -28,6 +28,9 @@ quick-xml = { version = "0.42", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tree-sitter = "0.25"
 tree-sitter-bash = "0.25"
+# PowerShell analysis (ADR 11): the airbus-cert grammar, pinned exactly so
+# parse shapes cannot drift under the analyzer.
+tree-sitter-powershell = "=0.26.6"
 async-stream.workspace = true
 encoding_rs.workspace = true
 aes-gcm.workspace = true
@@ -63,9 +66,19 @@ uuid.workspace = true
 zstd.workspace = true
 blake3 = "1"
 
-# Reading the bash process's own working directory (proc_pidinfo on macOS).
-[target.'cfg(target_os = "macos")'.dependencies]
+# Reading the bash process's own working directory (proc_pidinfo on macOS);
+# process-group kills of PowerShell command trees (all Unix).
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Job Objects that contain each PowerShell command's process tree (ADR 11).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tempfile = "3"

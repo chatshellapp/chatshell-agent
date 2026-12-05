@@ -1101,10 +1101,12 @@ dependencies = [
  "tracing",
  "tree-sitter",
  "tree-sitter-bash",
+ "tree-sitter-powershell",
  "unicode-normalization",
  "url",
  "urlencoding",
  "uuid",
+ "windows-sys 0.59.0",
  "zip 9.0.4",
  "zstd 0.13.3",
 ]
@@ -1136,6 +1138,7 @@ name = "chatshell-mxc"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chatshell-agent-core",
  "flatbuffers",
  "mxc-sdk",
@@ -8302,6 +8305,16 @@ name = "tree-sitter-language"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009994f150cc0cd50ff54917d5bc8bffe8cad10ca10d81c34da2ec421ae61782"
+
+[[package]]
+name = "tree-sitter-powershell"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa49d15e5b291030a548447445e0547992eff1438e7cd9133bfec99a9ba962a9"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
 
 [[package]]
 name = "try-lock"

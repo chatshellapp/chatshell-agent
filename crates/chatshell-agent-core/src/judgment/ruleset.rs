@@ -281,6 +281,7 @@ mod tests {
             scratch_dir: Some("/scratch/c".into()),
             cwd_drifted: false,
             mcp_tool_hints: Default::default(),
+            dialect: Default::default(),
         };
         let request = JudgmentRequest {
             subject: "curl https://example.com".into(),

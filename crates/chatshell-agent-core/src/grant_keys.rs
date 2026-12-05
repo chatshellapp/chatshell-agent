@@ -382,7 +382,7 @@ pub fn bash_grant_keys(command: &str) -> Option<Vec<String>> {
     Some(keys)
 }
 
-fn segment_key(words: &[&str]) -> Option<String> {
+pub(crate) fn segment_key(words: &[&str]) -> Option<String> {
     let (&base, rest) = words.split_first()?;
     let program = base.rsplit('/').next().unwrap_or(base);
     let Some((_, style)) = SUBCOMMAND_BASES.iter().find(|(name, _)| *name == program) else {

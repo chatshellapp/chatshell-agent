@@ -15,6 +15,7 @@ pub mod glob;
 pub mod grep;
 pub mod image_question;
 pub mod kill_shell;
+pub mod powershell_driver;
 pub mod read;
 pub mod reference;
 pub mod write;
@@ -23,7 +24,7 @@ pub use ask_user::{
     ASK_USER_TOOL_NAME, AskUserAnswer, AskUserOption, AskUserOutcome, AskUserPrompter,
     AskUserQuestion, AskUserRequest, AskUserTool,
 };
-pub use bash::{BashArgs, BashError, BashTool, SharedBashSession, TempFileList};
+pub use bash::{BashArgs, BashError, BashTool, SessionSlot, SharedBashSession, TempFileList};
 pub use bash_output::SpillTarget;
 pub use bash_session_manager::BashSessionManager;
 pub use edit::{EditArgs, EditError, EditTool};

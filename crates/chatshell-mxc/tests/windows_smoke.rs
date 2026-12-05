@@ -27,6 +27,8 @@ use chatshell_mxc::MXC_HELPER_FLAG;
 
 const HELPER: &str = env!("CARGO_BIN_EXE_chatshell-mxc-helper");
 const POWERSHELL: &str = "powershell.exe";
+/// PowerShell 7's standard install (the resolver's fallback after `PATH`).
+const PWSH_INSTALL: &str = r"C:\Program Files\PowerShell\7\pwsh.exe";
 
 /// The workload script ran and its operation succeeded.
 const DONE: i32 = 0;
@@ -135,6 +137,38 @@ fn long_form(path: &Path) -> PathBuf {
         Some(plain) => PathBuf::from(plain),
         None => resolved,
     }
+}
+
+/// PowerShell 7, when installed (`PATH`, then the standard location).
+fn pwsh() -> Option<PathBuf> {
+    std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("pwsh.exe"))
+                .find(|path| path.is_file())
+        })
+        .or_else(|| Some(PathBuf::from(PWSH_INSTALL)).filter(|path| path.is_file()))
+}
+
+/// The bash tool's launch of `script` on Windows (ADR 11): `program` with
+/// `-EncodedCommand` (UTF-16LE, base64), as the one-shot driver starts it.
+fn encoded_workload(program: &Path, root: &Path, script: &str) -> SpawnSpec {
+    use base64::Engine as _;
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut spec = SpawnSpec::new(program.display().to_string(), root);
+    spec.args = [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+    ]
+    .map(String::from)
+    .into();
+    spec.args
+        .push(base64::engine::general_purpose::STANDARD.encode(utf16));
+    spec
 }
 
 /// Git Bash, the shell the bash tool launches on Windows.
@@ -412,6 +446,69 @@ fn home_credentials_and_private_directories_are_denied() {
             report(&output)
         );
     }
+}
+
+#[test]
+#[ignore = "needs a PSEC-capable Windows host; run with --ignored"]
+fn encoded_commands_hold_the_profile_in_both_editions() {
+    require_psec();
+    // Windows PowerShell 5.1 always; PowerShell 7 when installed (PS-4).
+    let mut programs = vec![PathBuf::from(POWERSHELL)];
+    programs.extend(pwsh());
+    for program in programs {
+        let fixture = Fixture::new("");
+        let inside = fixture.workspace().join("ok.txt");
+        let outside = fixture.outside().join("escaped.txt");
+        for (target, expected) in [(&inside, DONE), (&outside, REFUSED)] {
+            let spec = encoded_workload(&program, &fixture.workspace(), WRITE);
+            let launch = mxc_launch(&fixture.policy(false), &spec).unwrap();
+            let output = run(
+                &launch,
+                &[("SMOKE_TARGET", target.display().to_string())],
+                &[],
+            );
+            assert_eq!(
+                code(&output),
+                expected,
+                "{} -> {}\n{}",
+                program.display(),
+                target.display(),
+                report(&output)
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&inside).unwrap(), "hi");
+        assert!(!outside.exists());
+    }
+}
+
+#[test]
+#[ignore = "needs a PSEC-capable Windows host with Git for Windows; run with --ignored"]
+fn a_git_bash_failure_carries_the_startup_signature() {
+    require_psec();
+    // PS-7: the MSYS2 runtime's failure is recognizable, so the bash tool
+    // routes it to the startup escalation card.
+    let bash = git_bash().expect("Git for Windows (bash.exe) was not found");
+    let fixture = Fixture::new("");
+    let mut spec = SpawnSpec::new(bash.display().to_string(), fixture.workspace());
+    spec.args = ["--noprofile", "-c", "echo hi"].map(String::from).into();
+    let launch = mxc_launch(&fixture.policy(false), &spec).unwrap();
+    let output = run(&launch, &[], &[]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let detected = chatshell_agent_core::tools::bash_sandbox::detect_startup_failure(
+        output.status.code(),
+        &text,
+    );
+    assert!(
+        detected
+            .is_some_and(|(kind, _)| kind
+                == chatshell_agent_core::tools::bash_sandbox::EscalationKind::Startup),
+        "{}",
+        report(&output)
+    );
 }
 
 #[test]

@@ -230,24 +230,12 @@ pub fn detect_egress(command: &str) -> Option<String> {
             continue;
         };
         let base = words[base_index].rsplit('/').next().unwrap_or_default();
-        let Some((kind, value_options)) = NETWORK_CLIENTS
-            .iter()
-            .find(|(name, _, _)| *name == base)
-            .map(|(_, kind, value_options)| (*kind, *value_options))
-        else {
-            continue;
-        };
         let operands: Vec<&str> = words[base_index + 1..]
             .iter()
             .map(|word| word.trim_matches(|c| c == '\'' || c == '"'))
             .collect();
-        match destination_hosts(kind, value_options, &operands) {
-            Some(hosts) => {
-                for host in hosts.into_iter().filter(|host| !is_loopback_host(host)) {
-                    found.push(format!("{base} -> {host}"));
-                }
-            }
-            None => found.push(format!("{base} -> (unknown destination)")),
+        if let Some(egress) = client_egress(base, &operands) {
+            found.extend(egress);
         }
     }
     found.dedup();
@@ -256,6 +244,31 @@ pub fn detect_egress(command: &str) -> Option<String> {
     } else {
         Some(found.join(", "))
     }
+}
+
+/// Egress of one invocation of program `base` with `operands` (quotes
+/// removed): `None` when `base` is not a known network client, else one
+/// `"<base> -> <host>"` entry per non-loopback destination (an unknown
+/// destination counts, fail closed). Shared with the PowerShell analyzer,
+/// which runs the same native clients.
+pub(crate) fn client_egress(base: &str, operands: &[&str]) -> Option<Vec<String>> {
+    let (kind, value_options) = NETWORK_CLIENTS
+        .iter()
+        .find(|(name, _, _)| *name == base)
+        .map(|(_, kind, value_options)| (*kind, *value_options))?;
+    Some(match destination_hosts(kind, value_options, operands) {
+        Some(hosts) => hosts
+            .into_iter()
+            .filter(|host| !is_loopback_host(host))
+            .map(|host| format!("{base} -> {host}"))
+            .collect(),
+        None => vec![format!("{base} -> (unknown destination)")],
+    })
+}
+
+/// Host of a URL operand (`https://h/p`), for clients that take one.
+pub(crate) fn url_host(word: &str) -> Option<String> {
+    http_host(word)
 }
 
 /// Destination hosts named by a client's operands. `None` when the

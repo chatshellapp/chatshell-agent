@@ -27,6 +27,10 @@ pub enum EscalationKind {
     /// Stored credentials (the keychain, a credential helper) that the
     /// sandbox keeps out of reach, e.g. `git push` over HTTPS.
     Credentials,
+    /// A program that cannot initialize inside the sandbox at all (MSYS2
+    /// and Cygwin runtimes under MXC, microsoft/mxc#1061): only running it
+    /// outside the sandbox helps.
+    Startup,
 }
 
 /// One escalation question for the host.
@@ -204,6 +208,11 @@ const NETWORK_MARKERS: &[&str] = &[
     "getaddrinfo enotfound",
     "eai_again",
     "no route to host",
+    // Windows (WinSock and .NET spellings).
+    "no such host is known",
+    "the remote name could not be resolved",
+    "unable to connect to the remote server",
+    "a socket in a way forbidden by its access permissions",
 ];
 
 /// Output fragments typical of a blocked filesystem operation (Seatbelt
@@ -213,6 +222,9 @@ const FILESYSTEM_MARKERS: &[&str] = &[
     "read-only file system",
     "sandbox-exec",
     "deny(1)",
+    // Windows: a PSEC refusal surfaces as an ordinary access denial.
+    "unauthorizedaccessexception",
+    "access is denied",
 ];
 
 /// bubblewrap's read masks fail with EACCES. Ordinary permission errors
@@ -245,6 +257,12 @@ pub fn detect_denial(output: &str, network_allowed: bool) -> Option<(EscalationK
     if let Some(line) = find(FILESYSTEM_MARKERS) {
         return Some((EscalationKind::Filesystem, line));
     }
+    if let Some(line) = output.lines().find(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains(ACCESS_TO_PATH_MARKER) && lower.contains("denied")
+    }) {
+        return Some((EscalationKind::Filesystem, detail(line)));
+    }
     let policy = ReadClassifier::new();
     if let Some(line) = output.lines().find(|line| {
         line.to_ascii_lowercase().contains(MASK_MARKER) && names_blocked_path(line, &policy)
@@ -253,6 +271,43 @@ pub fn detect_denial(output: &str, network_allowed: bool) -> Option<(EscalationK
     }
     find(CREDENTIAL_MARKERS).map(|line| (EscalationKind::Credentials, line))
 }
+
+/// `STATUS_DLL_INIT_FAILED` and `STATUS_ACCESS_DENIED` as process exit
+/// codes: how an MSYS2 runtime dies inside the MXC container.
+const STARTUP_EXIT_CODES: &[u32] = &[0xC000_0142, 0xC000_0022];
+
+/// The MSYS2 runtime's own report of the same failure.
+const STARTUP_MARKER: &str = "ntcreatedirectoryobject(\\basenamedobjects\\msys-";
+
+/// A program that could not initialize inside the sandbox (PS-7): its
+/// exit status or its stderr carries the MSYS2-under-MXC signature. Such
+/// a failure escalates as [`EscalationKind::Startup`], whose card offers
+/// only the one retry outside the sandbox.
+pub fn detect_startup_failure(
+    exit_code: Option<i32>,
+    output: &str,
+) -> Option<(EscalationKind, String)> {
+    let by_code = exit_code.is_some_and(|code| STARTUP_EXIT_CODES.contains(&(code as u32)));
+    let line = output
+        .lines()
+        .find(|line| line.to_ascii_lowercase().contains(STARTUP_MARKER))
+        .map(|line| line.trim().chars().take(240).collect::<String>());
+    match (line, by_code) {
+        (Some(line), _) => Some((EscalationKind::Startup, line)),
+        (None, true) => Some((
+            EscalationKind::Startup,
+            format!(
+                "A program could not start inside the sandbox (exit code 0x{:08X})",
+                exit_code.unwrap_or_default() as u32
+            ),
+        )),
+        (None, false) => None,
+    }
+}
+
+/// Whether access-denied markers name a path: Windows reports them for a
+/// specific path (`Access to the path 'C:\x' is denied.`).
+const ACCESS_TO_PATH_MARKER: &str = "access to the path";
 
 /// The `errno` behind "Operation not permitted" on Linux and macOS.
 const EPERM: i32 = 1;
@@ -405,6 +460,10 @@ fn blocked_what(kind: EscalationKind) -> &'static str {
         }
         EscalationKind::Credentials => {
             "access to stored credentials (keychain or credential helper)"
+        }
+        EscalationKind::Startup => {
+            "a program that cannot start inside the sandbox (MSYS2 or Cygwin runtimes such as \
+             Git's sh.exe or ssh.exe)"
         }
     }
 }
@@ -613,6 +672,43 @@ mod tests {
         assert_eq!(kind, EscalationKind::Credentials);
         assert!(detail.contains("github.com"));
         assert!(note_denied(kind, true).contains("stored credentials"));
+    }
+
+    #[test]
+    fn msys_startup_failures_are_detected_by_code_or_message() {
+        let code = 0xC000_0142_u32 as i32;
+        assert_eq!(
+            detect_startup_failure(Some(code), "").map(|(kind, _)| kind),
+            Some(EscalationKind::Startup)
+        );
+        let line =
+            "0 [main] sh 1 NtCreateDirectoryObject(\\BaseNamedObjects\\msys-2.0S5-abc): 0xC0000022";
+        assert_eq!(
+            detect_startup_failure(Some(1), line).map(|(kind, _)| kind),
+            Some(EscalationKind::Startup)
+        );
+        assert_eq!(detect_startup_failure(Some(1), "error: not found"), None);
+        assert_eq!(detect_startup_failure(None, ""), None);
+    }
+
+    #[test]
+    fn windows_denial_spellings_are_detected() {
+        assert_eq!(
+            detect_denial(
+                "Set-Content: Access to the path 'C:\\x\\a.txt' is denied.",
+                false
+            )
+            .map(|(kind, _)| kind),
+            Some(EscalationKind::Filesystem)
+        );
+        assert_eq!(
+            detect_denial(
+                "Invoke-WebRequest: No such host is known. (example.com:443)",
+                false
+            )
+            .map(|(kind, _)| kind),
+            Some(EscalationKind::Network)
+        );
     }
 
     #[test]
