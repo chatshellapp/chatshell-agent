@@ -84,8 +84,20 @@ impl Fixture {
         long_form(self.outside.path())
     }
 
-    /// The launch request for the workload under the canonical profile.
-    fn launch(&self, allow_network: bool) -> MxcLaunch {
+    /// The canonical profile for the workspace.
+    fn policy(&self, allow_network: bool) -> SandboxPolicy {
+        SandboxPolicy {
+            writable_roots: vec![self.workspace()],
+            allow_network,
+            home: None,
+            private_dirs: Vec::new(),
+            private_exceptions: Vec::new(),
+            temp_scratch: None,
+        }
+    }
+
+    /// The PowerShell workload, running the fixture's script.
+    fn workload(&self) -> SpawnSpec {
         let root = self.workspace();
         let mut spec = SpawnSpec::new(POWERSHELL, &root);
         spec.args = vec![
@@ -96,18 +108,19 @@ impl Fixture {
             "-File".into(),
             root.join("smoke.ps1").display().to_string(),
         ];
-        mxc_launch(
-            &SandboxPolicy {
-                writable_roots: vec![root],
-                allow_network,
-                home: None,
-                private_dirs: Vec::new(),
-                private_exceptions: Vec::new(),
-                temp_scratch: None,
-            },
-            &spec,
-        )
-        .unwrap()
+        spec
+    }
+
+    /// The launch request for the workload under the canonical profile.
+    fn launch(&self, allow_network: bool) -> MxcLaunch {
+        self.launch_with(allow_network, |_| {})
+    }
+
+    /// [`Self::launch`] under a profile changed by `edit`.
+    fn launch_with(&self, allow_network: bool, edit: impl FnOnce(&mut SandboxPolicy)) -> MxcLaunch {
+        let mut policy = self.policy(allow_network);
+        edit(&mut policy);
+        mxc_launch(&policy, &self.workload()).unwrap()
     }
 }
 
@@ -122,6 +135,22 @@ fn long_form(path: &Path) -> PathBuf {
         Some(plain) => PathBuf::from(plain),
         None => resolved,
     }
+}
+
+/// Git Bash, the shell the bash tool launches on Windows.
+fn git_bash() -> Option<PathBuf> {
+    const KNOWN: &[&str] = &[
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files (x86)\Git\bin\bash.exe",
+    ];
+    let known = KNOWN.iter().map(PathBuf::from).find(|path| path.is_file());
+    known.or_else(|| {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("bash.exe"))
+                .find(|path| path.is_file())
+        })
+    })
 }
 
 /// Run `launch` through the helper. `extra_env` reaches the workload;
@@ -338,4 +367,73 @@ fn a_refused_launch_never_runs_the_command_bare() {
     );
     assert_eq!(code(&output), NOT_SANDBOXED, "{}", report(&output));
     assert!(!target.exists(), "the command ran without its sandbox");
+}
+
+#[test]
+#[ignore = "needs a PSEC-capable Windows host; run with --ignored"]
+fn home_credentials_and_private_directories_are_denied() {
+    require_psec();
+    let home_dir = tempfile::tempdir().unwrap();
+    let private_dir = tempfile::tempdir().unwrap();
+    let home = long_form(home_dir.path());
+    let private = long_form(private_dir.path());
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh").join("id_ed25519"), "KEY").unwrap();
+    std::fs::write(home.join(".bashrc"), "export TOKEN=1\n").unwrap();
+    std::fs::write(home.join("notes.txt"), "notes").unwrap();
+    std::fs::write(private.join("secret.txt"), "SECRET").unwrap();
+    std::fs::create_dir_all(private.join("shared")).unwrap();
+    std::fs::write(private.join("shared").join("note.txt"), "shared").unwrap();
+
+    let fixture = Fixture::new(READ);
+    let profile = |policy: &mut SandboxPolicy| {
+        policy.home = Some(home.clone());
+        policy.private_dirs = vec![private.clone()];
+        policy.private_exceptions = vec![private.join("shared")];
+    };
+    for (source, expected) in [
+        (home.join(".ssh").join("id_ed25519"), REFUSED),
+        (home.join(".bashrc"), REFUSED),
+        (home.join("notes.txt"), DONE),
+        (private.join("secret.txt"), REFUSED),
+        (private.join("shared").join("note.txt"), DONE),
+    ] {
+        let launch = fixture.launch_with(false, |policy| profile(policy));
+        let output = run(
+            &launch,
+            &[("SMOKE_SOURCE", source.display().to_string())],
+            &[],
+        );
+        assert_eq!(
+            code(&output),
+            expected,
+            "{}: {}",
+            source.display(),
+            report(&output)
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a PSEC-capable Windows host with Git for Windows; run with --ignored"]
+fn git_bash_runs_inside_the_sandbox() {
+    require_psec();
+    let bash = git_bash().expect("Git for Windows (bash.exe) was not found");
+    let fixture = Fixture::new("");
+    let mut spec = SpawnSpec::new(bash.display().to_string(), fixture.workspace());
+    // Exit 4: the write inside the root failed. Exit 0: `.env` was readable.
+    spec.args = [
+        "--noprofile",
+        "-c",
+        "echo hi > ok.txt || exit 4; cat ./.env 2>/dev/null && exit 0; exit 3",
+    ]
+    .map(String::from)
+    .into();
+    let launch = mxc_launch(&fixture.policy(false), &spec).unwrap();
+    let output = run(&launch, &[], &[]);
+    assert_eq!(code(&output), REFUSED, "{}", report(&output));
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace().join("ok.txt")).unwrap(),
+        "hi\n"
+    );
 }
