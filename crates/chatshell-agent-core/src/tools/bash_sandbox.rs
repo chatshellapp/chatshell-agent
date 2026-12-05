@@ -628,15 +628,23 @@ mod tests {
 /// End-to-end tests against the real OS sandbox: Seatbelt on macOS,
 /// bubblewrap on Linux. On Linux the tests skip when bubblewrap is
 /// missing unless `CHATSHELL_REQUIRE_BWRAP=1` (set in the Linux container
-/// run) turns a missing backend into a failure.
+/// run) turns a missing backend into a failure. The tests run one at a
+/// time: the private-directory registry is process-global, and under
+/// bubblewrap a registered directory that disappears between policy and
+/// launch fails the mount and kills the session at init.
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod os_sandbox_integration {
     use super::*;
     use crate::sandbox::{SandboxBackend, detect_backend};
     use crate::tools::bash::{BashArgs, BashTool};
     use rig::agent::tool::{Tool as _, ToolContext};
+    use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
+
+    /// Held by every test that may spawn a sandbox. A jail built while
+    /// another test's registered directory exists carries a mask for it.
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     struct Recorder {
         decision: EscalationDecision,
@@ -662,6 +670,10 @@ mod os_sandbox_integration {
         network: Arc<AtomicBool>,
         deltas: ExecutionDeltas,
         drifted: Arc<AtomicBool>,
+        // Declared last so that it is released after the directories and
+        // the session are gone: the next test must not see them half
+        // deleted while they are still registered.
+        _serial: tokio::sync::MutexGuard<'static, ()>,
     }
 
     /// The backend under test, or `None` to skip.
@@ -678,9 +690,20 @@ mod os_sandbox_integration {
         detected
     }
 
-    fn fixture(decision: EscalationDecision) -> Option<Fixture> {
+    async fn fixture(decision: EscalationDecision) -> Option<Fixture> {
+        fixture_in(decision, tempfile::tempdir().unwrap()).await
+    }
+
+    /// [`fixture`] with its directories under `parent`.
+    async fn fixture_under(decision: EscalationDecision, parent: &Path) -> Option<Fixture> {
+        fixture_in(decision, tempfile::tempdir_in(parent).unwrap()).await
+    }
+
+    async fn fixture_in(decision: EscalationDecision, dir: tempfile::TempDir) -> Option<Fixture> {
+        // Taken before the policy reads the registry, held until the
+        // fixture (and its session) is gone.
+        let serial = SERIAL.lock().await;
         let backend = backend()?;
-        let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let root = base.join("work");
         std::fs::create_dir_all(&root).unwrap();
@@ -702,6 +725,7 @@ mod os_sandbox_integration {
                 cwd_drifted: drifted.clone(),
             });
         Some(Fixture {
+            _serial: serial,
             drifted,
             outside: base.join("outside.txt"),
             _dir: dir,
@@ -745,7 +769,7 @@ mod os_sandbox_integration {
 
     #[tokio::test]
     async fn writes_inside_root_and_scratch_succeed() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         let out = run(
@@ -760,7 +784,7 @@ mod os_sandbox_integration {
 
     #[tokio::test]
     async fn ordinary_tools_work_inside_the_sandbox() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         let out = run(
@@ -775,7 +799,7 @@ mod os_sandbox_integration {
 
     #[tokio::test]
     async fn write_outside_root_is_denied_and_escalated() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         let out = run(&f.tool, &format!("echo hi > '{}'", f.outside.display())).await;
@@ -788,7 +812,7 @@ mod os_sandbox_integration {
 
     #[tokio::test]
     async fn a_writable_root_delta_applies_to_one_execution_only() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         let outside_dir = f.outside.parent().unwrap().join("granted");
@@ -818,7 +842,7 @@ mod os_sandbox_integration {
 
     #[tokio::test]
     async fn an_unsandboxed_delta_runs_once_outside_the_sandbox() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         let command = format!("echo hi > '{}'", f.outside.display());
@@ -841,7 +865,7 @@ mod os_sandbox_integration {
 
     #[tokio::test]
     async fn a_reported_denial_keeps_the_sandboxed_result() {
-        let Some(f) = fixture(EscalationDecision::Reported) else {
+        let Some(f) = fixture(EscalationDecision::Reported).await else {
             return;
         };
         let out = run(&f.tool, &format!("echo hi > '{}'", f.outside.display())).await;
@@ -852,7 +876,7 @@ mod os_sandbox_integration {
 
     #[tokio::test]
     async fn approved_retry_runs_once_outside_the_sandbox() {
-        let Some(f) = fixture(EscalationDecision::RetryUnsandboxed) else {
+        let Some(f) = fixture(EscalationDecision::RetryUnsandboxed).await else {
             return;
         };
         let out = run(&f.tool, &format!("echo hi > '{}'", f.outside.display())).await;
@@ -868,6 +892,7 @@ mod os_sandbox_integration {
     async fn workspace_root_cannot_be_renamed() {
         // Make the parent writable too (it is the scratch root), so only
         // the anchor deny on the workspace root can stop the rename.
+        let _serial = SERIAL.lock().await;
         let Some(backend) = backend() else {
             return;
         };
@@ -907,7 +932,7 @@ mod os_sandbox_integration {
 
     #[tokio::test]
     async fn blocked_file_names_are_unreadable() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         std::fs::write(f.root.join(".env"), "SECRET=1").unwrap();
@@ -917,7 +942,7 @@ mod os_sandbox_integration {
 
     #[tokio::test]
     async fn policy_denied_reads_fail_and_escalate() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         // A registered private directory (as the desktop registers its
@@ -951,7 +976,7 @@ mod os_sandbox_integration {
 
     #[tokio::test]
     async fn private_exceptions_are_readable_in_the_jail() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         let private = f.outside.with_file_name("app-data-with-skills");
@@ -977,7 +1002,7 @@ mod os_sandbox_integration {
 
     #[tokio::test]
     async fn git_hooks_stay_read_only() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         // Initialize outside the sandbox: the hooks directory must exist
@@ -1002,7 +1027,7 @@ mod os_sandbox_integration {
 
     #[tokio::test]
     async fn git_dir_cannot_be_moved_aside_to_plant_hooks() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         let init = std::process::Command::new("git")
@@ -1048,7 +1073,7 @@ mod os_sandbox_integration {
 
     #[tokio::test]
     async fn host_processes_are_not_visible() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         if !cfg!(target_os = "linux") {
@@ -1088,7 +1113,7 @@ else:
         if !cfg!(target_os = "macos") || std::env::var("CARGO_MANIFEST_DIR").is_err() {
             return;
         }
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         std::fs::write(f.root.join("probe.py"), PROCARGS_PROBE).unwrap();
@@ -1120,7 +1145,7 @@ else:
 
     #[tokio::test]
     async fn tls_works_without_the_keychain_service() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         f.network.store(true, Ordering::SeqCst);
@@ -1137,7 +1162,7 @@ else:
 
     #[tokio::test]
     async fn network_is_blocked_and_escalates_as_network() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         let out = run(
@@ -1153,7 +1178,7 @@ else:
 
     #[tokio::test]
     async fn allowing_network_restarts_the_session_with_network() {
-        let Some(f) = fixture(EscalationDecision::AllowNetworkSession) else {
+        let Some(f) = fixture(EscalationDecision::AllowNetworkSession).await else {
             return;
         };
         let out = run(
@@ -1167,7 +1192,7 @@ else:
 
     #[tokio::test]
     async fn environment_is_minimized() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         // Cargo sets this for the test process; bash must not inherit it.
@@ -1219,7 +1244,7 @@ else:
 
     #[tokio::test]
     async fn absorbed_redirects_carry_no_security_notice() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         let out = run(&f.tool, "echo hi > out.txt && cat out.txt").await;
@@ -1238,7 +1263,7 @@ else:
 
     #[tokio::test]
     async fn drift_follows_the_directory_the_shell_reports() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         let drifted = f.drifted.clone();
@@ -1260,7 +1285,14 @@ else:
 
     #[tokio::test]
     async fn literal_tmp_is_writable_in_the_jail() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        // The temp channel is off for a workspace under `/tmp` (the bind
+        // would hide it), so on Linux the fixture lives in the home directory.
+        let base = if cfg!(target_os = "linux") {
+            dirs::home_dir().unwrap()
+        } else {
+            std::env::temp_dir()
+        };
+        let Some(f) = fixture_under(EscalationDecision::Deny, &base).await else {
             return;
         };
         let name = format!("chatshell-fa3-{}", std::process::id());
@@ -1278,7 +1310,7 @@ else:
     #[tokio::test]
     async fn blocklist_follows_the_directory_the_command_runs_in() {
         // Jailed, so even a regression could not touch the real file.
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         let home = dirs::home_dir().unwrap().display().to_string();
@@ -1299,7 +1331,7 @@ else:
 
     #[tokio::test]
     async fn an_authorized_delta_lets_cp_overwrite_into_an_existing_directory() {
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         let dest = f.root.with_file_name("dest");
@@ -1342,7 +1374,7 @@ else:
 
     #[tokio::test]
     async fn a_refusal_the_host_shares_raises_no_card() {
-        let Some(f) = fixture(EscalationDecision::RetryUnsandboxed) else {
+        let Some(f) = fixture(EscalationDecision::RetryUnsandboxed).await else {
             return;
         };
         // Only where this process is itself refused (macOS privacy controls
@@ -1363,7 +1395,7 @@ else:
     #[tokio::test]
     async fn a_shell_that_hides_its_directory_still_meets_the_blocklist() {
         // Jailed, so even a regression could not touch the real file.
-        let Some(f) = fixture(EscalationDecision::Deny) else {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
         let blocked = |out: &str| out.starts_with("ERR") && out.contains("protected user file");
