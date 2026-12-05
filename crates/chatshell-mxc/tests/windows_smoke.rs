@@ -415,7 +415,7 @@ fn home_credentials_and_private_directories_are_denied() {
 }
 
 #[test]
-#[ignore = "needs a PSEC-capable Windows host with Git for Windows; run with --ignored"]
+#[ignore = "blocked upstream on stock Git for Windows (MSYS2 cannot initialize in a PSEC, microsoft/mxc#1061); run with --ignored"]
 fn git_bash_runs_inside_the_sandbox() {
     require_psec();
     let bash = git_bash().expect("Git for Windows (bash.exe) was not found");
@@ -436,4 +436,39 @@ fn git_bash_runs_inside_the_sandbox() {
         std::fs::read_to_string(fixture.workspace().join("ok.txt")).unwrap(),
         "hi\n"
     );
+}
+
+#[test]
+#[ignore = "exploratory: set CHATSHELL_SMOKE_BUSYBOX to a busybox.exe; run with --ignored"]
+fn busybox_runs_inside_the_sandbox() {
+    require_psec();
+    let busybox = std::env::var_os("CHATSHELL_SMOKE_BUSYBOX")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .expect(
+            "set CHATSHELL_SMOKE_BUSYBOX to a busybox.exe (MinGit's busybox variant ships one)",
+        );
+    let fixture = Fixture::new("");
+    let mut spec = SpawnSpec::new(busybox.display().to_string(), fixture.workspace());
+    // 4: the write inside the root failed. 5: a subshell failed. 6: a
+    // pipeline failed. 0: `.env` was readable.
+    spec.args = [
+        "sh",
+        "-c",
+        "echo hi > ok.txt || exit 4; cat ./.env 2>/dev/null && exit 0; \
+         (echo sub) > sub.txt 2>/dev/null || exit 5; \
+         echo pipe | tr a-z A-Z > pipe.txt 2>/dev/null || exit 6; exit 3",
+    ]
+    .map(String::from)
+    .into();
+    let launch = mxc_launch(&fixture.policy(false), &spec).unwrap();
+    let output = run(&launch, &[], &[]);
+    assert_eq!(code(&output), REFUSED, "{}", report(&output));
+    for (name, expected) in [("ok.txt", "hi"), ("sub.txt", "sub"), ("pipe.txt", "PIPE")] {
+        let found = std::fs::read_to_string(fixture.workspace().join(name))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        assert_eq!(found, expected, "{name}");
+    }
 }
