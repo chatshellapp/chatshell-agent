@@ -573,6 +573,24 @@ pub fn encrypted_snapshot_name(target: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// True for a name-collision copy of the encrypted artifact that iCloud
+/// Drive creates when two devices each create `snapshot.db.enc` without
+/// seeing the other's file (`snapshot.db 2.enc`, `snapshot.db 13.enc`).
+/// Publishing writes a temp file and renames it over the artifact, which
+/// the provider treats as a new item; a device whose view of the server is
+/// stale (incident 2026-12-05: the Mac's iCloud account lost its CloudKit
+/// token for a week) then lands its whole snapshot in such a copy, where
+/// no engine looked.
+pub fn is_collision_copy_name(name: &str) -> bool {
+    let Some(stem) = ENCRYPTED_SNAPSHOT_FILE.strip_suffix(".enc") else {
+        return false;
+    };
+    name.strip_prefix(stem)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .and_then(|rest| rest.strip_suffix(".enc"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Compress `src` into `dst` (zstd level 3). Level 3 measured ~70% size
 /// reduction on the real database with compression time comparable to the
 /// `VACUUM INTO` itself; higher levels cost 8x CPU for a few more percent.
@@ -1037,6 +1055,10 @@ pub struct SyncEngine {
     force_first_flush: bool,
     /// Age threshold for [`sweep_stale_staged`]; tests shrink it to zero.
     staged_max_age: std::time::Duration,
+    /// Collision copies this process could not absorb (wrong key, not
+    /// downloaded yet), so the warning is logged once per copy, not on
+    /// every pass.
+    unabsorbable_copies: std::collections::HashSet<String>,
     /// Test hook run between the encrypted header probe and the full
     /// artifact read, to simulate the provider swapping file versions.
     #[cfg(test)]
@@ -1208,6 +1230,7 @@ impl SyncEngine {
             last_publish_at: None,
             force_first_flush: false,
             staged_max_age: STALE_STAGED_AGE,
+            unabsorbable_copies: std::collections::HashSet::new(),
             #[cfg(test)]
             after_header_probe: None,
         };
@@ -1454,87 +1477,143 @@ impl SyncEngine {
 
     fn sync_now_inner(&mut self, manual: bool) -> Result<SyncOutcome> {
         if self.crypto.is_some() {
-            let enc = encrypted_snapshot_name(&self.snapshot_path());
-            if !enc.exists() {
-                // First run in this cloud dir: publish so the other side
+            // Absorb collision copies first: their rows join the local
+            // union, so the pass below publishes them under the real name
+            // (the watermark / local-ahead checks see the new rows).
+            let absorbed = self.absorb_collision_copies();
+            let mut outcome = self.sync_now_encrypted(manual)?;
+            outcome.rows_merged += absorbed;
+            return Ok(outcome);
+        }
+        let staged = self.stage_remote_snapshot()?;
+        match staged {
+            Some((snapshot, is_temp)) => {
+                let result = self.sync_against(&snapshot, manual);
+                if is_temp {
+                    let _ = std::fs::remove_file(&snapshot);
+                }
+                result
+            }
+            None => {
+                // First run on this device: publish so the other side
                 // can see us.
                 self.publish()?;
-                return Ok(SyncOutcome {
+                Ok(SyncOutcome {
                     action: "published-initial".into(),
                     ..Default::default()
-                });
+                })
             }
-            let header = sync_crypto::read_artifact_header(&enc).map_err(anyhow::Error::from)?;
-            if let Some(crypto) = self.crypto.as_mut() {
-                crypto.adopt_slot_from(&header);
-            }
-            let action = plan_sync_header(&self.conn, &header)?;
-            match action {
-                SyncAction::UpToDate => self.up_to_date_tail(manual),
-                SyncAction::Adopt | SyncAction::Merge => {
-                    // The header probe and the full read are two opens of
-                    // a file the cloud provider replaces in place. When it
-                    // swaps versions in between (two devices published
-                    // from the same base and the provider is resolving the
-                    // conflict), the payload belongs to a different
-                    // artifact than the probed header. Planning and the
-                    // merged-remote marker must follow the header of the
-                    // bytes actually decrypted: recording the probed
-                    // header after merging other content marked a peer's
-                    // artifact as merged while its rows never arrived, so
-                    // every later pass skipped it (real-device finding
-                    // 2026-11-13: an iOS conversation stranded this way).
-                    #[cfg(test)]
-                    if let Some(hook) = self.after_header_probe.as_mut() {
-                        hook();
-                    }
-                    let (staged, staged_header) = self.stage_encrypted(&enc)?;
-                    let outcome = if staged_header == header {
-                        self.merge_against_staged(&staged, Some(&header), action, manual)
-                    } else {
+        }
+    }
+
+    /// Merge every decryptable collision copy in the cloud dir into the
+    /// local database and delete it. The merge is the same lossless union
+    /// as any pass; the rows then ship in this pass's publish. Copies that
+    /// cannot be read or decrypted (not downloaded yet, another key) stay
+    /// in place and are retried next pass. Returns the rows merged.
+    fn absorb_collision_copies(&mut self) -> usize {
+        let Ok(entries) = std::fs::read_dir(&self.cloud_dir) else {
+            return 0;
+        };
+        let mut copies: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(is_collision_copy_name))
+            .map(|e| e.path())
+            .collect();
+        copies.sort();
+        let mut total = 0;
+        for copy in copies {
+            let name = copy
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match self.absorb_collision_copy(&copy) {
+                Ok(rows) => {
+                    self.unabsorbable_copies.remove(&name);
+                    tracing::info!(copy = %name, rows, "absorbed a sync artifact collision copy");
+                    total += rows;
+                }
+                Err(err) => {
+                    if self.unabsorbable_copies.insert(name.clone()) {
                         tracing::warn!(
-                            probed = %header.sync_version,
-                            read = %staged_header.sync_version,
-                            "cloud artifact changed between the header probe and \
-                             the full read; planning from the bytes read"
+                            copy = %name,
+                            "sync artifact collision copy not absorbed yet: {err:#}"
                         );
-                        if let Some(crypto) = self.crypto.as_mut() {
-                            crypto.adopt_slot_from(&staged_header);
-                        }
-                        match plan_sync_header(&self.conn, &staged_header) {
-                            Ok(SyncAction::UpToDate) => self.up_to_date_tail(manual),
-                            Ok(action) => self.merge_against_staged(
-                                &staged,
-                                Some(&staged_header),
-                                action,
-                                manual,
-                            ),
-                            Err(err) => Err(err),
-                        }
-                    };
-                    let _ = std::fs::remove_file(&staged);
-                    outcome
+                    }
                 }
             }
-        } else {
-            let staged = self.stage_remote_snapshot()?;
-            match staged {
-                Some((snapshot, is_temp)) => {
-                    let result = self.sync_against(&snapshot, manual);
-                    if is_temp {
-                        let _ = std::fs::remove_file(&snapshot);
+        }
+        total
+    }
+
+    fn absorb_collision_copy(&mut self, copy: &Path) -> Result<usize> {
+        let (staged, _) = self.stage_encrypted(copy)?;
+        let merged = merge_remote(&self.conn, &staged, self.tables);
+        let _ = std::fs::remove_file(&staged);
+        let report = merged?;
+        std::fs::remove_file(copy)
+            .with_context(|| format!("remove absorbed copy {}", copy.display()))?;
+        Ok(report.total_inserted() + report.total_updated())
+    }
+
+    fn sync_now_encrypted(&mut self, manual: bool) -> Result<SyncOutcome> {
+        let enc = encrypted_snapshot_name(&self.snapshot_path());
+        if !enc.exists() {
+            // First run in this cloud dir: publish so the other side
+            // can see us.
+            self.publish()?;
+            return Ok(SyncOutcome {
+                action: "published-initial".into(),
+                ..Default::default()
+            });
+        }
+        let header = sync_crypto::read_artifact_header(&enc).map_err(anyhow::Error::from)?;
+        if let Some(crypto) = self.crypto.as_mut() {
+            crypto.adopt_slot_from(&header);
+        }
+        let action = plan_sync_header(&self.conn, &header)?;
+        match action {
+            SyncAction::UpToDate => self.up_to_date_tail(manual),
+            SyncAction::Adopt | SyncAction::Merge => {
+                // The header probe and the full read are two opens of
+                // a file the cloud provider replaces in place. When it
+                // swaps versions in between (two devices published
+                // from the same base and the provider is resolving the
+                // conflict), the payload belongs to a different
+                // artifact than the probed header. Planning and the
+                // merged-remote marker must follow the header of the
+                // bytes actually decrypted: recording the probed
+                // header after merging other content marked a peer's
+                // artifact as merged while its rows never arrived, so
+                // every later pass skipped it (real-device finding
+                // 2026-11-13: an iOS conversation stranded this way).
+                #[cfg(test)]
+                if let Some(hook) = self.after_header_probe.as_mut() {
+                    hook();
+                }
+                let (staged, staged_header) = self.stage_encrypted(&enc)?;
+                let outcome = if staged_header == header {
+                    self.merge_against_staged(&staged, Some(&header), action, manual)
+                } else {
+                    tracing::warn!(
+                        probed = %header.sync_version,
+                        read = %staged_header.sync_version,
+                        "cloud artifact changed between the header probe and \
+                         the full read; planning from the bytes read"
+                    );
+                    if let Some(crypto) = self.crypto.as_mut() {
+                        crypto.adopt_slot_from(&staged_header);
                     }
-                    result
-                }
-                None => {
-                    // First run on this device: publish so the other side
-                    // can see us.
-                    self.publish()?;
-                    Ok(SyncOutcome {
-                        action: "published-initial".into(),
-                        ..Default::default()
-                    })
-                }
+                    match plan_sync_header(&self.conn, &staged_header) {
+                        Ok(SyncAction::UpToDate) => self.up_to_date_tail(manual),
+                        Ok(action) => {
+                            self.merge_against_staged(&staged, Some(&staged_header), action, manual)
+                        }
+                        Err(err) => Err(err),
+                    }
+                };
+                let _ = std::fs::remove_file(&staged);
+                outcome
             }
         }
     }
@@ -2665,6 +2744,100 @@ CREATE TABLE conversations (
             )
             .unwrap()
             > 0
+    }
+
+    #[test]
+    fn collision_copy_names() {
+        assert!(is_collision_copy_name("snapshot.db 2.enc"));
+        assert!(is_collision_copy_name("snapshot.db 13.enc"));
+        assert!(!is_collision_copy_name("snapshot.db.enc"));
+        assert!(!is_collision_copy_name("snapshot.db .enc"));
+        assert!(!is_collision_copy_name("snapshot.db 2a.enc"));
+        assert!(!is_collision_copy_name("snapshot.db 2.enc.icloud"));
+        assert!(!is_collision_copy_name("snapshot.db.tmp-01a18d70.enc"));
+        assert!(!is_collision_copy_name("blobs 2.enc"));
+    }
+
+    /// Incident 2026-12-05: the Mac's iCloud account could not get a
+    /// CloudKit token for a week, so its view of the container went stale.
+    /// Its publish then collided by name with the iPhones' newer artifact
+    /// and iCloud kept the Mac's snapshot as `snapshot.db N.enc`, which no
+    /// engine read: every device reported up-to-date while the Mac's rows
+    /// never arrived. A pass must absorb such copies and ship their rows
+    /// under the real name.
+    #[test]
+    fn collision_copy_rows_are_absorbed_and_republished() {
+        let space = dir("collision");
+        let a_path = space.path().join("a.db");
+        let b_path = space.path().join("b.db");
+        let cloud = space.path().join("cloud");
+        std::fs::create_dir_all(&cloud).unwrap();
+        seed(&a_path, "a1", "from A");
+        seed(&b_path, "b1", "from B");
+        let group = weak_crypto();
+        let mut a = encrypted_engine(
+            &a_path,
+            cloud.clone(),
+            space.path().join("ca"),
+            group.clone(),
+        );
+        let mut b = encrypted_engine(
+            &b_path,
+            cloud.clone(),
+            space.path().join("cb"),
+            group.clone(),
+        );
+        a.min_publish_interval = std::time::Duration::ZERO;
+        b.min_publish_interval = std::time::Duration::ZERO;
+        let enc = encrypted_snapshot_name(&cloud.join(SNAPSHOT_FILE));
+
+        a.sync_now().unwrap();
+        b.sync_now().unwrap();
+        a.sync_now().unwrap();
+        b.sync_now().unwrap();
+        let base = std::fs::read(&enc).unwrap();
+
+        // A publishes from a stale view; the provider keeps B's file under
+        // the real name and A's as a numbered copy.
+        add_conv(&a, "a2", "stranded desktop write");
+        a.sync_now_manual().unwrap();
+        let copy = cloud.join("snapshot.db 2.enc");
+        std::fs::rename(&enc, &copy).unwrap();
+        std::fs::write(&enc, &base).unwrap();
+
+        let out = b.sync_now().unwrap();
+        assert!(out.rows_merged > 0, "{out:?}");
+        assert!(out.republished, "{out:?}");
+        assert!(has_conv(&b, "a2"));
+        assert!(!copy.exists(), "an absorbed copy is removed");
+
+        // The union now lives under the real name: A converges on it and
+        // a fresh reader of the artifact sees the stranded row.
+        a.sync_now().unwrap();
+        assert!(has_conv(&a, "b1"));
+        let c_path = space.path().join("c.db");
+        seed(&c_path, "c1", "from C");
+        let mut c = encrypted_engine(&c_path, cloud.clone(), space.path().join("cc"), group);
+        c.sync_now().unwrap();
+        assert!(has_conv(&c, "a2"));
+    }
+
+    #[test]
+    fn unreadable_collision_copy_is_kept_and_does_not_fail_the_pass() {
+        let space = dir("collision-bad");
+        let db = space.path().join("a.db");
+        let cloud = space.path().join("cloud");
+        std::fs::create_dir_all(&cloud).unwrap();
+        seed(&db, "a1", "from A");
+        let mut a = encrypted_engine(&db, cloud.clone(), space.path().join("ca"), weak_crypto());
+        a.sync_now().unwrap();
+        let copy = cloud.join("snapshot.db 3.enc");
+        std::fs::write(&copy, b"not an artifact").unwrap();
+
+        let out = a.sync_now().unwrap();
+        assert_eq!(out.rows_merged, 0);
+        assert!(copy.exists(), "an unreadable copy is left for a later pass");
+        assert!(a.unabsorbable_copies.contains("snapshot.db 3.enc"));
     }
 
     /// Real-device finding 2026-11-13: desktop and iOS both published
