@@ -196,6 +196,8 @@ mod tests {
         );
     }
 
+    // Bash syntax with POSIX paths: a Windows path is not a bash word.
+    #[cfg(unix)]
     #[test]
     fn out_of_root_writes_get_their_parent_directory() {
         let (_dir, ctx, outside) = fixture();
@@ -210,6 +212,8 @@ mod tests {
         assert!(!delta.network);
     }
 
+    // Bash syntax with POSIX paths: a Windows path is not a bash word.
+    #[cfg(unix)]
     #[test]
     fn deletions_get_a_root_that_can_remove_the_directory() {
         let (_dir, ctx, outside) = fixture();
@@ -273,6 +277,8 @@ mod tests {
         );
     }
 
+    // Bash syntax with POSIX paths: a Windows path is not a bash word.
+    #[cfg(unix)]
     #[test]
     fn copying_into_an_existing_directory_opens_that_directory() {
         let (_dir, ctx, outside) = fixture();

@@ -2591,7 +2591,11 @@ mod tests {
 
     #[test]
     fn comma_lists_parse_except_a_quoted_element_before_a_bare_word() {
-        for command in ["Remove-Item a, b", "Remove-Item a,'b'", "Remove-Item 'a', 'b'"] {
+        for command in [
+            "Remove-Item a, b",
+            "Remove-Item a,'b'",
+            "Remove-Item 'a', 'b'",
+        ] {
             assert!(classify_command(command, CORE).ast_available, "{command}");
         }
         // A grammar gap: fails closed (unparsed), never silently allowed.

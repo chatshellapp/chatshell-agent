@@ -104,12 +104,14 @@ impl Tool for KillShellTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::tools::bash::{BashArgs, BashTool};
     use rig::agent::tool::ToolContext;
     use std::sync::Arc;
 
     /// Spawn a real bash session through the public path: run one command via
     /// BashTool so it lazily creates the session inside the shared handle.
+    #[cfg(unix)]
     async fn live_session() -> SharedBashSession {
         let cwd = std::env::temp_dir().to_string_lossy().to_string();
         let tool: BashTool = BashTool::with_session(
@@ -143,6 +145,8 @@ mod tests {
         );
     }
 
+    // Spawns bash (macOS and Linux; Windows runs PowerShell).
+    #[cfg(unix)]
     #[tokio::test]
     async fn terminates_an_active_session_and_empties_the_slot() {
         let session = live_session().await;

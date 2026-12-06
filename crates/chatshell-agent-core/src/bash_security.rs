@@ -1806,11 +1806,20 @@ pub(crate) struct WriteScope {
 
 impl WriteScope {
     pub(crate) fn new(workspace: &std::path::Path, extra_roots: &[std::path::PathBuf]) -> Self {
+        // As given, canonical, and (Windows) the canonical form without
+        // its `\\?\` prefix: a target may be spelled either way.
         let spellings = |roots: Vec<std::path::PathBuf>| -> Vec<std::path::PathBuf> {
             roots
                 .iter()
                 .flat_map(|root| {
-                    std::iter::once(root.clone()).chain(std::fs::canonicalize(root).ok())
+                    let canonical = std::fs::canonicalize(root).ok();
+                    let simplified = canonical.clone().map(crate::sandbox::simplify_verbatim);
+                    std::iter::once(root.clone())
+                        .chain(canonical)
+                        .chain(simplified)
+                        .chain(std::iter::once(crate::sandbox::simplify_verbatim(
+                            root.clone(),
+                        )))
                 })
                 .collect()
         };
@@ -3352,6 +3361,8 @@ mod tests {
         assert!(outside_deletion_target("rm link/f", ws, None, &[]).is_some());
     }
 
+    // Bash syntax with POSIX paths: a Windows path is not a bash word.
+    #[cfg(unix)]
     #[test]
     fn outside_write_targets_are_found() {
         let root = tempfile::tempdir_in(dirs::home_dir().unwrap()).unwrap();

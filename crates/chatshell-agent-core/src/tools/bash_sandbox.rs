@@ -638,6 +638,8 @@ mod tests {
         );
     }
 
+    // bubblewrap read masks report POSIX paths (Linux only).
+    #[cfg(unix)]
     #[test]
     fn permission_denied_counts_only_on_blocked_paths() {
         let home = dirs::home_dir().unwrap();

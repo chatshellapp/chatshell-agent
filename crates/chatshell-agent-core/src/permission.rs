@@ -930,6 +930,8 @@ mod tests {
         );
     }
 
+    // A POSIX file URI (`file:///tmp`) has no drive on Windows.
+    #[cfg(unix)]
     #[test]
     fn file_uri_path_only_accepts_file_scheme() {
         assert_eq!(
@@ -1466,6 +1468,126 @@ mod tests {
         assert_eq!(
             grant_scope("bash", &json!({ "command": "& $tool" }), ctx.dialect),
             None
+        );
+    }
+
+    /// A jail fixture spelled as the desktop passes it: plain paths (no
+    /// `\\?\` prefix on Windows), workspace and scratch under one base.
+    fn ps_jail() -> (tempfile::TempDir, PathBuf, PathBuf, GateContext) {
+        let root = tempfile::tempdir_in(dirs::home_dir().unwrap()).unwrap();
+        let base = crate::sandbox::simplify_verbatim(root.path().canonicalize().unwrap());
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(base.join("scratch")).unwrap();
+        let ctx = GateContext {
+            scratch_dir: Some(base.join("scratch")),
+            ..ps_ctx(&ws, true)
+        };
+        (root, ws, outside, ctx)
+    }
+
+    fn ps_outcome(mode: PermissionMode, ctx: &GateContext, args: Value) -> String {
+        outcome(&resolve_in(
+            mode,
+            ctx,
+            "bash",
+            &args,
+            &SessionGrants::default(),
+        ))
+    }
+
+    #[test]
+    fn powershell_jailed_ask_matrix() {
+        let (_root, ws, outside, ctx) = ps_jail();
+        let ask = |ctx: &GateContext, cmd: &str| {
+            ps_outcome(PermissionMode::Ask, ctx, json!({ "command": cmd }))
+        };
+        let out = outside.display();
+        assert_eq!(ask(&ctx, "Get-ChildItem -Force"), "allow");
+        assert_eq!(ask(&ctx, "'x' > src/x.ts"), "allow");
+        assert_eq!(ask(&ctx, "Get-ChildItem 2>&1 > $null"), "allow");
+        assert_eq!(
+            ask(
+                &ctx,
+                &format!("'x' > '{}'", ws.join("src").join("y.ts").display())
+            ),
+            "allow"
+        );
+        assert_eq!(ask(&ctx, &format!("'x' > '{out}/log'")), "prompt");
+        assert_eq!(ask(&ctx, &format!("Copy-Item a '{out}'")), "prompt");
+        assert_eq!(ask(&ctx, "'x' > $target"), "Security");
+        assert_eq!(ask(&ctx, "Set-Location ..; 'x' > out.txt"), "Security");
+        assert_eq!(ask(&ctx, "Invoke-Expression $code"), "Security");
+        assert_eq!(
+            ask(&ctx, "Invoke-WebRequest https://example.com"),
+            "Network"
+        );
+        // A drifted session: relative targets are unprovable, absolute
+        // ones are not.
+        let drifted = GateContext {
+            cwd_drifted: true,
+            ..ctx.clone()
+        };
+        assert_eq!(ask(&drifted, "'x' > out.txt"), "Security");
+        assert_eq!(
+            ask(
+                &drifted,
+                &format!("'x' > '{}'", ws.join("out.txt").display())
+            ),
+            "allow"
+        );
+        // Without a workspace the scratch is the root.
+        let scratch_only = GateContext {
+            workspace: None,
+            ..ctx.clone()
+        };
+        assert_eq!(ask(&scratch_only, "'x' > out.txt"), "allow");
+        assert_eq!(
+            ask(&scratch_only, &format!("Copy-Item x '{out}/f'")),
+            "prompt"
+        );
+        // No backend: per-command prompts; redirections keep their warning.
+        let bare = GateContext {
+            sandbox_available: false,
+            ..ctx.clone()
+        };
+        assert_eq!(ask(&bare, "Get-ChildItem"), "prompt");
+        assert_eq!(ask(&bare, "'x' > src/x.ts"), "Security");
+    }
+
+    #[test]
+    fn powershell_escapes_open_the_right_roots() {
+        let (_root, _ws, outside, ctx) = ps_jail();
+        let plain = |p: &std::path::Path| crate::sandbox::simplify_verbatim(p.to_path_buf());
+        let roots = |command: String| {
+            crate::judgment::delta::escape_delta(&json!({ "command": command }), &ctx, None)
+                .delta
+                .map(|d| {
+                    d.writable_roots
+                        .iter()
+                        .map(|r| plain(r))
+                        .collect::<Vec<_>>()
+                })
+        };
+        let out = outside.display();
+        assert_eq!(
+            roots(format!("'x' > '{out}/a.txt'")),
+            Some(vec![outside.clone()])
+        );
+        assert_eq!(
+            roots(format!("Copy-Item a '{out}'")),
+            Some(vec![outside.clone()])
+        );
+        let expected = if cfg!(target_os = "linux") {
+            outside.parent().unwrap().to_path_buf()
+        } else {
+            outside.clone()
+        };
+        assert_eq!(
+            roots(format!("Remove-Item -Recurse '{out}'")),
+            Some(vec![expected])
         );
     }
 
@@ -2457,6 +2579,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct Jail {
         _root: tempfile::TempDir,
         ws: PathBuf,
@@ -2499,6 +2622,8 @@ mod tests {
         ))
     }
 
+    // Bash syntax with POSIX paths: a Windows path is not a bash word.
+    #[cfg(unix)]
     #[test]
     fn contained_redirects_absorb_in_both_jailed_modes() {
         let j = jail();
@@ -2562,6 +2687,8 @@ mod tests {
         }
     }
 
+    // Bash syntax with POSIX paths: a Windows path is not a bash word.
+    #[cfg(unix)]
     #[test]
     fn redirect_absorption_needs_a_provable_cwd() {
         let j = jail();
@@ -2637,6 +2764,8 @@ mod tests {
         );
     }
 
+    // Bash syntax with POSIX paths: a Windows path is not a bash word.
+    #[cfg(unix)]
     #[test]
     fn jailed_ask_resolver_matrix() {
         let j = jail();
@@ -2674,6 +2803,8 @@ mod tests {
         );
     }
 
+    // Bash syntax with POSIX paths: a Windows path is not a bash word.
+    #[cfg(unix)]
     #[test]
     fn scratch_is_the_analysis_root_without_a_workspace() {
         let j = jail();

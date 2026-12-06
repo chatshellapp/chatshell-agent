@@ -1454,6 +1454,7 @@ fn powershell_description(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn failing_launcher(script: &str) -> SpawnSpec {
         SpawnSpec {
             program: "/bin/sh".into(),
@@ -1463,6 +1464,8 @@ mod tests {
         }
     }
 
+    // Spawns bash (macOS and Linux; Windows runs PowerShell).
+    #[cfg(unix)]
     #[tokio::test]
     async fn launcher_failure_reports_status_and_stderr() {
         let err = BashSession::new(
@@ -1478,6 +1481,8 @@ mod tests {
         );
     }
 
+    // Spawns bash (macOS and Linux; Windows runs PowerShell).
+    #[cfg(unix)]
     #[tokio::test]
     async fn chatty_launcher_does_not_block_and_keeps_the_tail() {
         let err = BashSession::new(
@@ -1495,6 +1500,8 @@ mod tests {
         assert!(err.len() < 1200, "report not bounded: {} bytes", err.len());
     }
 
+    // Spawns bash (macOS and Linux; Windows runs PowerShell).
+    #[cfg(unix)]
     #[tokio::test]
     async fn launcher_report_strips_terminal_escapes() {
         let err = BashSession::new(
@@ -1565,11 +1572,11 @@ mod tests {
         assert!(BashTool::<TokioSpawner>::check_dangerous("chmod -R 777 /tmp").is_none());
     }
 
-    /// Driver tests against a real `pwsh` (PS-3): `CHATSHELL_TEST_PWSH`, or
-    /// `pwsh` on `PATH`. Skipped when neither exists.
+    /// Driver tests against a real PowerShell (PS-3): `CHATSHELL_TEST_PWSH`,
+    /// `pwsh` on `PATH`, or on Windows the platform's PowerShell (5.1 is
+    /// always there). Skipped elsewhere when none exists.
     mod powershell {
         use super::*;
-        use crate::shell_dialect::PsEdition;
         use std::time::Instant;
 
         fn pwsh() -> Option<PathBuf> {
@@ -1582,17 +1589,20 @@ mod tests {
                 .find(|candidate| candidate.is_file())
         }
 
+        fn profile() -> Option<ShellProfile> {
+            match pwsh() {
+                Some(program) => Some(ShellProfile::PowerShell {
+                    edition: crate::shell_resolver::edition_of(&program),
+                    program,
+                    version: None,
+                }),
+                None => crate::shell_resolver::platform_shell(false)
+                    .filter(|shell| shell.dialect().is_powershell()),
+            }
+        }
+
         fn tool(dir: &std::path::Path) -> Option<BashTool> {
-            let program = pwsh()?;
-            Some(
-                BashTool::with_working_directory(dir.display().to_string()).with_shell(
-                    ShellProfile::PowerShell {
-                        program,
-                        edition: PsEdition::Core,
-                        version: None,
-                    },
-                ),
-            )
+            Some(BashTool::with_working_directory(dir.display().to_string()).with_shell(profile()?))
         }
 
         async fn run(tool: &BashTool, command: &str) -> String {
@@ -1610,10 +1620,71 @@ mod tests {
             }
         }
 
+        /// A pid written by the command (5.1's `Out-File` may add a BOM).
+        fn read_pid(path: &std::path::Path) -> String {
+            let bytes = std::fs::read(path).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            text.trim_matches(|c: char| !c.is_ascii_digit()).to_string()
+        }
+
         #[cfg(unix)]
         fn alive(pid: &str) -> bool {
             let pid: i32 = pid.trim().parse().unwrap();
             unsafe { libc::kill(pid, 0) == 0 }
+        }
+
+        #[cfg(windows)]
+        fn alive(pid: &str) -> bool {
+            let output = std::process::Command::new("tasklist.exe")
+                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                .output()
+                .unwrap();
+            let listed = format!("\"{pid}\"");
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line.split(',').nth(1) == Some(listed.as_str()))
+        }
+
+        /// A 60-second child process the command starts and records.
+        #[cfg(windows)]
+        const WINDOWS_CHILD: &str = "$p = Start-Process -FilePath ping.exe -ArgumentList '-n','60','127.0.0.1' -WindowStyle Hidden -PassThru; Set-Content -Path child.pid -Value $p.Id -Encoding ascii";
+
+        #[cfg(windows)]
+        #[tokio::test]
+        async fn a_timeout_kills_the_whole_tree_on_windows() {
+            let dir = tempfile::tempdir().unwrap();
+            let Some(tool) = tool(dir.path()) else { return };
+            let out = run_with(
+                &tool,
+                json!({ "command": format!("{WINDOWS_CHILD}; Start-Sleep 60"), "timeout": 5 }),
+            )
+            .await;
+            assert!(out.contains("timed out"), "{out}");
+            let pid = read_pid(&dir.path().join("child.pid"));
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!alive(&pid), "child {pid} outlived the timeout");
+        }
+
+        #[cfg(windows)]
+        #[tokio::test]
+        async fn background_processes_live_until_kill_shell_on_windows() {
+            let dir = tempfile::tempdir().unwrap();
+            let Some(tool) = tool(dir.path()) else { return };
+            let out = run(&tool, WINDOWS_CHILD).await;
+            let pid = read_pid(&dir.path().join("child.pid"));
+            assert!(
+                alive(&pid),
+                "background process ended with its command: {out}"
+            );
+            let kill = crate::tools::KillShellTool::new(tool.session_handle()).for_powershell(true);
+            kill.call(
+                &mut rig::agent::tool::ToolContext::default(),
+                crate::tools::KillShellArgs {},
+            )
+            .await
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!alive(&pid), "background process {pid} survived kill_shell");
         }
 
         #[tokio::test]
@@ -1729,7 +1800,7 @@ mod tests {
             )
             .await;
             assert!(out.contains("timed out"), "{out}");
-            let pid = std::fs::read_to_string(dir.path().join("child.pid")).unwrap();
+            let pid = read_pid(&dir.path().join("child.pid"));
             std::thread::sleep(Duration::from_millis(300));
             assert!(!alive(&pid), "child {pid} outlived the timeout");
         }
@@ -1744,7 +1815,7 @@ mod tests {
                 "sh -c 'sleep 60 > /dev/null 2>&1 & echo $! > bg.pid'",
             )
             .await;
-            let pid = std::fs::read_to_string(dir.path().join("bg.pid")).unwrap();
+            let pid = read_pid(&dir.path().join("bg.pid"));
             assert!(alive(&pid), "background process ended with its command");
             let kill = crate::tools::KillShellTool::new(tool.session_handle()).for_powershell(true);
             let out = kill
@@ -1769,6 +1840,8 @@ mod tests {
         }
     }
 
+    // Spawns bash (macOS and Linux; Windows runs PowerShell).
+    #[cfg(unix)]
     #[tokio::test]
     async fn timeout_returns_partial_output() {
         let mut session = BashSession::new(&TokioSpawner, SpawnSpec::new("bash", "/tmp"))
@@ -1794,6 +1867,8 @@ mod tests {
         assert!(!session.is_alive(), "session killed on timeout");
     }
 
+    // Spawns bash (macOS and Linux; Windows runs PowerShell).
+    #[cfg(unix)]
     #[tokio::test]
     async fn fast_command_still_reports_exit_code() {
         let mut session = BashSession::new(&TokioSpawner, SpawnSpec::new("bash", "/tmp"))
@@ -1809,6 +1884,8 @@ mod tests {
         assert_eq!(out.captured.inline, "ok");
     }
 
+    // Spawns bash (macOS and Linux; Windows runs PowerShell).
+    #[cfg(unix)]
     #[tokio::test]
     async fn large_output_streams_past_the_old_capture_ceiling() {
         use rig::agent::tool::Tool as _;
@@ -1840,6 +1917,8 @@ mod tests {
         assert!(tool.temp_files_handle().lock().unwrap().is_empty());
     }
 
+    // Spawns bash (macOS and Linux; Windows runs PowerShell).
+    #[cfg(unix)]
     #[tokio::test]
     async fn output_without_a_trailing_newline_completes_at_once() {
         use rig::agent::tool::Tool as _;

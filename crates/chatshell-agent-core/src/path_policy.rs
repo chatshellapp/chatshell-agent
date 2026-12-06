@@ -409,7 +409,10 @@ impl ReadClassifier {
             .into_iter()
             .flat_map(|home| {
                 let canonical = std::fs::canonicalize(home).ok();
-                std::iter::once(home.to_path_buf()).chain(canonical)
+                let simplified = canonical.clone().map(crate::sandbox::simplify_verbatim);
+                std::iter::once(home.to_path_buf())
+                    .chain(canonical)
+                    .chain(simplified)
             })
             .collect();
         let absolutes = active_read_groups()
@@ -859,6 +862,21 @@ pub fn looks_like_path(s: &str) -> bool {
         || trimmed.starts_with("~/")
         || trimmed.starts_with("./")
         || trimmed.starts_with("../")
+        || (Platform::Windows.current() && looks_like_windows_path(trimmed))
+}
+
+/// Windows spellings: `C:\x`, `C:/x`, `\\server\share`, `~\x`, `.\x`, `..\x`.
+fn looks_like_windows_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    drive
+        || s.starts_with("\\\\")
+        || s.starts_with("~\\")
+        || s.starts_with(".\\")
+        || s.starts_with("..\\")
 }
 
 /// Check a raw string against both read and write blocklists.
@@ -935,6 +953,12 @@ fn comparable_str(path: &str) -> String {
 
 fn comparable_with(path: &str, windows: bool) -> String {
     if windows {
+        // `canonicalize` spells `\\?\C:\x`; the blocklists spell `C:\x`.
+        let path = path
+            .strip_prefix("\\\\?\\UNC\\")
+            .map(|rest| format!("\\\\{rest}"))
+            .or_else(|| path.strip_prefix("\\\\?\\").map(str::to_string))
+            .unwrap_or_else(|| path.to_string());
         path.replace('\\', "/").to_lowercase()
     } else {
         path.to_string()
@@ -943,7 +967,11 @@ fn comparable_with(path: &str, windows: bool) -> String {
 
 /// Expand a leading `~` to the user's home directory.
 fn expand_tilde(s: &str) -> PathBuf {
-    if let Some(rest) = s.strip_prefix("~/")
+    let rest = s.strip_prefix("~/").or_else(|| {
+        s.strip_prefix("~\\")
+            .filter(|_| Platform::Windows.current())
+    });
+    if let Some(rest) = rest
         && let Some(home) = home_dir()
     {
         return home.join(rest);
@@ -1035,6 +1063,14 @@ mod tests {
             "c:/users/me/documents/powershell/profile.ps1"
         );
         assert_eq!(comparable_with("/Users/Me", false), "/Users/Me");
+        assert_eq!(
+            comparable_with("\\\\?\\C:\\Users\\Me\\.ssh", true),
+            "c:/users/me/.ssh"
+        );
+        assert_eq!(
+            comparable_with("\\\\?\\UNC\\srv\\share\\x", true),
+            "//srv/share/x"
+        );
     }
 
     // ---- check_read -------------------------------------------------------
@@ -1441,8 +1477,26 @@ mod tests {
     #[test]
     fn blocked_path_catches_ssh_key() {
         let home = home_dir().unwrap();
-        let path_str = format!("{}{}", home.display(), "/.ssh/id_rsa");
-        assert!(check_blocked_path(&path_str).is_err());
+        let path_str = home.join(".ssh").join("id_rsa").display().to_string();
+        assert!(check_blocked_path(&path_str).is_err(), "{path_str}");
+    }
+
+    #[test]
+    fn windows_path_spellings_look_like_paths() {
+        for path in [
+            "C:\\Users\\me\\.ssh",
+            "d:/x",
+            "\\\\srv\\share",
+            "~\\.aws",
+            ".\\a",
+            "..\\a",
+        ] {
+            assert!(looks_like_windows_path(path), "{path}");
+        }
+        for text in ["C:", "hello world", "a:b"] {
+            assert!(!looks_like_windows_path(text), "{text}");
+        }
+        assert_eq!(looks_like_path("C:\\Users"), cfg!(windows));
     }
 
     #[test]

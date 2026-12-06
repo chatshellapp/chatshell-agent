@@ -214,13 +214,16 @@ impl BashSessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::tools::bash::{BashArgs, BashTool};
+    #[cfg(unix)]
     use rig::agent::tool::{Tool as _, ToolContext};
     use std::sync::Arc;
     use std::time::Duration;
 
     /// Put a real live bash session into `handle` via the public path: one
     /// BashTool command lazily spawns the session in place.
+    #[cfg(unix)]
     async fn put_live_session(handle: &SharedBashSession) {
         let cwd = std::env::temp_dir().to_string_lossy().to_string();
         let tool: BashTool = BashTool::with_session(handle.clone(), Some(cwd));
@@ -299,6 +302,8 @@ mod tests {
         assert!(!Arc::ptr_eq(&session, &next));
     }
 
+    // Spawns bash (macOS and Linux; Windows runs PowerShell).
+    #[cfg(unix)]
     #[tokio::test]
     async fn sweep_idle_kills_stale_sessions_and_spares_fresh_ones() {
         let manager = BashSessionManager::new();
@@ -326,6 +331,8 @@ mod tests {
         );
     }
 
+    // Spawns bash (macOS and Linux; Windows runs PowerShell).
+    #[cfg(unix)]
     #[tokio::test]
     async fn kill_all_terminates_every_tracked_session() {
         let manager = BashSessionManager::new();
@@ -344,6 +351,8 @@ mod tests {
         }
     }
 
+    // Spawns bash (macOS and Linux; Windows runs PowerShell).
+    #[cfg(unix)]
     #[tokio::test]
     async fn kill_all_sync_drains_sessions_without_await() {
         let manager = BashSessionManager::new();

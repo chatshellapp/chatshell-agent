@@ -503,6 +503,8 @@ mod tests {
         assert_eq!(evidence.action["content_chars"], MAX_FIELD_CHARS + 50);
     }
 
+    // POSIX workspace paths (`/work/project` is not absolute on Windows).
+    #[cfg(unix)]
     #[test]
     fn path_boundary_and_tier() {
         let home = dirs::home_dir().unwrap();
