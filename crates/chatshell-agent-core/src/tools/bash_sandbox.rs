@@ -8,7 +8,7 @@
 //! annotated on the tool result, so the transcript records every approved
 //! escape and the model sees why a denied command failed.
 
-use crate::path_policy::ReadClassifier;
+use crate::path_policy::{Platform, ReadClassifier};
 use crate::sandbox::SandboxBackend;
 use std::future::Future;
 use std::path::PathBuf;
@@ -416,7 +416,11 @@ fn names_blocked_path(line: &str, policy: &ReadClassifier) -> bool {
         .map(|token| {
             token.trim_matches(|c: char| matches!(c, '\'' | '"' | ':' | ',' | '`' | '‘' | '’'))
         })
-        .filter(|token| token.contains('/') || token.starts_with('.'))
+        .filter(|token| {
+            token.contains('/')
+                || token.starts_with('.')
+                || (Platform::Windows.current() && token.contains('\\'))
+        })
         .any(|token| {
             policy
                 .classify_lexical(std::path::Path::new(token))
@@ -638,8 +642,6 @@ mod tests {
         );
     }
 
-    // bubblewrap read masks report POSIX paths (Linux only).
-    #[cfg(unix)]
     #[test]
     fn permission_denied_counts_only_on_blocked_paths() {
         let home = dirs::home_dir().unwrap();
