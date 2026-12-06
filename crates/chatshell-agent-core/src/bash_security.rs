@@ -1201,7 +1201,7 @@ fn contains_pattern(haystack: &str, prefix: &str, suffix: &str) -> bool {
     false
 }
 
-fn truncate_for_log(s: &str, max: usize) -> String {
+pub(crate) fn truncate_for_log(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
@@ -1346,7 +1346,7 @@ pub struct ClassifiedWarning {
 
 /// The pipeline's merged message for a set of warnings: the first, plus a
 /// count of the rest.
-fn merged_warning(messages: &[&str]) -> Option<String> {
+pub(crate) fn merged_warning(messages: &[&str]) -> Option<String> {
     let first = messages.first()?;
     Some(if messages.len() > 1 {
         format!("{}; (+{} more warning(s))", first, messages.len() - 1)
@@ -1799,18 +1799,27 @@ pub fn outside_write_targets(
 /// temp channel (`/tmp`, strictly below it) when it is on. Never the
 /// analyzing process's own `env::temp_dir()`: the jail does not open it,
 /// so counting it would make silent writes die at the jail (INV-7).
-struct WriteScope {
+pub(crate) struct WriteScope {
     owned: Vec<std::path::PathBuf>,
     temp: Vec<std::path::PathBuf>,
 }
 
 impl WriteScope {
-    fn new(workspace: &std::path::Path, extra_roots: &[std::path::PathBuf]) -> Self {
+    pub(crate) fn new(workspace: &std::path::Path, extra_roots: &[std::path::PathBuf]) -> Self {
+        // As given, canonical, and (Windows) the canonical form without
+        // its `\\?\` prefix: a target may be spelled either way.
         let spellings = |roots: Vec<std::path::PathBuf>| -> Vec<std::path::PathBuf> {
             roots
                 .iter()
                 .flat_map(|root| {
-                    std::iter::once(root.clone()).chain(std::fs::canonicalize(root).ok())
+                    let canonical = std::fs::canonicalize(root).ok();
+                    let simplified = canonical.clone().map(crate::sandbox::simplify_verbatim);
+                    std::iter::once(root.clone())
+                        .chain(canonical)
+                        .chain(simplified)
+                        .chain(std::iter::once(crate::sandbox::simplify_verbatim(
+                            root.clone(),
+                        )))
                 })
                 .collect()
         };
@@ -1833,11 +1842,12 @@ impl WriteScope {
     }
 
     fn inside(&self, path: &std::path::Path) -> bool {
-        self.owned.iter().any(|root| path.starts_with(root))
+        use crate::path_policy::path_starts_with;
+        self.owned.iter().any(|root| path_starts_with(path, root))
             || self
                 .temp
                 .iter()
-                .any(|root| path.starts_with(root) && path != root.as_path())
+                .any(|root| path_starts_with(path, root) && path != root.as_path())
     }
 
     /// Whether a write (or deletion) of `path` stays in scope, both as
@@ -1845,7 +1855,7 @@ impl WriteScope {
     /// write opens *through* a final symlink (a workspace link to `~/f`
     /// writes `~/f`), so writes pass `true`; deletion removes the link
     /// itself, so it passes `false`.
-    fn contains(&self, path: &std::path::Path, follow_final: bool) -> bool {
+    pub(crate) fn contains(&self, path: &std::path::Path, follow_final: bool) -> bool {
         let lexical = crate::path_policy::normalize_path(path);
         if !self.inside(&lexical) {
             return false;
@@ -1860,7 +1870,10 @@ impl WriteScope {
 /// through the deepest existing ancestor when the parent does not exist
 /// yet. With `follow_final`, a final symlink is followed as well; a
 /// dangling one yields `None` (unplaceable).
-fn physical_path(path: &std::path::Path, follow_final: bool) -> Option<std::path::PathBuf> {
+pub(crate) fn physical_path(
+    path: &std::path::Path,
+    follow_final: bool,
+) -> Option<std::path::PathBuf> {
     let Some(name) = path.file_name() else {
         return Some(resolve_deepest(path));
     };
@@ -1898,7 +1911,7 @@ fn resolve_deepest(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// Resolve a target path: expand `~`, make relative paths absolute using cwd.
-fn resolve_target(target: &str, cwd: Option<&str>) -> std::path::PathBuf {
+pub(crate) fn resolve_target(target: &str, cwd: Option<&str>) -> std::path::PathBuf {
     let trimmed = target.trim().trim_matches(|c| c == '\'' || c == '"');
 
     if let Some(rest) = trimmed.strip_prefix("~/")
@@ -1922,10 +1935,14 @@ fn resolve_target(target: &str, cwd: Option<&str>) -> std::path::PathBuf {
     }
 }
 
-/// Whether a target resolves against the working directory.
-fn is_relative_target(target: &str) -> bool {
+/// Whether a target resolves against the working directory. A rooted
+/// path (`/x`, and on Windows `C:\x` or `\x`) does not.
+pub(crate) fn is_relative_target(target: &str) -> bool {
     let trimmed = target.trim().trim_matches(|c| c == '\'' || c == '"');
-    !(trimmed.starts_with('/') || trimmed == "~" || trimmed.starts_with("~/"))
+    !(trimmed.starts_with('/')
+        || std::path::Path::new(trimmed).has_root()
+        || trimmed == "~"
+        || trimmed.starts_with("~/"))
 }
 
 /// Write targets of a command: redirect destinations (from the AST when
@@ -2358,7 +2375,7 @@ fn contained_device(target: &str) -> bool {
 /// a heredoc written to a file by a data-only command, or an output
 /// redirect to a resolvable, blocklist-clean target (inside the roots, or
 /// outside them — the out-of-roots check then escalates it).
-fn redirects_absorbable(
+pub(crate) fn redirects_absorbable(
     analysis: &bash_ast::RedirectAnalysis,
     roots: &[std::path::PathBuf],
     cwd: Option<&str>,
@@ -3344,6 +3361,8 @@ mod tests {
         assert!(outside_deletion_target("rm link/f", ws, None, &[]).is_some());
     }
 
+    // Bash syntax with POSIX paths: a Windows path is not a bash word.
+    #[cfg(unix)]
     #[test]
     fn outside_write_targets_are_found() {
         let root = tempfile::tempdir_in(dirs::home_dir().unwrap()).unwrap();

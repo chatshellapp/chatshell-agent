@@ -10,12 +10,13 @@
 //! content is escaped, so no field can start a new line and forge a role
 //! label in the judge prompt.
 
-use crate::bash_security::{self, SecurityVerdict};
+use crate::bash_security::SecurityVerdict;
 use crate::grant_keys;
 use crate::net_policy;
 use crate::path_policy::{self, ReadTier};
 use crate::permission::GateContext;
 use crate::sandbox::SandboxPolicy;
+use crate::shell_dialect;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -182,7 +183,7 @@ impl Evidence {
         };
         let network = match tool_name {
             "bash" => arg("command")
-                .and_then(net_policy::detect_egress)
+                .and_then(|command| shell_dialect::detect_egress(ctx.dialect, command))
                 .map_or(NetworkClass::None, |detail| NetworkClass::Egress { detail }),
             "web_fetch" => match arg("url") {
                 Some(url) if net_policy::is_private_url(url) => NetworkClass::PrivateNetwork {
@@ -289,7 +290,7 @@ fn truncate(text: &str) -> String {
 }
 
 fn bash_evidence(command: &str, workdir: Option<&str>, ctx: &GateContext) -> BashEvidence {
-    let classification = bash_security::classify_command(command);
+    let classification = shell_dialect::classify_command(ctx.dialect, command);
     let (verdict, warning) = match classification.verdict {
         SecurityVerdict::Warn(message) => ("warn", Some(message)),
         _ => ("allow", None),
@@ -298,11 +299,12 @@ fn bash_evidence(command: &str, workdir: Option<&str>, ctx: &GateContext) -> Bas
         verdict,
         warning,
         analyzed: classification.ast_available,
-        deletes: bash_security::extract_deletion_targets(command)
+        deletes: shell_dialect::extract_deletion_targets(ctx.dialect, command)
             .into_iter()
             .map(|target| truncate(&target))
             .collect(),
-        writes_outside: bash_security::outside_write_targets(
+        writes_outside: shell_dialect::outside_write_targets(
+            ctx.dialect,
             command,
             ctx.analysis_root(),
             ctx.bash_cwd(workdir).as_str(),
@@ -384,6 +386,7 @@ mod tests {
             scratch_dir: Some(PathBuf::from("/scratch/conv")),
             cwd_drifted: false,
             mcp_tool_hints: Default::default(),
+            dialect: Default::default(),
         }
     }
 
@@ -448,6 +451,7 @@ mod tests {
                 scratch_dir: Some(scratch.clone()),
                 cwd_drifted: false,
                 mcp_tool_hints: Default::default(),
+                dialect: Default::default(),
             };
             // The bash tool launches with exactly this policy.
             let live = SandboxPolicy::for_bash(Some(&workspace), &scratch, network);
@@ -499,6 +503,8 @@ mod tests {
         assert_eq!(evidence.action["content_chars"], MAX_FIELD_CHARS + 50);
     }
 
+    // POSIX workspace paths (`/work/project` is not absolute on Windows).
+    #[cfg(unix)]
     #[test]
     fn path_boundary_and_tier() {
         let home = dirs::home_dir().unwrap();

@@ -1418,8 +1418,15 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.0.contains("Possible matches"), "{}", err.0);
-        assert!(err.0.contains("a/src/foo.rs"), "{}", err.0);
-        assert!(err.0.contains("b/src/foo.rs"), "{}", err.0);
+        let shown = |dir: &str| {
+            root.join(dir)
+                .join("src")
+                .join("foo.rs")
+                .display()
+                .to_string()
+        };
+        assert!(err.0.contains(&shown("a")), "{}", err.0);
+        assert!(err.0.contains(&shown("b")), "{}", err.0);
         std::fs::remove_dir_all(root).ok();
     }
 }

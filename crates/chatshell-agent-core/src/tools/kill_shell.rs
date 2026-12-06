@@ -20,6 +20,11 @@ pub struct KillShellError(String);
 pub struct KillShellTool {
     #[serde(skip)]
     session: SharedBashSession,
+    /// The bash tool runs PowerShell (Windows, ADR 11): there is no
+    /// persistent shell, only the carried directory and the background
+    /// processes of earlier commands.
+    #[serde(skip)]
+    powershell: bool,
 }
 
 impl std::fmt::Debug for KillShellTool {
@@ -30,7 +35,16 @@ impl std::fmt::Debug for KillShellTool {
 
 impl KillShellTool {
     pub fn new(session: SharedBashSession) -> Self {
-        Self { session }
+        Self {
+            session,
+            powershell: false,
+        }
+    }
+
+    /// Describe and report the PowerShell session (Windows).
+    pub fn for_powershell(mut self, powershell: bool) -> Self {
+        self.powershell = powershell;
+        self
     }
 }
 
@@ -42,6 +56,11 @@ impl Tool for KillShellTool {
     type Output = String;
 
     fn description(&self) -> String {
+        if self.powershell {
+            return "Reset the PowerShell session: stop background processes started by earlier \
+                    commands and return the working directory to the launch directory."
+                .to_string();
+        }
         "Terminate the current bash session. All state (environment variables, \
                 working directory, background processes) will be lost. A new session will be \
                 created automatically on the next bash command."
@@ -65,10 +84,17 @@ impl Tool for KillShellTool {
 
         let mut guard = self.session.lock().await;
 
-        if let Some(mut session) = guard.take() {
-            session.kill().await;
+        if guard.kill().await {
             tracing::info!("🖥️ [kill_shell] Session terminated");
-            Ok("Bash session terminated.".to_string())
+            Ok(if self.powershell {
+                "PowerShell session reset: background processes stopped, directory back to the \
+                 launch directory."
+                    .to_string()
+            } else {
+                "Bash session terminated.".to_string()
+            })
+        } else if self.powershell {
+            Ok("No active PowerShell session.".to_string())
         } else {
             Ok("No active bash session.".to_string())
         }
@@ -78,16 +104,20 @@ impl Tool for KillShellTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::tools::bash::{BashArgs, BashTool};
     use rig::agent::tool::ToolContext;
     use std::sync::Arc;
 
     /// Spawn a real bash session through the public path: run one command via
     /// BashTool so it lazily creates the session inside the shared handle.
+    #[cfg(unix)]
     async fn live_session() -> SharedBashSession {
         let cwd = std::env::temp_dir().to_string_lossy().to_string();
-        let tool: BashTool =
-            BashTool::with_session(Arc::new(tokio::sync::Mutex::new(None)), Some(cwd));
+        let tool: BashTool = BashTool::with_session(
+            Arc::new(tokio::sync::Mutex::new(Default::default())),
+            Some(cwd),
+        );
         let handle = tool.session_handle();
         let mut context = ToolContext::new();
         tool.call(
@@ -106,7 +136,7 @@ mod tests {
 
     #[test]
     fn schema_advertises_no_arguments() {
-        let tool = KillShellTool::new(Arc::new(tokio::sync::Mutex::new(None)));
+        let tool = KillShellTool::new(Arc::new(tokio::sync::Mutex::new(Default::default())));
         assert_eq!(<KillShellTool as Tool>::NAME, "kill_shell");
         let params = tool.parameters();
         assert!(
@@ -115,6 +145,8 @@ mod tests {
         );
     }
 
+    // Spawns bash (macOS and Linux; Windows runs PowerShell).
+    #[cfg(unix)]
     #[tokio::test]
     async fn terminates_an_active_session_and_empties_the_slot() {
         let session = live_session().await;
@@ -125,14 +157,14 @@ mod tests {
 
         assert_eq!(output, "Bash session terminated.");
         assert!(
-            session.lock().await.is_none(),
+            !session.lock().await.is_live(),
             "the shared slot must be emptied so the next bash call spawns fresh"
         );
     }
 
     #[tokio::test]
     async fn without_an_active_session_it_reports_none() {
-        let tool = KillShellTool::new(Arc::new(tokio::sync::Mutex::new(None)));
+        let tool = KillShellTool::new(Arc::new(tokio::sync::Mutex::new(Default::default())));
         let mut context = ToolContext::new();
 
         let output = tool.call(&mut context, KillShellArgs {}).await.unwrap();

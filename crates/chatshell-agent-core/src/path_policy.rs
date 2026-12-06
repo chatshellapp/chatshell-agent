@@ -29,6 +29,7 @@ pub enum Platform {
     Any,
     MacOs,
     Linux,
+    Windows,
 }
 
 impl Platform {
@@ -38,6 +39,7 @@ impl Platform {
             Platform::Any => true,
             Platform::MacOs => cfg!(target_os = "macos"),
             Platform::Linux => cfg!(target_os = "linux"),
+            Platform::Windows => cfg!(windows),
         }
     }
 }
@@ -142,6 +144,16 @@ pub const READ_DENY_GROUPS: &[DenyGroup] = &[
         entries: &[Home(".local/share/keyrings")],
     },
     DenyGroup {
+        id: "password_stores_windows",
+        label: "password manager or keychain",
+        tier: ReadTier::Deny,
+        platform: Platform::Windows,
+        entries: &[
+            Home("AppData/Roaming/Microsoft/Credentials"),
+            Home("AppData/Local/Microsoft/Credentials"),
+        ],
+    },
+    DenyGroup {
         id: "shell_configs",
         label: "shell configuration",
         tier: ReadTier::Ask,
@@ -177,6 +189,9 @@ pub const READ_DENY_GROUPS: &[DenyGroup] = &[
             Home(".mysql_history"),
             Home(".sqlite_history"),
             Home(".local/share/fish/fish_history"),
+            // PSReadLine history (Windows; `~/.local/share/powershell` elsewhere).
+            Home("AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine"),
+            Home(".local/share/powershell/PSReadLine"),
         ],
     },
     DenyGroup {
@@ -394,7 +409,10 @@ impl ReadClassifier {
             .into_iter()
             .flat_map(|home| {
                 let canonical = std::fs::canonicalize(home).ok();
-                std::iter::once(home.to_path_buf()).chain(canonical)
+                let simplified = canonical.clone().map(crate::sandbox::simplify_verbatim);
+                std::iter::once(home.to_path_buf())
+                    .chain(canonical)
+                    .chain(simplified)
             })
             .collect();
         let absolutes = active_read_groups()
@@ -483,7 +501,7 @@ impl ReadClassifier {
             Home(rel) => self
                 .homes
                 .iter()
-                .any(|home| path.starts_with(home.join(rel)))
+                .any(|home| path_starts_with(path, &home.join(rel)))
                 .then(|| format!("~/{rel}")),
             Absolute(abs) => {
                 let resolved = self
@@ -491,14 +509,18 @@ impl ReadClassifier {
                     .iter()
                     .find(|(a, _)| a == abs)
                     .and_then(|(_, r)| r.as_deref());
-                (path.starts_with(abs) || resolved.is_some_and(|r| path.starts_with(r)))
-                    .then(|| abs.to_string())
+                (path_starts_with(path, Path::new(abs))
+                    || resolved.is_some_and(|r| path_starts_with(path, r)))
+                .then(|| abs.to_string())
             }
-            Name(blocked) => (name()? == *blocked).then(|| blocked.to_string()),
+            Name(blocked) => names_equal(name()?, blocked).then(|| blocked.to_string()),
             NamePrefix { prefix, except } => {
                 let name = name()?;
-                (name.starts_with(prefix) && name.len() > prefix.len() && !except.contains(&name))
-                    .then(|| name.to_string())
+                let folded = fold(name);
+                (folded.starts_with(&fold(prefix))
+                    && name.len() > prefix.len()
+                    && !except.iter().any(|e| names_equal(name, e)))
+                .then(|| name.to_string())
             }
         }
     }
@@ -565,9 +587,39 @@ pub(crate) const WRITE_BLOCKED_HOME: &[&str] = &[
     ".gitconfig",
 ];
 
+/// Home-relative paths that must never be written on Windows: the
+/// PowerShell profiles, which run at every shell start like `.bashrc`.
+pub(crate) const WRITE_BLOCKED_HOME_WINDOWS: &[&str] =
+    &["Documents/PowerShell/", "Documents/WindowsPowerShell/"];
+
 /// Absolute path prefixes that must never be written.
 const WRITE_BLOCKED_ABSOLUTE: &[&str] =
     &["/etc/", "/usr/", "/bin/", "/sbin/", "/System/", "/Library/"];
+
+/// The Windows system directories that must never be written, in
+/// [`comparable`] form, from the environment (defaults for a standard
+/// install). Empty off Windows.
+fn windows_blocked_absolute() -> Vec<String> {
+    if !Platform::Windows.current() {
+        return Vec::new();
+    }
+    let var = |name: &str, default: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| default.to_string())
+    };
+    [
+        var("SystemRoot", "C:\\Windows"),
+        var("ProgramFiles", "C:\\Program Files"),
+        var("ProgramFiles(x86)", "C:\\Program Files (x86)"),
+        var("ProgramW6432", "C:\\Program Files"),
+        format!("{}\\Microsoft", var("ProgramData", "C:\\ProgramData")),
+    ]
+    .iter()
+    .map(|dir| format!("{}/", comparable_str(dir).trim_end_matches('/')))
+    .collect()
+}
 
 // ---------------------------------------------------------------------------
 // Write ask tier
@@ -671,6 +723,16 @@ pub const WRITE_ASK_GROUPS: &[WriteAskGroup] = &[
         ],
     },
     WriteAskGroup {
+        id: "persistence_windows",
+        label: "login or scheduled startup location",
+        platform: Platform::Windows,
+        entries: &[
+            Home("AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup"),
+            Absolute("C:/ProgramData/Microsoft/Windows/Start Menu/Programs/StartUp"),
+            Absolute("C:/Windows/System32/Tasks"),
+        ],
+    },
+    WriteAskGroup {
         id: "agent_settings",
         label: "AI agent settings",
         platform: Platform::Any,
@@ -740,11 +802,15 @@ pub fn check_write(path: &Path, _project_root: Option<&Path>) -> Result<(), Stri
 
 fn check_write_blocklist(path: &Path) -> Result<(), String> {
     let normalized = normalize_path(path);
-    let path_str = normalized.to_string_lossy();
+    let path_str = comparable(&normalized);
 
     // Layer 1a: absolute path blocklist
-    for blocked in WRITE_BLOCKED_ABSOLUTE {
-        if path_str.starts_with(blocked) {
+    let system_blocked = WRITE_BLOCKED_ABSOLUTE
+        .iter()
+        .map(|blocked| comparable_str(blocked))
+        .chain(windows_blocked_absolute());
+    for blocked in system_blocked {
+        if path_str.starts_with(&blocked) {
             return Err(format!(
                 "Write blocked: protected system directory ({})",
                 path.display()
@@ -754,11 +820,17 @@ fn check_write_blocklist(path: &Path) -> Result<(), String> {
 
     // Layer 1b: home-relative blocklist
     if let Some(home) = home_dir() {
-        let home_str = home.to_string_lossy();
-        if let Some(rel) = path_str.strip_prefix(home_str.as_ref()) {
+        let home_str = comparable(&home);
+        if let Some(rel) = path_str.strip_prefix(home_str.as_str()) {
             let rel = rel.trim_start_matches('/');
-            for blocked in WRITE_BLOCKED_HOME {
-                if rel == blocked.trim_end_matches('/') || rel.starts_with(blocked) {
+            let home_blocked = WRITE_BLOCKED_HOME.iter().chain(
+                WRITE_BLOCKED_HOME_WINDOWS
+                    .iter()
+                    .filter(|_| Platform::Windows.current()),
+            );
+            for blocked in home_blocked {
+                let folded = comparable_str(blocked);
+                if rel == folded.trim_end_matches('/') || rel.starts_with(&folded) {
                     return Err(format!("Write blocked: protected user file (~/{blocked})"));
                 }
             }
@@ -767,7 +839,7 @@ fn check_write_blocklist(path: &Path) -> Result<(), String> {
 
     // Layer 1c: repo-internal paths (checked relative to the path itself)
     for blocked in WRITE_BLOCKED_REPO_PREFIXES {
-        if contains_component_prefix(&path_str, blocked) {
+        if contains_component_prefix(&path_str, &comparable_str(blocked)) {
             return Err(format!(
                 "Write blocked: protected repository path ({blocked})"
             ));
@@ -790,6 +862,21 @@ pub fn looks_like_path(s: &str) -> bool {
         || trimmed.starts_with("~/")
         || trimmed.starts_with("./")
         || trimmed.starts_with("../")
+        || (Platform::Windows.current() && looks_like_windows_path(trimmed))
+}
+
+/// Windows spellings: `C:\x`, `C:/x`, `\\server\share`, `~\x`, `.\x`, `..\x`.
+fn looks_like_windows_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    drive
+        || s.starts_with("\\\\")
+        || s.starts_with("~\\")
+        || s.starts_with(".\\")
+        || s.starts_with("..\\")
 }
 
 /// Check a raw string against both read and write blocklists.
@@ -812,9 +899,79 @@ pub fn check_blocked_path(s: &str) -> Result<(), String> {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Whether this platform's file names compare case-insensitively. Windows
+/// (NTFS by default) does: `~/.SSH` is `~/.ssh`. macOS volumes usually do
+/// too, but its policy has always matched case-sensitively and stays so.
+pub(crate) const FOLD_CASE: bool = cfg!(windows);
+
+/// `name` as compared on this platform.
+fn fold(name: &str) -> String {
+    fold_with(name, FOLD_CASE)
+}
+
+fn fold_with(name: &str, fold_case: bool) -> String {
+    if fold_case {
+        name.to_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Whether two file names are the same name on this platform.
+fn names_equal(a: &str, b: &str) -> bool {
+    fold(a) == fold(b)
+}
+
+/// Component-wise [`Path::starts_with`], case-insensitive where the
+/// platform's file names are ([`FOLD_CASE`]).
+pub(crate) fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+    starts_with_folded(path, prefix, FOLD_CASE)
+}
+
+fn starts_with_folded(path: &Path, prefix: &Path, fold_case: bool) -> bool {
+    if !fold_case {
+        return path.starts_with(prefix);
+    }
+    let mut components = path.components();
+    prefix.components().all(|wanted| {
+        components.next().is_some_and(|have| {
+            fold_with(&have.as_os_str().to_string_lossy(), true)
+                == fold_with(&wanted.as_os_str().to_string_lossy(), true)
+        })
+    })
+}
+
+/// A path as the string blocklists compare it: on Windows lowercased
+/// with `/` separators (`C:\Windows\x` -> `c:/windows/x`), elsewhere as is.
+fn comparable(path: &Path) -> String {
+    comparable_str(&path.to_string_lossy())
+}
+
+fn comparable_str(path: &str) -> String {
+    comparable_with(path, FOLD_CASE)
+}
+
+fn comparable_with(path: &str, windows: bool) -> String {
+    if windows {
+        // `canonicalize` spells `\\?\C:\x`; the blocklists spell `C:\x`.
+        let path = path
+            .strip_prefix("\\\\?\\UNC\\")
+            .map(|rest| format!("\\\\{rest}"))
+            .or_else(|| path.strip_prefix("\\\\?\\").map(str::to_string))
+            .unwrap_or_else(|| path.to_string());
+        path.replace('\\', "/").to_lowercase()
+    } else {
+        path.to_string()
+    }
+}
+
 /// Expand a leading `~` to the user's home directory.
 fn expand_tilde(s: &str) -> PathBuf {
-    if let Some(rest) = s.strip_prefix("~/")
+    let rest = s.strip_prefix("~/").or_else(|| {
+        s.strip_prefix("~\\")
+            .filter(|_| Platform::Windows.current())
+    });
+    if let Some(rest) = rest
         && let Some(home) = home_dir()
     {
         return home.join(rest);
@@ -876,6 +1033,45 @@ fn home_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- Windows name folding (ADR 11 path_policy row) --------------------
+
+    #[test]
+    fn folded_prefixes_match_whole_components_in_any_case() {
+        let home = Path::new("/home/u");
+        assert!(starts_with_folded(
+            Path::new("/home/u/.SSH/id_rsa"),
+            &home.join(".ssh"),
+            true
+        ));
+        assert!(!starts_with_folded(
+            Path::new("/home/u/.SSH/id_rsa"),
+            &home.join(".ssh"),
+            false
+        ));
+        assert!(!starts_with_folded(
+            Path::new("/home/u/.ssh-backup"),
+            &home.join(".ssh"),
+            true
+        ));
+    }
+
+    #[test]
+    fn windows_comparable_form_is_lowercase_with_forward_slashes() {
+        assert_eq!(
+            comparable_with("C:\\Users\\Me\\Documents\\PowerShell\\profile.ps1", true),
+            "c:/users/me/documents/powershell/profile.ps1"
+        );
+        assert_eq!(comparable_with("/Users/Me", false), "/Users/Me");
+        assert_eq!(
+            comparable_with("\\\\?\\C:\\Users\\Me\\.ssh", true),
+            "c:/users/me/.ssh"
+        );
+        assert_eq!(
+            comparable_with("\\\\?\\UNC\\srv\\share\\x", true),
+            "//srv/share/x"
+        );
+    }
 
     // ---- check_read -------------------------------------------------------
 
@@ -1281,8 +1477,26 @@ mod tests {
     #[test]
     fn blocked_path_catches_ssh_key() {
         let home = home_dir().unwrap();
-        let path_str = format!("{}{}", home.display(), "/.ssh/id_rsa");
-        assert!(check_blocked_path(&path_str).is_err());
+        let path_str = home.join(".ssh").join("id_rsa").display().to_string();
+        assert!(check_blocked_path(&path_str).is_err(), "{path_str}");
+    }
+
+    #[test]
+    fn windows_path_spellings_look_like_paths() {
+        for path in [
+            "C:\\Users\\me\\.ssh",
+            "d:/x",
+            "\\\\srv\\share",
+            "~\\.aws",
+            ".\\a",
+            "..\\a",
+        ] {
+            assert!(looks_like_windows_path(path), "{path}");
+        }
+        for text in ["C:", "hello world", "a:b"] {
+            assert!(!looks_like_windows_path(text), "{text}");
+        }
+        assert_eq!(looks_like_path("C:\\Users"), cfg!(windows));
     }
 
     #[test]

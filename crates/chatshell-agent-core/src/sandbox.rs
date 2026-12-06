@@ -56,6 +56,13 @@
 //! and writes. Bash gets only a textual check of direct write targets,
 //! which indirect targets (`h=.git/hooks; echo x > "$h/pre-commit"`)
 //! pass, so none of these gaps is closed for bash by in-tool checks.
+//!
+//! Windows: Microsoft MXC process security environment (PSEC). The app
+//! re-launches itself as a helper (`MXC_HELPER_FLAG`) that builds the native
+//! policy from a [`crate::mxc_launch::MxcLaunch`] request and runs bash with
+//! the helper's stdio. Availability is decided by the host (a runtime PSEC
+//! probe in the `chatshell-mxc` crate), so [`detect_backend`] never reports
+//! it; there is no AppContainer fallback.
 
 use crate::grant_keys;
 use crate::path_policy;
@@ -94,9 +101,14 @@ pub enum SandboxBackend {
     Seatbelt,
     /// Linux bubblewrap at this absolute path.
     Bubblewrap(PathBuf),
+    /// Windows MXC via this helper executable (the app itself, re-launched
+    /// with [`crate::mxc_launch::MXC_HELPER_FLAG`]).
+    Mxc { helper: PathBuf },
 }
 
-/// The sandbox backend usable on this machine, if any.
+/// The Seatbelt or bubblewrap backend usable on this machine, if any.
+/// Windows MXC needs a native probe and a helper path, so hosts select it
+/// themselves.
 ///
 /// On Linux, bubblewrap must also pass a one-time probe of the namespace
 /// setup the jail needs (user and pid namespaces plus a private procfs).
@@ -247,6 +259,8 @@ pub enum SandboxError {
     InvalidRoot(PathBuf),
     #[error("refusing to make the filesystem root writable")]
     RootIsFilesystemRoot,
+    #[error("sandbox launch request cannot be built: {0}")]
+    Launch(String),
 }
 
 /// Wrap `inner` (the bash launch) so it runs inside the sandbox.
@@ -259,6 +273,7 @@ pub fn wrap(
     match backend {
         SandboxBackend::Seatbelt => Ok(seatbelt_spec(policy, &roots, inner)),
         SandboxBackend::Bubblewrap(bwrap) => Ok(bubblewrap_spec(bwrap, policy, &roots, inner)),
+        SandboxBackend::Mxc { helper } => mxc_spec(helper, policy, &roots, inner),
     }
 }
 
@@ -272,6 +287,7 @@ fn canonical_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>, SandboxError> {
             .canonicalize()
             .ok()
             .filter(|path| path.is_dir())
+            .map(simplify_verbatim)
             .ok_or_else(|| SandboxError::InvalidRoot(root.clone()))?;
         if canonical.parent().is_none() {
             return Err(SandboxError::RootIsFilesystemRoot);
@@ -297,6 +313,20 @@ struct ReadDenies {
     /// Private directories denied except for the listed subtrees
     /// (kernel spelling).
     carved: Vec<(PathBuf, Vec<PathBuf>)>,
+}
+
+/// Turn a Windows verbatim drive path (`\\?\C:\work`, what
+/// `canonicalize` returns) into its ordinary spelling (`C:\work`). Other
+/// paths are returned unchanged.
+pub(crate) fn simplify_verbatim(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+        && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+    {
+        return PathBuf::from(rest);
+    }
+    path
 }
 
 fn read_denies(policy: &SandboxPolicy, roots: &[PathBuf]) -> ReadDenies {
@@ -865,6 +895,73 @@ fn deny_placeholder() -> Option<PathBuf> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// Windows MXC
+// ---------------------------------------------------------------------------
+
+/// The concrete launch request for `policy`: deny patterns expanded to
+/// existing paths (snapshot semantics, like the bubblewrap masks).
+pub fn mxc_launch(
+    policy: &SandboxPolicy,
+    inner: &SpawnSpec,
+) -> Result<crate::mxc_launch::MxcLaunch, SandboxError> {
+    let roots = canonical_roots(&policy.writable_roots)?;
+    Ok(build_mxc_launch(policy, &roots, inner))
+}
+
+fn build_mxc_launch(
+    policy: &SandboxPolicy,
+    roots: &[PathBuf],
+    inner: &SpawnSpec,
+) -> crate::mxc_launch::MxcLaunch {
+    let existing = |paths: Vec<PathBuf>| -> Vec<PathBuf> {
+        paths.into_iter().filter(|path| path.exists()).collect()
+    };
+    let git_protected = roots.iter().flat_map(|root| {
+        GIT_PROTECTED
+            .iter()
+            .map(move |entry| root.join(GIT_DIR).join(entry))
+    });
+    crate::mxc_launch::MxcLaunch {
+        command: std::iter::once(inner.program.clone())
+            .chain(inner.args.iter().cloned())
+            .collect(),
+        cwd: inner.cwd.clone(),
+        writable_roots: roots.to_vec(),
+        read_only: existing(
+            home_write_denied_paths(policy.home.as_deref())
+                .into_iter()
+                .chain(git_protected)
+                .collect(),
+        ),
+        denied: existing(bubblewrap_read_masks(policy, roots)),
+        allow_network: policy.allow_network,
+    }
+}
+
+fn mxc_spec(
+    helper: &Path,
+    policy: &SandboxPolicy,
+    roots: &[PathBuf],
+    inner: SpawnSpec,
+) -> Result<SpawnSpec, SandboxError> {
+    let launch = build_mxc_launch(policy, roots, &inner);
+    // MXC needs an explicit child environment; an inheriting spec passes
+    // the host environment through unchanged.
+    let mut env = inner
+        .env
+        .clone()
+        .unwrap_or_else(|| std::env::vars().collect());
+    crate::mxc_launch::encode(&launch, &mut env)
+        .map_err(|e| SandboxError::Launch(e.to_string()))?;
+    Ok(SpawnSpec {
+        program: helper.display().to_string(),
+        args: vec![crate::mxc_launch::MXC_HELPER_FLAG.to_string()],
+        cwd: inner.cwd,
+        env: Some(env),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,6 +981,8 @@ mod tests {
         SpawnSpec::new("bash", cwd)
     }
 
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn seatbelt_passes_paths_only_as_parameters() {
         let dir = tempfile::tempdir().unwrap();
@@ -907,6 +1006,8 @@ mod tests {
         assert_eq!(spec.args[dash + 1], "bash");
     }
 
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn seatbelt_network_rules_follow_policy() {
         let dir = tempfile::tempdir().unwrap();
@@ -928,6 +1029,8 @@ mod tests {
         assert!(on.args[1].contains("(allow network*)"));
     }
 
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn seatbelt_profile_has_anchor_and_read_denies() {
         let dir = tempfile::tempdir().unwrap();
@@ -960,6 +1063,8 @@ mod tests {
         );
     }
 
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn invalid_roots_are_rejected() {
         let backend = SandboxBackend::Seatbelt;
@@ -977,6 +1082,8 @@ mod tests {
         assert!(wrap(&backend, &p, inner(Path::new("/"))).is_err());
     }
 
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn bubblewrap_argv_binds_roots_and_masks_secrets() {
         let dir = tempfile::tempdir().unwrap();
@@ -998,6 +1105,8 @@ mod tests {
         assert!(!on.args.iter().any(|a| a == "--unshare-net"));
     }
 
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn seatbelt_anchors_git_by_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -1028,6 +1137,8 @@ mod tests {
         }
     }
 
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn bubblewrap_anchors_git_directory_and_isolates_pids() {
         let dir = tempfile::tempdir().unwrap();
@@ -1054,6 +1165,8 @@ mod tests {
         assert!(pid < proc);
     }
 
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn seatbelt_hides_other_process_environments_and_the_keychain() {
         let dir = tempfile::tempdir().unwrap();
@@ -1077,6 +1190,8 @@ mod tests {
         assert!(!profile.contains("com.apple.SecurityServer"));
     }
 
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn bubblewrap_starts_a_new_session() {
         let dir = tempfile::tempdir().unwrap();
@@ -1088,6 +1203,8 @@ mod tests {
         assert!(session.is_some_and(|at| at < dash), "{:?}", spec.args);
     }
 
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn bubblewrap_binds_git_file_read_only_and_skips_missing_git() {
         let dir = tempfile::tempdir().unwrap();
@@ -1103,6 +1220,8 @@ mod tests {
         assert!(!args.contains(&format!("{git}/hooks")), "{args}");
     }
 
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn private_dirs_are_denied_unless_they_contain_a_root() {
         let dir = tempfile::tempdir().unwrap();
@@ -1171,6 +1290,8 @@ mod tests {
         );
     }
 
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn bubblewrap_masks_around_private_exceptions() {
         let dir = tempfile::tempdir().unwrap();
@@ -1192,6 +1313,8 @@ mod tests {
         assert!(!masks.contains(&app_data), "{masks:?}");
     }
 
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn bubblewrap_masks_fail_reads_loudly() {
         let dir = tempfile::tempdir().unwrap();
@@ -1244,6 +1367,8 @@ mod tests {
         assert_eq!(sbpl_regex_escape("a+b"), r"a\+b");
     }
 
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn bubblewrap_binds_the_scratch_over_tmp() {
         let dir = tempfile::tempdir_in(dirs::home_dir().unwrap()).unwrap();
@@ -1264,6 +1389,8 @@ mod tests {
         assert!(!args.contains(" /tmp "));
     }
 
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn the_tmp_overlay_never_hides_a_root_under_tmp() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -1281,6 +1408,8 @@ mod tests {
         }
     }
 
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn seatbelt_allows_the_resolved_tmp_with_the_channel() {
         let dir = tempfile::tempdir().unwrap();
@@ -1312,5 +1441,76 @@ mod tests {
         }
         // The channel is never a writable root.
         assert!(!policy.writable_roots.iter().any(|r| r.starts_with("/tmp")));
+    }
+
+    #[test]
+    fn mxc_spec_relaunches_the_helper_with_the_request_in_env() {
+        let dir = tempfile::tempdir().unwrap();
+        // Roots reach MXC simplified (`\\?\C:\x` -> `C:\x`).
+        let root = simplify_verbatim(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+        let backend = SandboxBackend::Mxc {
+            helper: PathBuf::from(r"C:\Program Files\ChatShell\chatshell.exe"),
+        };
+        let mut inner = inner(&root);
+        inner.env = Some(vec![("PATH".into(), "/bin".into())]);
+        let spec = wrap(&backend, &policy(&root, false), inner).unwrap();
+        assert_eq!(spec.program, r"C:\Program Files\ChatShell\chatshell.exe");
+        assert_eq!(
+            spec.args,
+            vec![crate::mxc_launch::MXC_HELPER_FLAG.to_string()]
+        );
+        let mut env: std::collections::HashMap<String, String> =
+            spec.env.unwrap().into_iter().collect();
+        let launch = crate::mxc_launch::decode(&mut env).unwrap();
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/bin"));
+        assert_eq!(launch.command, vec!["bash".to_string()]);
+        assert_eq!(launch.writable_roots, vec![root.clone()]);
+        assert!(launch.read_only.contains(&root.join(".git/hooks")));
+        assert!(launch.denied.contains(&root.join(".env")));
+        assert!(!launch.allow_network);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_root_is_a_filesystem_root() {
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+        let root = PathBuf::from(format!("{drive}\\"));
+        let mut p = policy(&root, false);
+        p.writable_roots = vec![root.clone()];
+        let backend = SandboxBackend::Mxc {
+            helper: PathBuf::from(r"C:\x\chatshell.exe"),
+        };
+        assert_eq!(
+            wrap(&backend, &p, inner(&root)),
+            Err(SandboxError::RootIsFilesystemRoot)
+        );
+    }
+
+    #[test]
+    fn mxc_launch_lists_only_existing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let launch = mxc_launch(&policy(&root, true), &inner(&root)).unwrap();
+        assert!(launch.read_only.iter().all(|path| path.exists()));
+        assert!(launch.denied.iter().all(|path| path.exists()));
+        assert!(launch.allow_network);
+    }
+
+    #[test]
+    fn verbatim_drive_paths_are_simplified() {
+        assert_eq!(
+            simplify_verbatim(PathBuf::from(r"\\?\C:\work")),
+            PathBuf::from(r"C:\work")
+        );
+        assert_eq!(
+            simplify_verbatim(PathBuf::from(r"\\?\UNC\server\share")),
+            PathBuf::from(r"\\?\UNC\server\share")
+        );
+        assert_eq!(
+            simplify_verbatim(PathBuf::from("/tmp/work")),
+            PathBuf::from("/tmp/work")
+        );
     }
 }

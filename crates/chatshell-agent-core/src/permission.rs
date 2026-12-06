@@ -35,6 +35,7 @@ use crate::grant_keys::{self, FileTier};
 use crate::judgment::{Evidence, JudgmentRequest, JudgmentSource};
 use crate::net_policy;
 use crate::path_policy::{self, ReadTier};
+use crate::shell_dialect::{self, ShellDialect};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -84,6 +85,9 @@ pub struct GateContext {
     /// Server-declared MCP tool annotations, keyed `server/tool` (the
     /// `mcp_tool_use` arguments). Tools absent here are unannotated.
     pub mcp_tool_hints: HashMap<String, McpToolHints>,
+    /// The language of the bash tool's commands, from the platform's shell
+    /// resolver (ADR 11, INV-PS-1): every bash analysis runs in it.
+    pub dialect: ShellDialect,
 }
 
 /// What an MCP server declares about one of its tools, and whether the
@@ -308,11 +312,11 @@ impl SessionGrants {
         self.keys.insert(format!("mcp:{server}/{tool}"));
     }
 
-    /// True when every segment key of `command` is granted. A partial
-    /// grant never authorizes a compound command; an unkeyable command is
-    /// never covered.
-    pub fn bash_command_granted(&self, command: &str) -> bool {
-        grant_keys::bash_grant_keys(command).is_some_and(|keys| {
+    /// True when every segment key of `command` (in `dialect`) is
+    /// granted. A partial grant never authorizes a compound command; an
+    /// unkeyable command is never covered.
+    pub fn bash_command_granted(&self, dialect: ShellDialect, command: &str) -> bool {
+        shell_dialect::grant_keys(dialect, command).is_some_and(|keys| {
             keys.iter()
                 .all(|key| self.keys.contains(&format!("bash:{key}")))
         })
@@ -376,12 +380,12 @@ pub fn subject_for(tool_name: &str, args: &Value) -> String {
 /// `kill_shell`, or an MCP call missing its server/tool args): the UI
 /// hides the session button for those. Forced prompts never offer a
 /// grant either; the gate drops the scope for them.
-pub fn grant_scope(tool_name: &str, args: &Value) -> Option<GrantScope> {
+pub fn grant_scope(tool_name: &str, args: &Value, dialect: ShellDialect) -> Option<GrantScope> {
     if tool_name == "bash" {
         return args
             .get("command")
             .and_then(Value::as_str)
-            .and_then(grant_keys::bash_grant_keys)
+            .and_then(|command| shell_dialect::grant_keys(dialect, command))
             .map(GrantScope::BashCommands);
     }
     if tool_name == "mcp_tool_use" {
@@ -409,7 +413,7 @@ pub fn grant_scope(tool_name: &str, args: &Value) -> Option<GrantScope> {
 /// Narrower than the session scope where the session scope is too broad
 /// to keep: file tools remember writes to the target's directory (direct
 /// entries) instead of the whole tool, and only for absolute paths.
-pub fn remember_scope(tool_name: &str, args: &Value) -> Option<GrantScope> {
+pub fn remember_scope(tool_name: &str, args: &Value, dialect: ShellDialect) -> Option<GrantScope> {
     match tool_name {
         "edit" | "write" => {
             let path = args.get("path").and_then(Value::as_str)?;
@@ -420,7 +424,7 @@ pub fn remember_scope(tool_name: &str, args: &Value) -> Option<GrantScope> {
                 dir,
             })
         }
-        _ => grant_scope(tool_name, args),
+        _ => grant_scope(tool_name, args, dialect),
     }
 }
 
@@ -434,12 +438,14 @@ pub fn remember_scope(tool_name: &str, args: &Value) -> Option<GrantScope> {
 /// the unparsed and egress checks, and the out-of-roots write check after
 /// this function catches a resolvable target outside the roots.
 fn bash_forced_prompt(
+    dialect: ShellDialect,
     command: &str,
     classification: &bash_security::CommandClassification,
     network_allowed: bool,
     scope: &bash_security::AbsorbScope,
 ) -> Option<(ForcedPromptKind, String)> {
-    if let Some(message) = bash_security::effective_warning(command, classification, scope) {
+    if let Some(message) = shell_dialect::effective_warning(dialect, command, classification, scope)
+    {
         return Some((ForcedPromptKind::Security, message));
     }
     if !classification.ast_available {
@@ -448,7 +454,7 @@ fn bash_forced_prompt(
             "Command could not be fully analyzed (too long or unparseable)".to_string(),
         ));
     }
-    if !network_allowed && let Some(egress) = net_policy::detect_egress(command) {
+    if !network_allowed && let Some(egress) = shell_dialect::detect_egress(dialect, command) {
         return Some((ForcedPromptKind::Network, egress));
     }
     None
@@ -628,7 +634,8 @@ pub fn resolve_in(
         let Some(command) = args.get("command").and_then(Value::as_str) else {
             return GateDecision::Allow;
         };
-        let classification = bash_security::classify_command(command);
+        let dialect = ctx.dialect;
+        let classification = shell_dialect::classify_command(dialect, command);
         if let SecurityVerdict::Block(reason) = &classification.verdict {
             return GateDecision::Deny {
                 reason: reason.clone(),
@@ -647,8 +654,13 @@ pub fn resolve_in(
         // blocklist above stops a deletion there.
         let scratch: Vec<PathBuf> = ctx.scratch_dir.iter().cloned().collect();
         if mode != PermissionMode::Yolo
-            && let Some(target) =
-                bash_security::outside_deletion_target(command, analysis_root, cwd, &scratch)
+            && let Some(target) = shell_dialect::outside_deletion_target(
+                dialect,
+                command,
+                analysis_root,
+                cwd,
+                &scratch,
+            )
         {
             return escalation.forced(
                 command,
@@ -659,7 +671,7 @@ pub fn resolve_in(
                 ),
             );
         }
-        if let Some(block) = bash_security::write_ask_target(command, cwd) {
+        if let Some(block) = shell_dialect::write_ask_target(dialect, command, cwd) {
             if mode == PermissionMode::Yolo {
                 return GateDecision::Deny {
                     reason: sensitive_write_denial(&block),
@@ -683,7 +695,7 @@ pub fn resolve_in(
             cwd: bash_cwd.clone(),
         };
         if let Some((kind, detail)) =
-            bash_forced_prompt(command, &classification, network_allowed, &scope)
+            bash_forced_prompt(dialect, command, &classification, network_allowed, &scope)
         {
             return escalation.forced(command, kind, detail);
         }
@@ -691,14 +703,14 @@ pub fn resolve_in(
         // workspace, scratch, and temp channel) escalates before execution;
         // an approval widens the jail for that one execution.
         if sandboxed
-            && !bash_security::outside_write_targets(command, analysis_root, cwd, &scratch)
+            && !shell_dialect::outside_write_targets(dialect, command, analysis_root, cwd, &scratch)
                 .is_empty()
         {
             return escalation.matrix(command.to_string(), JudgmentSource::OutOfWorkspaceWrite);
         }
         // In a jail the OS sandbox absorbs everything else; escapes the
         // static pass cannot see surface as sandbox denials after execution.
-        if sandboxed || grants.bash_command_granted(command) {
+        if sandboxed || grants.bash_command_granted(dialect, command) {
             return GateDecision::Allow;
         }
         return escalation.matrix(command.to_string(), JudgmentSource::UnsandboxedBash);
@@ -820,7 +832,7 @@ pub fn resolve_in(
         }
         return escalation.matrix(subject, JudgmentSource::McpCall);
     }
-    if grant_scope(tool_name, args).is_some() && grants.tool_granted(tool_name) {
+    if grant_scope(tool_name, args, ctx.dialect).is_some() && grants.tool_granted(tool_name) {
         return GateDecision::Allow;
     }
     if matches!(tool_name, "edit" | "write")
@@ -918,6 +930,8 @@ mod tests {
         );
     }
 
+    // A POSIX file URI (`file:///tmp`) has no drive on Windows.
+    #[cfg(unix)]
     #[test]
     fn file_uri_path_only_accepts_file_scheme() {
         assert_eq!(
@@ -1225,19 +1239,26 @@ mod tests {
     #[test]
     fn grant_scope_for_exec_tools_covers_bash_and_kill_shell_only() {
         assert_eq!(
-            grant_scope("kill_shell", &json!({})),
+            grant_scope("kill_shell", &json!({}), ShellDialect::Bash),
             Some(GrantScope::Tool("kill_shell".to_string()))
         );
-        assert_eq!(grant_scope("some_custom_mcp_thing", &json!({})), None);
         assert_eq!(
-            grant_scope("bash", &json!({"command": "git status && git push"})),
+            grant_scope("some_custom_mcp_thing", &json!({}), ShellDialect::Bash),
+            None
+        );
+        assert_eq!(
+            grant_scope(
+                "bash",
+                &json!({"command": "git status && git push"}),
+                ShellDialect::Bash
+            ),
             Some(GrantScope::BashCommands(vec![
                 "git push".to_string(),
                 "git status".to_string()
             ]))
         );
         assert_eq!(
-            grant_scope("edit", &json!({"path": "/tmp/a"})),
+            grant_scope("edit", &json!({"path": "/tmp/a"}), ShellDialect::Bash),
             Some(GrantScope::Tool("edit".to_string()))
         );
     }
@@ -1275,9 +1296,16 @@ mod tests {
             resolve(PermissionMode::Ask, "mcp_tool_use", &json!({}), &grants),
             GateDecision::Prompt { .. }
         ));
-        assert_eq!(grant_scope("mcp_tool_use", &json!({})), None);
         assert_eq!(
-            grant_scope("mcp_tool_use", &json!({"server": "s", "tool": "t"})),
+            grant_scope("mcp_tool_use", &json!({}), ShellDialect::Bash),
+            None
+        );
+        assert_eq!(
+            grant_scope(
+                "mcp_tool_use",
+                &json!({"server": "s", "tool": "t"}),
+                ShellDialect::Bash
+            ),
             Some(GrantScope::ServerTool {
                 server: "s".to_string(),
                 tool: "t".to_string()
@@ -1304,6 +1332,276 @@ mod tests {
             GateDecision::Classify(request) => Some(request.source),
             _ => None,
         }
+    }
+
+    // ---- PowerShell dialect (ADR 11 PS-5, PS-8) ---------------------------
+
+    fn ps_ctx(workspace: &std::path::Path, sandbox: bool) -> GateContext {
+        GateContext {
+            workspace: Some(workspace.to_path_buf()),
+            sandbox_available: sandbox,
+            dialect: ShellDialect::PowerShell(crate::shell_dialect::PsEdition::Core),
+            ..GateContext::default()
+        }
+    }
+
+    fn ps(
+        mode: PermissionMode,
+        ctx: &GateContext,
+        command: &str,
+        grants: &SessionGrants,
+    ) -> GateDecision {
+        resolve_in(mode, ctx, "bash", &json!({ "command": command }), grants)
+    }
+
+    #[test]
+    fn the_powershell_dialect_dispatches_to_its_analyzer() {
+        // PS-8: one code path; the dialect, never the text, picks the
+        // analyzer (INV-PS-1).
+        let command = "Remove-Item -Recurse -Force C:\\";
+        let core = ShellDialect::PowerShell(crate::shell_dialect::PsEdition::Core);
+        assert!(matches!(
+            shell_dialect::classify_command(core, command).verdict,
+            SecurityVerdict::Block(_)
+        ));
+        assert!(!matches!(
+            shell_dialect::classify_command(ShellDialect::Bash, command).verdict,
+            SecurityVerdict::Block(_)
+        ));
+    }
+
+    #[test]
+    fn powershell_catastrophes_are_denied_in_every_mode() {
+        let ws = temp_workspace();
+        for mode in [
+            PermissionMode::Ask,
+            PermissionMode::Auto,
+            PermissionMode::Yolo,
+        ] {
+            for sandbox in [false, true] {
+                let decision = ps(
+                    mode,
+                    &ps_ctx(&ws, sandbox),
+                    "Remove-Item -Recurse -Force C:\\",
+                    &SessionGrants::default(),
+                );
+                assert!(
+                    matches!(decision, GateDecision::Deny { .. }),
+                    "{mode:?} {sandbox}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn powershell_redirections_prompt_unjailed_and_are_absorbed_in_a_jail() {
+        let ws = temp_workspace();
+        let grants = SessionGrants::default();
+        let unjailed = ps(
+            PermissionMode::Ask,
+            &ps_ctx(&ws, false),
+            "'x' > out.txt",
+            &grants,
+        );
+        assert_eq!(forced_kind(&unjailed), Some(ForcedPromptKind::Security));
+        let jailed = ps(
+            PermissionMode::Ask,
+            &ps_ctx(&ws, true),
+            "'x' > out.txt",
+            &grants,
+        );
+        assert_eq!(jailed, GateDecision::Allow);
+    }
+
+    #[test]
+    fn powershell_unparsed_and_egress_force_prompts() {
+        let ws = temp_workspace();
+        let grants = SessionGrants::default();
+        let unparsed = ps(
+            PermissionMode::Ask,
+            &ps_ctx(&ws, false),
+            "Get-Content $HOME\\.ssh\\id_rsa",
+            &grants,
+        );
+        assert!(matches!(
+            forced_kind(&unparsed),
+            Some(ForcedPromptKind::Security | ForcedPromptKind::Unparsed)
+        ));
+        let egress = ps(
+            PermissionMode::Ask,
+            &ps_ctx(&ws, true),
+            "Invoke-WebRequest https://example.com",
+            &grants,
+        );
+        assert_eq!(forced_kind(&egress), Some(ForcedPromptKind::Network));
+    }
+
+    #[test]
+    fn powershell_grants_cover_aliases_and_case() {
+        let ws = temp_workspace();
+        let ctx = ps_ctx(&ws, false);
+        let scope = grant_scope(
+            "bash",
+            &json!({ "command": "Get-ChildItem -Recurse" }),
+            ctx.dialect,
+        )
+        .unwrap();
+        assert_eq!(
+            scope,
+            GrantScope::BashCommands(vec!["get-childitem".to_string()])
+        );
+        let mut grants = SessionGrants::default();
+        grants.grant_scope(&scope);
+        assert_eq!(
+            ps(PermissionMode::Ask, &ctx, "gci", &grants),
+            GateDecision::Allow
+        );
+        assert_eq!(
+            ps(PermissionMode::Ask, &ctx, "GET-CHILDITEM src", &grants),
+            GateDecision::Allow
+        );
+        assert!(matches!(
+            ps(PermissionMode::Ask, &ctx, "gci; Remove-Item x", &grants),
+            GateDecision::Prompt { .. }
+        ));
+        // A dynamic command name is never grant-coverable.
+        assert_eq!(
+            grant_scope("bash", &json!({ "command": "& $tool" }), ctx.dialect),
+            None
+        );
+    }
+
+    /// A jail fixture spelled as the desktop passes it: plain paths (no
+    /// `\\?\` prefix on Windows), workspace and scratch under one base.
+    fn ps_jail() -> (tempfile::TempDir, PathBuf, PathBuf, GateContext) {
+        let root = tempfile::tempdir_in(dirs::home_dir().unwrap()).unwrap();
+        let base = crate::sandbox::simplify_verbatim(root.path().canonicalize().unwrap());
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(base.join("scratch")).unwrap();
+        let ctx = GateContext {
+            scratch_dir: Some(base.join("scratch")),
+            ..ps_ctx(&ws, true)
+        };
+        (root, ws, outside, ctx)
+    }
+
+    fn ps_outcome(mode: PermissionMode, ctx: &GateContext, args: Value) -> String {
+        outcome(&resolve_in(
+            mode,
+            ctx,
+            "bash",
+            &args,
+            &SessionGrants::default(),
+        ))
+    }
+
+    #[test]
+    fn powershell_jailed_ask_matrix() {
+        let (_root, ws, outside, ctx) = ps_jail();
+        let ask = |ctx: &GateContext, cmd: &str| {
+            ps_outcome(PermissionMode::Ask, ctx, json!({ "command": cmd }))
+        };
+        let out = outside.display();
+        assert_eq!(ask(&ctx, "Get-ChildItem -Force"), "allow");
+        assert_eq!(ask(&ctx, "'x' > src/x.ts"), "allow");
+        assert_eq!(ask(&ctx, "Get-ChildItem 2>&1 > $null"), "allow");
+        assert_eq!(
+            ask(
+                &ctx,
+                &format!("'x' > '{}'", ws.join("src").join("y.ts").display())
+            ),
+            "allow"
+        );
+        assert_eq!(ask(&ctx, &format!("'x' > '{out}/log'")), "prompt");
+        assert_eq!(ask(&ctx, &format!("Copy-Item a '{out}'")), "prompt");
+        assert_eq!(ask(&ctx, "'x' > $target"), "Security");
+        assert_eq!(ask(&ctx, "Set-Location ..; 'x' > out.txt"), "Security");
+        assert_eq!(ask(&ctx, "Invoke-Expression $code"), "Security");
+        assert_eq!(
+            ask(&ctx, "Invoke-WebRequest https://example.com"),
+            "Network"
+        );
+        // A drifted session: relative targets are unprovable, absolute
+        // ones are not.
+        let drifted = GateContext {
+            cwd_drifted: true,
+            ..ctx.clone()
+        };
+        assert_eq!(ask(&drifted, "'x' > out.txt"), "Security");
+        assert_eq!(
+            ask(
+                &drifted,
+                &format!("'x' > '{}'", ws.join("out.txt").display())
+            ),
+            "allow"
+        );
+        // Without a workspace the scratch is the root.
+        let scratch_only = GateContext {
+            workspace: None,
+            ..ctx.clone()
+        };
+        assert_eq!(ask(&scratch_only, "'x' > out.txt"), "allow");
+        assert_eq!(
+            ask(&scratch_only, &format!("Copy-Item x '{out}/f'")),
+            "prompt"
+        );
+        // No backend: per-command prompts; redirections keep their warning.
+        let bare = GateContext {
+            sandbox_available: false,
+            ..ctx.clone()
+        };
+        assert_eq!(ask(&bare, "Get-ChildItem"), "prompt");
+        assert_eq!(ask(&bare, "'x' > src/x.ts"), "Security");
+    }
+
+    #[test]
+    fn powershell_escapes_open_the_right_roots() {
+        let (_root, _ws, outside, ctx) = ps_jail();
+        let plain = |p: &std::path::Path| crate::sandbox::simplify_verbatim(p.to_path_buf());
+        let roots = |command: String| {
+            crate::judgment::delta::escape_delta(&json!({ "command": command }), &ctx, None)
+                .delta
+                .map(|d| {
+                    d.writable_roots
+                        .iter()
+                        .map(|r| plain(r))
+                        .collect::<Vec<_>>()
+                })
+        };
+        let out = outside.display();
+        assert_eq!(
+            roots(format!("'x' > '{out}/a.txt'")),
+            Some(vec![outside.clone()])
+        );
+        assert_eq!(
+            roots(format!("Copy-Item a '{out}'")),
+            Some(vec![outside.clone()])
+        );
+        let expected = if cfg!(target_os = "linux") {
+            outside.parent().unwrap().to_path_buf()
+        } else {
+            outside.clone()
+        };
+        assert_eq!(
+            roots(format!("Remove-Item -Recurse '{out}'")),
+            Some(vec![expected])
+        );
+    }
+
+    #[test]
+    fn powershell_writes_to_protected_profiles_are_never_silent() {
+        let ws = temp_workspace();
+        let grants = SessionGrants::default();
+        let decision = ps(
+            PermissionMode::Ask,
+            &ps_ctx(&ws, true),
+            "Set-Content ~/.ssh/authorized_keys key",
+            &grants,
+        );
+        assert_ne!(decision, GateDecision::Allow);
     }
 
     #[test]
@@ -1523,7 +1821,11 @@ mod tests {
     #[test]
     fn unkeyable_bash_offers_no_grant_and_is_never_covered() {
         assert_eq!(
-            grant_scope("bash", &json!({"command": "git --weird push"})),
+            grant_scope(
+                "bash",
+                &json!({"command": "git --weird push"}),
+                ShellDialect::Bash
+            ),
             None
         );
         let mut grants = SessionGrants::default();
@@ -1546,7 +1848,12 @@ mod tests {
             .unwrap()
             .join(format!("perm-dir-grant-{}", std::process::id()));
         let file = root.join("a.txt");
-        let scope = remember_scope("write", &json!({"path": file.to_str().unwrap()})).unwrap();
+        let scope = remember_scope(
+            "write",
+            &json!({"path": file.to_str().unwrap()}),
+            ShellDialect::Bash,
+        )
+        .unwrap();
         assert_eq!(
             scope,
             GrantScope::WriteDirectory {
@@ -1597,15 +1904,22 @@ mod tests {
     #[test]
     fn remember_scope_matches_session_scope_except_file_tools() {
         assert_eq!(
-            remember_scope("bash", &json!({"command": "cargo test"})),
+            remember_scope(
+                "bash",
+                &json!({"command": "cargo test"}),
+                ShellDialect::Bash
+            ),
             Some(GrantScope::BashCommands(vec!["cargo test".to_string()]))
         );
         assert_eq!(
-            remember_scope("kill_shell", &json!({})),
+            remember_scope("kill_shell", &json!({}), ShellDialect::Bash),
             Some(GrantScope::Tool("kill_shell".to_string()))
         );
         // Relative paths are never remembered.
-        assert_eq!(remember_scope("edit", &json!({"path": "src/a.rs"})), None);
+        assert_eq!(
+            remember_scope("edit", &json!({"path": "src/a.rs"}), ShellDialect::Bash),
+            None
+        );
     }
 
     fn auto_ctx(workspace: &std::path::Path, sandbox: bool, network: bool) -> GateContext {
@@ -1616,6 +1930,7 @@ mod tests {
             scratch_dir: None,
             cwd_drifted: false,
             mcp_tool_hints: Default::default(),
+            dialect: Default::default(),
         }
     }
 
@@ -1698,6 +2013,7 @@ mod tests {
             scratch_dir: None,
             cwd_drifted: false,
             mcp_tool_hints: Default::default(),
+            dialect: Default::default(),
         };
         assert_eq!(
             judged(&auto(&ctx, "write", json!({ "path": "notes.md" }))),
@@ -1722,7 +2038,7 @@ mod tests {
             );
         }
         assert_eq!(PermissionTier::for_tool("ask_user"), PermissionTier::Read);
-        assert_eq!(grant_scope("ask_user", &args), None);
+        assert_eq!(grant_scope("ask_user", &args, ShellDialect::Bash), None);
     }
 
     #[test]
@@ -2263,6 +2579,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct Jail {
         _root: tempfile::TempDir,
         ws: PathBuf,
@@ -2285,6 +2602,7 @@ mod tests {
             scratch_dir: Some(base.join("scratch")),
             cwd_drifted: false,
             mcp_tool_hints: Default::default(),
+            dialect: Default::default(),
         };
         Jail {
             _root: root,
@@ -2304,6 +2622,8 @@ mod tests {
         ))
     }
 
+    // Bash syntax with POSIX paths: a Windows path is not a bash word.
+    #[cfg(unix)]
     #[test]
     fn contained_redirects_absorb_in_both_jailed_modes() {
         let j = jail();
@@ -2367,6 +2687,8 @@ mod tests {
         }
     }
 
+    // Bash syntax with POSIX paths: a Windows path is not a bash word.
+    #[cfg(unix)]
     #[test]
     fn redirect_absorption_needs_a_provable_cwd() {
         let j = jail();
@@ -2442,6 +2764,8 @@ mod tests {
         );
     }
 
+    // Bash syntax with POSIX paths: a Windows path is not a bash word.
+    #[cfg(unix)]
     #[test]
     fn jailed_ask_resolver_matrix() {
         let j = jail();
@@ -2479,6 +2803,8 @@ mod tests {
         );
     }
 
+    // Bash syntax with POSIX paths: a Windows path is not a bash word.
+    #[cfg(unix)]
     #[test]
     fn scratch_is_the_analysis_root_without_a_workspace() {
         let j = jail();

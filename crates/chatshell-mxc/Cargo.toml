@@ -1,0 +1,32 @@
+[package]
+name = "chatshell-mxc"
+version.workspace = true
+edition.workspace = true
+description = "Windows MXC (process security environment) sandbox backend for the bash tool"
+
+[[bin]]
+name = "chatshell-mxc-helper"
+path = "src/bin/helper.rs"
+
+[dependencies]
+anyhow.workspace = true
+chatshell-agent-core = { path = "../chatshell-agent-core" }
+# Pinned revision; bump deliberately and re-run the Windows smoke suite.
+# MIT-licensed (Microsoft). Model types compile on every platform, so the
+# policy translation is unit-tested off Windows; the native runner and the
+# PSEC probe are Windows-only.
+mxc-sdk = { git = "https://github.com/microsoft/mxc", rev = "cfc27d9e7e627ba1ed7d978e9727cac7023a4f36" }
+
+[target.'cfg(windows)'.dependencies]
+flatbuffers = "25"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_WindowsProgramming",
+] }
+
+[dev-dependencies]
+base64.workspace = true
+rig.workspace = true
+tempfile = "3"
+tokio.workspace = true
