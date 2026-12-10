@@ -26,7 +26,9 @@ fn serve_capture() -> (u16, std::sync::mpsc::Receiver<String>) {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 65536];
         loop {
-            let Ok(n) = stream.read(&mut chunk) else { return };
+            let Ok(n) = stream.read(&mut chunk) else {
+                return;
+            };
             if n == 0 {
                 return;
             }

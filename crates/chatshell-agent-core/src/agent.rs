@@ -311,7 +311,11 @@ fn build_messages(
         }
         let is_tool = message.role == MessageRole::Tool;
         let rig_message = to_rig_message(message);
-        match (previous_was_tool && is_tool, converted.last_mut(), rig_message) {
+        match (
+            previous_was_tool && is_tool,
+            converted.last_mut(),
+            rig_message,
+        ) {
             (true, Some(Message::User { content: group }), Message::User { content }) => {
                 group.extend(content);
             }
