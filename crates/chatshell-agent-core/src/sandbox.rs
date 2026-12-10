@@ -425,7 +425,9 @@ fn home_write_denied_paths(home: Option<&Path>) -> Vec<PathBuf> {
 /// processes outside it (which carry API keys) stay unreadable.
 ///
 /// The keychain's `com.apple.SecurityServer` service is not reachable:
-/// file denies do not stop keychain IPC.
+/// file denies do not stop keychain IPC. The trust services stay open:
+/// some chains are evaluated through `com.apple.TrustEvaluationAgent`, and
+/// a denied lookup fails `curl` with "unable to get local issuer certificate".
 const SEATBELT_BASE: &str = r#"(version 1)
 (deny default)
 (allow process-exec)
@@ -461,6 +463,7 @@ const SEATBELT_BASE: &str = r#"(version 1)
   (global-name "com.apple.cfprefsd.daemon")
   (global-name "com.apple.cfprefsd.agent")
   (global-name "com.apple.trustd.agent")
+  (global-name "com.apple.TrustEvaluationAgent")
   (global-name "com.apple.ocspd"))
 "#;
 
