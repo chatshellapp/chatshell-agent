@@ -17,6 +17,8 @@ jieba-rs = "0.7"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
+# Translation-page language detection (desktop, iOS and Android share it).
+whatlang = "0.18"
 pdf-extract = "0.7"
 # Repair fallback for PDFs whose xref/trailer is malformed enough that
 # pdf-extract's pinned lopdf rejects them (newer lopdf recovers by scanning).

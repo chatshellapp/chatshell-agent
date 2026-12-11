@@ -3,6 +3,7 @@ mod android_tls;
 mod ask_user;
 mod auto_review;
 mod documents;
+mod language_detect;
 
 use std::collections::HashMap;
 use std::sync::Arc;

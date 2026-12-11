@@ -13,6 +13,7 @@ pub mod grant_keys;
 pub mod history;
 pub mod image_fit;
 pub mod judgment;
+pub mod language_detect;
 pub mod mcp;
 pub mod mxc_launch;
 pub mod net_policy;
