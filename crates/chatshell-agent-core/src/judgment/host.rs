@@ -9,15 +9,13 @@
 //! clients use all of it through the FFI.
 
 use super::engine::{self, Eligibility, EligibilityCache, JudgeCall, JudgeError, JudgeModel};
-use crate::types::{
-    AgentError, AgentEvent, AgentRequest, ChatMessage, MessageRole, ProviderConfig,
-    SamplingParameters,
-};
+use crate::conversation::StreamErrors;
+use crate::conversation::request::{RequestObserver, TurnRequest, run_request};
+use crate::types::{AgentError, ChatMessage, MessageRole, ProviderConfig, SamplingParameters};
 use futures::future::BoxFuture;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Sort a provider error into retry-worthy or not. A reply that ran out
@@ -187,9 +185,9 @@ impl EligibilityStore {
     }
 }
 
-/// A judge reached through the core's provider routing
-/// ([`crate::run_generation`]): one non-tool turn with the ruleset as the
-/// system prompt.
+/// A judge reached through the core's provider routing and the shared turn
+/// loop ([`crate::conversation::request::run_request`]): one tool-free turn
+/// with the ruleset as the system prompt.
 #[derive(Debug, Clone)]
 pub struct GenerationJudge {
     /// Provider id (`openai`, `custom_anthropic`, ...) for labels, the
@@ -215,7 +213,7 @@ impl GenerationJudge {
     }
 
     /// The request of one judge call.
-    fn request(&self, call: &JudgeCall<'_>) -> AgentRequest {
+    fn request(&self, call: &JudgeCall<'_>) -> TurnRequest {
         let message = |role, content: &str| ChatMessage {
             role,
             content: content.to_string(),
@@ -225,7 +223,7 @@ impl GenerationJudge {
             tool_call_id: None,
             tool_result_call_id: None,
         };
-        AgentRequest {
+        TurnRequest {
             provider: self.provider.clone(),
             model: self.model.clone(),
             messages: vec![
@@ -237,7 +235,11 @@ impl GenerationJudge {
                 max_tokens: Some(u64::from(call.max_tokens)),
                 additional_params_json: call.extra.map(Value::to_string),
             },
-            tools: Vec::new(),
+            platform_tools: Vec::new(),
+            max_turns: 1,
+            // The capability probe expects some request fields to be
+            // rejected; the engine reports judge failures itself.
+            stream_errors: StreamErrors::Caller,
         }
     }
 }
@@ -251,48 +253,27 @@ impl JudgeModel for GenerationJudge {
         Box::pin(async move {
             let request = self.request(&call);
             let cancel = call.cancel.child_token();
-            let (sender, mut receiver) = mpsc::channel(64);
-            let generation = crate::run_generation(request, sender, cancel.clone());
-            let collect = async {
-                let mut text = String::new();
-                while let Some(event) = receiver.recv().await {
-                    match event {
-                        Ok(AgentEvent::TextDelta { text: delta }) => text.push_str(&delta),
-                        Ok(AgentEvent::Completed {
-                            content,
-                            cancelled,
-                            output_limited,
-                            ..
-                        }) => {
-                            if cancelled {
-                                return Err(JudgeError::Cancelled);
-                            }
-                            let content = if content.is_empty() { text } else { content };
-                            // A reply cut at the bound may hold a cut verdict.
-                            if output_limited {
-                                return Err(JudgeError::Truncated(format!(
-                                    "finish_reason=length after {} bytes",
-                                    content.len()
-                                )));
-                            }
-                            return Ok(content);
-                        }
-                        Ok(_) => {}
-                        Err(error) => return Err(judge_error(error)),
-                    }
-                }
-                Err(JudgeError::Transient(
-                    "the provider stream ended without a reply".to_string(),
-                ))
-            };
-            let (result, outcome) = tokio::join!(generation, collect);
+            let observer: RequestObserver = Arc::new(|_| {});
+            let result = run_request(request, None, &cancel, observer).await;
             if call.cancel.is_cancelled() {
                 return Err(JudgeError::Cancelled);
             }
-            match (result, outcome) {
-                (Err(error), Err(JudgeError::Transient(_))) => Err(judge_error(error)),
-                (_, outcome) => outcome,
+            let result = result.map_err(judge_error)?;
+            if result.cancelled {
+                return Err(JudgeError::Cancelled);
             }
+            // A provider error mid-reply leaves no verdict to trust.
+            if let Some(error) = result.interrupted {
+                return Err(judge_error(AgentError::Provider(error)));
+            }
+            // A reply cut at the bound may hold a cut verdict.
+            if result.output_limited {
+                return Err(JudgeError::Truncated(format!(
+                    "finish_reason=length after {} bytes",
+                    result.content.len()
+                )));
+            }
+            Ok(result.content)
         })
     }
 }
@@ -470,7 +451,7 @@ mod tests {
             request.parameters.additional_params_json.as_deref(),
             Some(extra.to_string().as_str())
         );
-        assert!(request.tools.is_empty());
+        assert!(request.platform_tools.is_empty());
         assert_eq!(judge.label(), "openai/gpt-x");
     }
 

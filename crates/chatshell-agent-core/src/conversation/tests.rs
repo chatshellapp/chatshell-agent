@@ -464,3 +464,19 @@ async fn a_call_to_an_unregistered_tool_fails_the_turn() {
     assert!(error.to_string().contains("nope"), "{error}");
     assert!(events.is_empty(), "{events:?}");
 }
+
+#[tokio::test]
+async fn a_cap_of_one_allows_a_single_answering_call() {
+    let mut sink = |_event: TurnEvent| true;
+    let result = run_turn(
+        scripted_agent(vec![vec![text_event("only call"), final_event()]], false),
+        Message::user("test prompt"),
+        Vec::new(),
+        &CancellationToken::new(),
+        &TurnOptions::new(1, "test"),
+        &mut sink,
+    )
+    .await
+    .expect("one model call fits a cap of one");
+    assert_eq!(result.content, "only call");
+}

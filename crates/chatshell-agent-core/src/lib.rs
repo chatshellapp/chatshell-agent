@@ -51,7 +51,7 @@ pub mod visual_output;
 pub mod web_fetch;
 pub mod web_search;
 
-pub use agent::{create_anthropic_completion_model, create_http_client, run_generation};
+pub use agent::{create_anthropic_completion_model, create_http_client};
 pub use history::{HistoryRole, HistoryRow, ToolCallRow, pair_history};
 pub use mcp::{McpConnection, McpHttpConfig, McpToolInfo, McpToolResult};
 pub use provider_registry::{
@@ -62,8 +62,8 @@ pub use thinking::{ParsedContent, parse_thinking_content};
 pub use tokenizer::{tokenize_for_search, tokenize_query};
 pub use tool_definitions::{builtin_tool_definitions, web_fetch_definition, web_search_definition};
 pub use types::{
-    AgentError, AgentEvent, AgentRequest, ChatMessage, ChatMessageImage, ChatToolCall,
-    ClientToolDefinition, MessageRole, ProviderConfig, ProviderKind, SamplingParameters,
+    AgentError, AgentRequest, ChatMessage, ChatMessageImage, ChatToolCall, ClientToolDefinition,
+    MessageRole, ProviderConfig, ProviderKind, SamplingParameters,
 };
 pub use web_fetch::FetchedResource;
 pub use web_search::SearchResult;

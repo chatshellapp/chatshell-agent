@@ -119,6 +119,7 @@ mod tests {
                 parameters: Default::default(),
                 platform_tools: vec![],
                 max_turns: 8,
+                stream_errors: crate::conversation::StreamErrors::Log,
             },
             Arc::new(move |event| {
                 let terminal = matches!(event, SessionEvent::Finished(_) | SessionEvent::Failed(_));

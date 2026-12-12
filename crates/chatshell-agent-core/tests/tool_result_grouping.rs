@@ -1,17 +1,31 @@
-//! Client-side tool results (one tool-role message per call, as the mobile
-//! clients send them) reach Chat Completions wires as one contiguous run of
+//! Tool results (one tool-role message per call, as hosts replay them from
+//! storage) reach Chat Completions wires as one contiguous run of
 //! `tool` messages after the assistant `tool_calls` message, even when a
 //! result carries an image that the wire moves into user content. Strict
 //! endpoints (MiniMax, DeepSeek) reject a `tool_calls` message whose tool
 //! messages are interrupted.
 
-use chatshell_agent_core::run_generation;
+use std::sync::Arc;
+
+use chatshell_agent_core::conversation::StreamErrors;
+use chatshell_agent_core::conversation::platform::{
+    PlatformToolCall, PlatformToolExecutor, ToolCompletion,
+};
+use chatshell_agent_core::conversation::request::{RequestObserver, TurnRequest, run_request};
 use chatshell_agent_core::types::{
-    AgentEvent, AgentRequest, ChatMessage, ChatToolCall, ClientToolDefinition, MessageRole,
-    ProviderConfig, ProviderKind, SamplingParameters,
+    ChatMessage, ChatToolCall, ClientToolDefinition, MessageRole, ProviderConfig, ProviderKind,
+    SamplingParameters,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+
+struct Unused;
+
+impl PlatformToolExecutor for Unused {
+    fn execute(&self, _call: PlatformToolCall, completion: Arc<ToolCompletion>) {
+        completion.fail("not expected".into());
+    }
+}
 
 /// Serve one SSE reply and return the request body the server received.
 fn serve_capture() -> (u16, std::sync::mpsc::Receiver<String>) {
@@ -93,7 +107,7 @@ fn tool_result(id: &str, content: &str) -> ChatMessage {
 /// Send `messages` over the Chat Completions wire; return the wire messages.
 async fn wire_messages(messages: Vec<ChatMessage>) -> Vec<Value> {
     let (port, body) = serve_capture();
-    let request = AgentRequest {
+    let request = TurnRequest {
         provider: ProviderConfig {
             kind: ProviderKind::OpenAi,
             api_key: Some("k".into()),
@@ -103,24 +117,27 @@ async fn wire_messages(messages: Vec<ChatMessage>) -> Vec<Value> {
         model: "m".into(),
         messages,
         parameters: SamplingParameters::default(),
-        tools: vec![ClientToolDefinition {
+        platform_tools: vec![ClientToolDefinition {
             name: "mcp_tool_use".into(),
             description: "Call an MCP tool".into(),
             parameters_json: r#"{"type":"object","properties":{}}"#.into(),
         }],
+        max_turns: 8,
+        stream_errors: StreamErrors::Log,
     };
-    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-    let run = tokio::spawn(run_generation(request, tx, CancellationToken::new()));
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while let Some(event) = rx.recv().await {
-            if matches!(event, Ok(AgentEvent::Completed { .. })) {
-                break;
-            }
-        }
-    })
+    let observer: RequestObserver = Arc::new(|_| {});
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_request(
+            request,
+            Some(Arc::new(Unused)),
+            &CancellationToken::new(),
+            observer,
+        ),
+    )
     .await
-    .expect("stream timed out");
-    run.await.unwrap().expect("generation failed");
+    .expect("turn timed out")
+    .expect("turn failed");
     let body: Value = serde_json::from_str(&body.recv().unwrap()).unwrap();
     body["messages"].as_array().unwrap().clone()
 }

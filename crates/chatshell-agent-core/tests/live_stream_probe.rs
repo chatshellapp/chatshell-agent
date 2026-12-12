@@ -1,9 +1,14 @@
-//! Probe: full run_generation against a raw TCP SSE server.
+//! Probe: a full shared-loop turn against a raw TCP SSE server.
 
-use chatshell_agent_core::run_generation;
+use std::sync::{Arc, Mutex};
+
+use chatshell_agent_core::conversation::StreamErrors;
+use chatshell_agent_core::conversation::TurnEvent;
+use chatshell_agent_core::conversation::request::{
+    RequestEvent, RequestObserver, TurnRequest, run_request,
+};
 use chatshell_agent_core::types::{
-    AgentEvent, AgentRequest, ChatMessage, MessageRole, ProviderConfig, ProviderKind,
-    SamplingParameters,
+    ChatMessage, MessageRole, ProviderConfig, ProviderKind, SamplingParameters,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -14,7 +19,11 @@ async fn streams_against_raw_sse_server() {
     std::thread::spawn(move || {
         if let Ok((stream, _)) = listener.accept() {
             let mut stream = stream;
-            use std::io::Write;
+            use std::io::{Read, Write};
+            // Read the request first: closing with unread input resets the
+            // connection before the client finished sending.
+            let mut request = [0u8; 16 * 1024];
+            let _ = stream.read(&mut request);
             let mut body = String::new();
             for word in ["Hello", " world"] {
                 body.push_str(&format!("data: {{\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{word}\"}},\"finish_reason\":null}}]}}\n\n"));
@@ -32,8 +41,7 @@ async fn streams_against_raw_sse_server() {
         }
     });
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-    let request = AgentRequest {
+    let request = TurnRequest {
         provider: ProviderConfig {
             kind: ProviderKind::CustomOpenAi,
             api_key: Some("k".into()),
@@ -50,37 +58,25 @@ async fn streams_against_raw_sse_server() {
             tool_call_id: None,
             tool_result_call_id: None,
         }],
-        parameters: SamplingParameters {
-            temperature: None,
-            max_tokens: None,
-            additional_params_json: None,
-        },
-        tools: vec![],
+        parameters: SamplingParameters::default(),
+        platform_tools: vec![],
+        max_turns: 8,
+        stream_errors: StreamErrors::Log,
     };
-    let cancellation = CancellationToken::new();
-    tokio::spawn(run_generation(request, tx.clone(), cancellation.clone()));
-    drop(tx);
-
-    let mut text = String::new();
-    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while let Some(item) = rx.recv().await {
-            match item {
-                Ok(AgentEvent::TextDelta { text: delta }) => text.push_str(&delta),
-                Ok(other) => println!("EVENT: {:?}", other),
-                Err(e) => println!("ERROR EVENT: {:?}", e),
-            }
+    let deltas: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let recorded = deltas.clone();
+    let observer: RequestObserver = Arc::new(move |event| {
+        if let RequestEvent::Turn(TurnEvent::TextDelta { text }) = event {
+            recorded.lock().unwrap().push_str(&text);
         }
-    })
-    .await;
-    match result {
-        Ok(_) => {
-            println!("FINAL TEXT: {:?}", text);
-            assert!(
-                text.contains("Hello"),
-                "expected streamed text, got {:?}",
-                text
-            );
-        }
-        Err(_) => panic!("PROBE TIMED OUT"),
-    }
+    });
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_request(request, None, &CancellationToken::new(), observer),
+    )
+    .await
+    .expect("probe timed out")
+    .expect("turn succeeds");
+    assert_eq!(result.content, "Hello world");
+    assert_eq!(*deltas.lock().unwrap(), "Hello world");
 }

@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::platform::{CurrentToolCall, PlatformToolExecutor, platform_tools};
 use super::progress::{ToolProgressEvent, ToolProgressHook};
-use super::{TurnEvent, TurnOptions, TurnResult, run_turn};
+use super::{StreamErrors, TurnEvent, TurnOptions, TurnResult, run_turn};
 use crate::agent::{AgentExtras, build_messages, create_agent};
 use crate::types::{
     AgentError, AgentRequest, ChatMessage, ClientToolDefinition, ProviderConfig, SamplingParameters,
@@ -32,6 +32,8 @@ pub struct TurnRequest {
     pub platform_tools: Vec<ClientToolDefinition>,
     /// Model-call cap for the turn.
     pub max_turns: usize,
+    /// Who logs stream errors: chat turns log them, probes report them.
+    pub stream_errors: StreamErrors,
 }
 
 /// Everything a host observes during a request turn.
@@ -99,10 +101,11 @@ async fn run_with_agent(
     prompt: Message,
     history: Vec<Message>,
     max_turns: usize,
+    errors: StreamErrors,
     cancellation: &CancellationToken,
     observer: &RequestObserver,
 ) -> Result<TurnResult, AgentError> {
-    let options = TurnOptions::new(max_turns, "turn");
+    let options = TurnOptions::new(max_turns, "turn").with_errors(errors);
     let observer = observer.clone();
     let mut sink = move |event: TurnEvent| {
         observer(RequestEvent::Turn(event));
@@ -125,7 +128,6 @@ pub async fn run_request(
         model: request.model,
         messages: Vec::new(),
         parameters: request.parameters,
-        tools: Vec::new(),
     };
     let agent = create_agent(
         &agent_request,
@@ -141,6 +143,7 @@ pub async fn run_request(
         prompt,
         history,
         request.max_turns,
+        request.stream_errors,
         cancellation,
         &observer,
     )
@@ -211,6 +214,7 @@ mod tests {
             Message::user("go"),
             Vec::new(),
             8,
+            StreamErrors::Log,
             &CancellationToken::new(),
             &observer,
         )
@@ -271,6 +275,7 @@ mod tests {
             Message::user("go"),
             Vec::new(),
             8,
+            StreamErrors::Log,
             &CancellationToken::new(),
             &observer,
         )
@@ -305,6 +310,7 @@ mod tests {
             parameters: SamplingParameters::default(),
             platform_tools: vec![],
             max_turns: 8,
+            stream_errors: StreamErrors::Log,
         };
         let observer: RequestObserver = Arc::new(|_| {});
         let error = run_request(request, None, &CancellationToken::new(), observer)

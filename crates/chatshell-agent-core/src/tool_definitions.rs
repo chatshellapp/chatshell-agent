@@ -14,7 +14,7 @@
 use crate::types::ClientToolDefinition;
 
 /// Tool definitions for the built-in `web_search` and `web_fetch` tools.
-/// Pass these to `AgentRequest.tools` to enable client-side tool calling.
+/// Hosts offer these as platform tools of a turn request.
 pub fn builtin_tool_definitions() -> Vec<ClientToolDefinition> {
     vec![web_search_definition(), web_fetch_definition()]
 }

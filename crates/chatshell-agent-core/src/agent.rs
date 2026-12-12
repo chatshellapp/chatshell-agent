@@ -1,28 +1,18 @@
-use std::sync::Arc;
-
-use futures::StreamExt;
-use rig::agent::{Agent, AgentBuilder, ModelHandle, MultiTurnStreamItem};
+use rig::agent::{Agent, AgentBuilder, ModelHandle};
 use rig::client::{CompletionClient, Nothing};
-use rig::completion::{CompletionModel, FinishReason, Message, ToolDefinition};
+use rig::completion::{CompletionModel, Message};
 use rig::message::{
-    AssistantContent, DocumentSourceKind, Image, ImageDetail, ImageMediaType, Reasoning,
-    UserContent,
+    AssistantContent, DocumentSourceKind, Image, ImageDetail, ImageMediaType, UserContent,
 };
-use rig::prelude::StreamingChat;
 use rig::providers::{anthropic, ollama, openai, openrouter};
-use rig::streaming::StreamedAssistantContent;
-use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 
-use crate::thinking::parse_thinking_content;
 use crate::types::{
-    AgentError, AgentEvent, AgentRequest, ChatMessage, MessageRole, ProviderKind,
-    SamplingParameters,
+    AgentError, AgentRequest, ChatMessage, MessageRole, ProviderKind, SamplingParameters,
 };
 
 /// Create an Anthropic completion model with prompt caching enabled.
 ///
-/// The single construction site shared by core's `run_generation` and
+/// The single construction site shared by core's turn requests and
 /// desktop's `create_anthropic_agent`: same HTTP client (attribution +
 /// explicit Content-Type headers), same default base URL from the provider
 /// catalog, same `with_prompt_caching()` wiring.
@@ -70,47 +60,9 @@ pub(crate) fn anthropic_sampling_parameters(
     })
 }
 
-/// A built agent plus the model handle it was built from. The handle is kept
-/// so the client-side tool path can issue raw completion requests (bypassing
-/// the agent's server-side tool execution).
+/// A provider agent built from a request.
 pub(crate) struct ProviderAgent {
-    #[allow(dead_code)]
-    kind: ProviderKind,
     pub(crate) agent: Agent,
-    model: ModelHandle,
-}
-
-pub async fn run_generation(
-    request: AgentRequest,
-    sender: mpsc::Sender<Result<AgentEvent, AgentError>>,
-    cancellation: CancellationToken,
-) -> Result<(), AgentError> {
-    let (prompt, history, system_prompt) = build_messages(&request.messages)?;
-    let agent = create_agent(&request, system_prompt.as_deref(), AgentExtras::default())?;
-
-    // The client-tool path builds its request from these parameters, not
-    // from the agent, so it needs the same Anthropic defaults.
-    let parameters = if request.provider.kind == ProviderKind::Anthropic {
-        anthropic_sampling_parameters(&request.model, &request.parameters)?
-    } else {
-        request.parameters.clone()
-    };
-
-    run_stream(
-        agent,
-        Turn {
-            prompt,
-            history,
-            tools: request.tools.clone(),
-            system_prompt: system_prompt.as_deref(),
-        },
-        &parameters,
-        &EventSink {
-            sender: &sender,
-            cancellation: &cancellation,
-        },
-    )
-    .await
 }
 
 /// Tools and hooks attached to a provider agent beyond its model settings.
@@ -146,7 +98,7 @@ pub(crate) fn create_agent(
                 let client = crate::openai_compat::client(base_url, key, http_client)
                     .map_err(provider_error)?;
                 let model = crate::openai_compat::CompletionModel::new(client, model);
-                build_provider_agent(kind, model, system_prompt, parameters, extras)
+                build_provider_agent(model, system_prompt, parameters, extras)
             } else {
                 // Responses API - default for OpenAI and custom_openai,
                 // matching desktop's `create_openai_agent`.
@@ -157,7 +109,7 @@ pub(crate) fn create_agent(
                     .build()
                     .map_err(provider_error)?;
                 let model = client.completion_model(model);
-                build_provider_agent(kind, model, system_prompt, parameters, extras)
+                build_provider_agent(model, system_prompt, parameters, extras)
             }
         }
         ProviderKind::Anthropic => {
@@ -168,7 +120,7 @@ pub(crate) fn create_agent(
                 model,
             )?;
             let anthropic_parameters = anthropic_sampling_parameters(&request.model, parameters)?;
-            build_provider_agent(kind, model, system_prompt, &anthropic_parameters, extras)
+            build_provider_agent(model, system_prompt, &anthropic_parameters, extras)
         }
         ProviderKind::OpenRouter => {
             let key = required_key(request, "OpenRouter")?;
@@ -187,7 +139,7 @@ pub(crate) fn create_agent(
             let model = crate::tool_images::ToolResultImagesAsUserContent::new(
                 client.completion_model(model),
             );
-            build_provider_agent(kind, model, system_prompt, parameters, extras)
+            build_provider_agent(model, system_prompt, parameters, extras)
         }
         ProviderKind::Ollama => {
             let base_url = request
@@ -205,15 +157,14 @@ pub(crate) fn create_agent(
             let model = crate::tool_images::ToolResultImagesAsUserContent::new(
                 client.completion_model(model),
             );
-            build_provider_agent(kind, model, system_prompt, parameters, extras)
+            build_provider_agent(model, system_prompt, parameters, extras)
         }
     }
 }
 
-/// Erase a concrete model into an [`Agent`] plus the [`ModelHandle`] it was
-/// built from, applying the shared sampling parameters.
+/// Erase a concrete model into an [`Agent`], applying the shared sampling
+/// parameters and the extras.
 fn build_provider_agent<M>(
-    kind: ProviderKind,
     model: M,
     system_prompt: Option<&str>,
     parameters: &SamplingParameters,
@@ -222,18 +173,13 @@ fn build_provider_agent<M>(
 where
     M: CompletionModel + 'static,
 {
-    let handle = ModelHandle::new(model);
-    let builder = build_agent(
-        AgentBuilder::new(handle.clone()),
+    let agent = build_agent(
+        AgentBuilder::new(ModelHandle::new(model)),
         system_prompt,
         parameters,
         extras,
     )?;
-    Ok(ProviderAgent {
-        kind,
-        agent: builder,
-        model: handle,
-    })
+    Ok(ProviderAgent { agent })
 }
 
 /// Default base URL for a named provider kind, sourced from the shared
@@ -454,376 +400,6 @@ fn mime_to_image_media_type(mime: &str) -> Option<ImageMediaType> {
     }
 }
 
-/// Extract inline assistant images as data URLs. rig 0.42 delivers generated
-/// images inside the final aggregated response content rather than as a
-/// dedicated stream variant.
-fn image_data_urls(content: &[AssistantContent]) -> Vec<String> {
-    content
-        .iter()
-        .filter_map(|item| match item {
-            AssistantContent::Image(Image {
-                data: DocumentSourceKind::Base64(b64),
-                media_type,
-                ..
-            }) => {
-                let mime = media_type
-                    .as_ref()
-                    .map(|mt| rig::message::MimeType::to_mime_type(mt).to_string())
-                    .unwrap_or_else(|| "image/png".to_string());
-                Some(format!("data:{mime};base64,{b64}"))
-            }
-            AssistantContent::Image(Image {
-                data: DocumentSourceKind::Url(url),
-                ..
-            }) => Some(url.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-async fn stream_agent(
-    agent: Agent,
-    prompt: Message,
-    history: Vec<Message>,
-    sender: &mpsc::Sender<Result<AgentEvent, AgentError>>,
-    cancellation: &CancellationToken,
-) -> Result<(), AgentError> {
-    let mut stream = agent.stream_chat(prompt, history).max_turns(8).await;
-    let mut content = String::new();
-    let mut reasoning = String::new();
-    let mut input_tokens = 0;
-    let mut output_tokens = 0;
-    let mut output_limited = false;
-
-    loop {
-        let item = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => {
-                send_event(
-                    sender,
-                    AgentEvent::Completed {
-                        content,
-                        reasoning: (!reasoning.is_empty()).then_some(reasoning),
-                        input_tokens,
-                        output_tokens,
-                        cancelled: true,
-                        output_limited: false,
-                    },
-                ).await?;
-                return Ok(());
-            }
-            item = stream.next() => match item {
-                Some(item) => item,
-                None => break,
-            }
-        };
-
-        match item {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::Text(text))) => {
-                if !text.text.is_empty() {
-                    content.push_str(&text.text);
-                    send_event(sender, AgentEvent::TextDelta { text: text.text }).await?;
-                }
-            }
-            Ok(MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::Reasoning {
-                reasoning: Reasoning { content: parts, .. },
-                ..
-            })) => {
-                let delta = reasoning_text(&parts);
-                if !delta.is_empty() {
-                    reasoning.push_str(&delta);
-                    send_event(sender, AgentEvent::ReasoningDelta { text: delta }).await?;
-                }
-            }
-            Ok(MultiTurnStreamItem::StreamAssistantItem(
-                StreamedAssistantContent::ReasoningDelta {
-                    reasoning: delta, ..
-                },
-            )) => {
-                if !delta.is_empty() {
-                    reasoning.push_str(&delta);
-                    send_event(sender, AgentEvent::ReasoningDelta { text: delta }).await?;
-                }
-            }
-            Ok(MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::ToolCall {
-                tool_call,
-                ..
-            })) => {
-                let arguments_json = serde_json::to_string(&tool_call.function.arguments)
-                    .unwrap_or_else(|_| "{}".to_string());
-                let (id, call_id) = tool_call_identity(&tool_call);
-                send_event(
-                    sender,
-                    AgentEvent::ToolCallStarted {
-                        id,
-                        call_id,
-                        name: tool_call.function.name,
-                        arguments_json,
-                    },
-                )
-                .await?;
-            }
-            Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                let usage = response.usage();
-                input_tokens = usage.input_tokens;
-                output_tokens = usage.output_tokens;
-                output_limited = response
-                    .completion_calls()
-                    .last()
-                    .is_some_and(|call| call.finish_reason == Some(FinishReason::Length));
-                for data_url in image_data_urls(response.content()) {
-                    send_event(sender, AgentEvent::Image { data_url }).await?;
-                }
-            }
-            Ok(_) => {}
-            Err(error) => return Err(provider_error(error)),
-        }
-    }
-
-    let parsed = parse_thinking_content(&content);
-    if reasoning.is_empty() {
-        reasoning = parsed.thinking_content.unwrap_or_default();
-    }
-    send_event(
-        sender,
-        AgentEvent::Completed {
-            content: parsed.content,
-            reasoning: (!reasoning.is_empty()).then_some(reasoning),
-            input_tokens,
-            output_tokens,
-            cancelled: false,
-            output_limited,
-        },
-    )
-    .await
-}
-
-/// One completion turn's request: the new prompt, its history, the client
-/// tool definitions, and the system prompt.
-struct Turn<'a> {
-    prompt: Message,
-    history: Vec<Message>,
-    tools: Vec<crate::types::ClientToolDefinition>,
-    system_prompt: Option<&'a str>,
-}
-
-/// Where a generation reports events, and how it learns to stop.
-#[derive(Clone, Copy)]
-struct EventSink<'a> {
-    sender: &'a mpsc::Sender<Result<AgentEvent, AgentError>>,
-    cancellation: &'a CancellationToken,
-}
-
-/// Route a generation to the normal multi-turn stream or the client-side tool
-/// stream depending on whether tool definitions were provided.
-async fn run_stream(
-    agent: ProviderAgent,
-    turn: Turn<'_>,
-    parameters: &SamplingParameters,
-    sink: &EventSink<'_>,
-) -> Result<(), AgentError> {
-    let ProviderAgent { agent, model, .. } = agent;
-
-    if turn.tools.is_empty() {
-        stream_agent(
-            agent,
-            turn.prompt,
-            turn.history,
-            sink.sender,
-            sink.cancellation,
-        )
-        .await
-    } else {
-        stream_agent_with_client_tools(Arc::new(model), turn, parameters, sink).await
-    }
-}
-
-/// Stream a single completion turn with client-side tool definitions. Tool
-/// calls are emitted as `ToolCallStarted` events and NOT executed server-side;
-/// the caller must execute them and send a follow-up `AgentRequest` containing
-/// the assistant tool-call message and a `Tool`-role result message. This
-/// bypasses rig's multi-turn auto-execution so tool execution can happen in
-/// the client (Swift), reusing the platform's native networking.
-async fn stream_agent_with_client_tools(
-    model: Arc<ModelHandle>,
-    turn: Turn<'_>,
-    parameters: &SamplingParameters,
-    sink: &EventSink<'_>,
-) -> Result<(), AgentError> {
-    let Turn {
-        prompt,
-        history,
-        tools,
-        system_prompt,
-    } = turn;
-    let EventSink {
-        sender,
-        cancellation,
-    } = *sink;
-    let tool_defs: Vec<ToolDefinition> = tools
-        .into_iter()
-        .map(|t| {
-            let parameters = serde_json::from_str(&t.parameters_json)
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-            ToolDefinition {
-                name: t.name,
-                description: t.description,
-                parameters,
-            }
-        })
-        .collect();
-
-    let mut builder = model.as_ref().completion_request(prompt).messages(history);
-    if let Some(p) = system_prompt {
-        builder = builder.preamble(p.to_string());
-    }
-    if let Some(temperature) = parameters.temperature {
-        builder = builder.temperature(temperature);
-    }
-    if let Some(max_tokens) = parameters.max_tokens {
-        builder = builder.max_tokens(max_tokens);
-    }
-    if let Some(json) = parameters.additional_params_json.as_deref() {
-        let value = serde_json::from_str(json)
-            .map_err(|error| AgentError::InvalidProvider(error.to_string()))?;
-        builder = builder.additional_params(value);
-    }
-    builder = builder.tools(tool_defs);
-
-    let mut stream = builder.stream().await.map_err(provider_error)?;
-    let mut content = String::new();
-    let mut reasoning = String::new();
-    let mut input_tokens = 0u64;
-    let mut output_tokens = 0u64;
-    let mut output_limited = false;
-
-    loop {
-        let item = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => {
-                send_event(
-                    sender,
-                    AgentEvent::Completed {
-                        content,
-                        reasoning: (!reasoning.is_empty()).then_some(reasoning),
-                        input_tokens,
-                        output_tokens,
-                        cancelled: true,
-                        output_limited: false,
-                    },
-                )
-                .await?;
-                return Ok(());
-            }
-            item = stream.next() => match item {
-                Some(item) => item,
-                None => break,
-            }
-        };
-
-        match item {
-            Ok(StreamedAssistantContent::Text(text)) => {
-                if !text.text.is_empty() {
-                    content.push_str(&text.text);
-                    send_event(sender, AgentEvent::TextDelta { text: text.text }).await?;
-                }
-            }
-            Ok(StreamedAssistantContent::Reasoning {
-                reasoning: Reasoning { content: parts, .. },
-                ..
-            }) => {
-                let delta = reasoning_text(&parts);
-                if !delta.is_empty() {
-                    reasoning.push_str(&delta);
-                    send_event(sender, AgentEvent::ReasoningDelta { text: delta }).await?;
-                }
-            }
-            Ok(StreamedAssistantContent::ReasoningDelta {
-                reasoning: delta, ..
-            }) => {
-                if !delta.is_empty() {
-                    reasoning.push_str(&delta);
-                    send_event(sender, AgentEvent::ReasoningDelta { text: delta }).await?;
-                }
-            }
-            Ok(StreamedAssistantContent::ToolCall { tool_call, .. }) => {
-                let arguments_json = serde_json::to_string(&tool_call.function.arguments)
-                    .unwrap_or_else(|_| "{}".to_string());
-                let (id, call_id) = tool_call_identity(&tool_call);
-                send_event(
-                    sender,
-                    AgentEvent::ToolCallStarted {
-                        id,
-                        call_id,
-                        name: tool_call.function.name,
-                        arguments_json,
-                    },
-                )
-                .await?;
-                // Client-side execution: do NOT call the tool here. Continue
-                // consuming the stream so trailing Final/usage is captured.
-            }
-            Ok(StreamedAssistantContent::Final(final_resp)) => {
-                input_tokens = final_resp.usage.input_tokens;
-                output_tokens = final_resp.usage.output_tokens;
-                output_limited = final_resp.finish_reason == Some(FinishReason::Length);
-            }
-            Ok(_) => {}
-            Err(error) => return Err(provider_error(error)),
-        }
-    }
-
-    let parsed = parse_thinking_content(&content);
-    if reasoning.is_empty() {
-        reasoning = parsed.thinking_content.unwrap_or_default();
-    }
-    send_event(
-        sender,
-        AgentEvent::Completed {
-            content: parsed.content,
-            reasoning: (!reasoning.is_empty()).then_some(reasoning),
-            input_tokens,
-            output_tokens,
-            cancelled: false,
-            output_limited,
-        },
-    )
-    .await
-}
-
-/// Join the text-like blocks of a reasoning part list into display text.
-fn reasoning_text(parts: &[rig::message::ReasoningContent]) -> String {
-    parts
-        .iter()
-        .filter_map(|part| match part {
-            rig::message::ReasoningContent::Text { text, .. } => Some(text.as_str()),
-            rig::message::ReasoningContent::Summary(summary) => Some(summary.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Split a rig 0.42 [`rig::message::ToolCall`] into the legacy event pair:
-/// the item id (rig's correlation handle when no provider id exists) and the
-/// provider-issued call id.
-fn tool_call_identity(tool_call: &rig::message::ToolCall) -> (String, Option<String>) {
-    let call_id = tool_call
-        .provider
-        .as_ref()
-        .map(|provider| provider.call_id.to_string());
-    (tool_call.id.to_string(), call_id)
-}
-
-async fn send_event(
-    sender: &mpsc::Sender<Result<AgentEvent, AgentError>>,
-    event: AgentEvent,
-) -> Result<(), AgentError> {
-    sender
-        .send(Ok(event))
-        .await
-        .map_err(|_| AgentError::ConsumerClosed)
-}
-
 fn provider_error(error: impl std::fmt::Display) -> AgentError {
     AgentError::Provider(error.to_string())
 }
@@ -891,7 +467,6 @@ mod tests {
             model: "test".into(),
             messages: vec![],
             parameters: SamplingParameters::default(),
-            tools: vec![],
         };
         assert_eq!(
             required_key(&request, "OpenAI-compatible"),
@@ -911,10 +486,9 @@ mod tests {
             model: "gpt-4o".into(),
             messages: vec![],
             parameters: SamplingParameters::default(),
-            tools: vec![],
         };
-        let agent = create_agent(&request, None, AgentExtras::default()).unwrap();
-        assert_eq!(agent.kind, ProviderKind::OpenAi);
+        // The Responses route builds without a network call.
+        assert!(create_agent(&request, None, AgentExtras::default()).is_ok());
     }
 
     #[tokio::test]
@@ -929,10 +503,9 @@ mod tests {
             model: "deepseek-chat".into(),
             messages: vec![],
             parameters: SamplingParameters::default(),
-            tools: vec![],
         };
-        let agent = create_agent(&request, None, AgentExtras::default()).unwrap();
-        assert_eq!(agent.kind, ProviderKind::CustomOpenAi);
+        // The Chat Completions route builds the compat model.
+        assert!(create_agent(&request, None, AgentExtras::default()).is_ok());
     }
 
     #[test]

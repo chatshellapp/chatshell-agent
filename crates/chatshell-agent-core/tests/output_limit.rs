@@ -1,13 +1,26 @@
 //! A reply that stops at `max_tokens` is reported as `output_limited`, on
-//! both the multi-turn path (no client tools) and the client-tool path the
-//! mobile clients use.
+//! turns with and without platform tools offered.
 
-use chatshell_agent_core::run_generation;
+use std::sync::Arc;
+
+use chatshell_agent_core::conversation::StreamErrors;
+use chatshell_agent_core::conversation::platform::{
+    PlatformToolCall, PlatformToolExecutor, ToolCompletion,
+};
+use chatshell_agent_core::conversation::request::{RequestObserver, TurnRequest, run_request};
 use chatshell_agent_core::types::{
-    AgentEvent, AgentRequest, ChatMessage, ClientToolDefinition, MessageRole, ProviderConfig,
-    ProviderKind, SamplingParameters,
+    ChatMessage, ClientToolDefinition, MessageRole, ProviderConfig, ProviderKind,
+    SamplingParameters,
 };
 use tokio_util::sync::CancellationToken;
+
+struct Unused;
+
+impl PlatformToolExecutor for Unused {
+    fn execute(&self, _call: PlatformToolCall, completion: Arc<ToolCompletion>) {
+        completion.fail("not expected".into());
+    }
+}
 
 /// Serve one OpenAI-compatible SSE reply ending with `finish_reason`.
 fn serve_once(finish_reason: &'static str) -> u16 {
@@ -51,7 +64,7 @@ async fn completed_flag(finish_reason: &'static str, with_tools: bool) -> bool {
     } else {
         vec![]
     };
-    let request = AgentRequest {
+    let request = TurnRequest {
         provider: ProviderConfig {
             kind: ProviderKind::CustomOpenAi,
             api_key: Some("k".into()),
@@ -73,32 +86,27 @@ async fn completed_flag(finish_reason: &'static str, with_tools: bool) -> bool {
             max_tokens: Some(4),
             additional_params_json: None,
         },
-        tools,
+        platform_tools: tools,
+        max_turns: 8,
+        stream_errors: StreamErrors::Log,
     };
-    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-    tokio::spawn(run_generation(request, tx, CancellationToken::new()));
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while let Some(item) = rx.recv().await {
-            if let Ok(AgentEvent::Completed {
-                content,
-                output_limited,
-                cancelled,
-                ..
-            }) = item
-            {
-                assert_eq!(content, "Partial answ");
-                assert!(!cancelled);
-                return output_limited;
-            }
-        }
-        panic!("stream ended without Completed");
-    })
+    let executor: Option<Arc<dyn PlatformToolExecutor>> =
+        with_tools.then(|| Arc::new(Unused) as Arc<dyn PlatformToolExecutor>);
+    let observer: RequestObserver = Arc::new(|_| {});
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_request(request, executor, &CancellationToken::new(), observer),
+    )
     .await
-    .expect("stream timed out")
+    .expect("turn timed out")
+    .expect("turn succeeds");
+    assert_eq!(result.content, "Partial answ");
+    assert!(!result.cancelled);
+    result.output_limited
 }
 
 #[tokio::test]
-async fn length_stop_is_output_limited_on_both_paths() {
+async fn length_stop_is_output_limited_with_and_without_tools() {
     assert!(completed_flag("length", false).await);
     assert!(completed_flag("length", true).await);
 }

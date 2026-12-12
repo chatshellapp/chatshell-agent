@@ -230,6 +230,7 @@ impl From<TurnRequest> for CoreTurnRequest {
                 })
                 .collect(),
             max_turns: (value.max_turns as usize).max(1),
+            stream_errors: chatshell_agent_core::conversation::StreamErrors::Log,
         }
     }
 }

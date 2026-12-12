@@ -12,19 +12,11 @@ use std::sync::Arc;
 use chatshell_agent_core as core;
 use once_cell::sync::Lazy;
 use tokio::runtime::Runtime;
-use tokio::sync::{Mutex, mpsc};
+
 use tokio_util::sync::CancellationToken;
 
 pub(crate) static RUNTIME: Lazy<Runtime> =
     Lazy::new(|| Runtime::new().expect("ChatShell agent runtime must initialize"));
-
-/// Outcome of [`Generation::try_next_event`].
-#[derive(Debug, uniffi::Enum)]
-pub enum PollEvent {
-    Event { event: AgentEvent },
-    Done,
-    Pending,
-}
 
 #[derive(Debug, Clone, Copy, uniffi::Enum)]
 pub enum ProviderKind {
@@ -92,47 +84,6 @@ pub struct ClientToolDefinition {
     pub name: String,
     pub description: String,
     pub parameters_json: String,
-}
-
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct AgentRequest {
-    pub provider: ProviderConfig,
-    pub model: String,
-    pub messages: Vec<ChatMessage>,
-    pub parameters: SamplingParameters,
-    pub tools: Vec<ClientToolDefinition>,
-}
-
-#[derive(Debug, Clone, uniffi::Enum)]
-pub enum AgentEvent {
-    TextDelta {
-        text: String,
-    },
-    ReasoningDelta {
-        text: String,
-    },
-    ToolCallStarted {
-        id: String,
-        call_id: Option<String>,
-        name: String,
-        arguments_json: String,
-    },
-    ToolCallCompleted {
-        id: String,
-        output: String,
-    },
-    Image {
-        data_url: String,
-    },
-    Completed {
-        content: String,
-        reasoning: Option<String>,
-        input_tokens: u64,
-        output_tokens: u64,
-        cancelled: bool,
-        /// The reply stopped at `max_tokens` and is partial.
-        output_limited: bool,
-    },
 }
 
 #[derive(Debug, Clone, thiserror::Error, uniffi::Error)]
@@ -292,86 +243,9 @@ pub struct ProviderRoute {
     pub default_api_style: Option<String>,
 }
 
-#[derive(uniffi::Object)]
-pub struct AgentCore;
-
-#[uniffi::export]
-impl AgentCore {
-    #[uniffi::constructor]
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self)
-    }
-
-    pub fn start_generation(&self, request: AgentRequest) -> Arc<Generation> {
-        let (sender, receiver) = mpsc::channel(64);
-        let cancellation = CancellationToken::new();
-        let task_cancellation = cancellation.clone();
-
-        RUNTIME.spawn(async move {
-            // Surface terminal errors as events: dropping the sender without
-            // one would make clients see a silent, empty stream.
-            let result =
-                core::run_generation(request.into(), sender.clone(), task_cancellation).await;
-            if let Err(error) = result {
-                let _ = sender.send(Err(error)).await;
-            }
-        });
-        Arc::new(Generation {
-            receiver: Mutex::new(receiver),
-            cancellation,
-        })
-    }
-}
-
-#[derive(uniffi::Object)]
-pub struct Generation {
-    receiver: Mutex<mpsc::Receiver<Result<core::AgentEvent, core::AgentError>>>,
-    cancellation: CancellationToken,
-}
-
-#[uniffi::export]
-impl Generation {
-    pub async fn next_event(&self) -> Result<Option<AgentEvent>, AgentError> {
-        match self.receiver.lock().await.recv().await {
-            Some(Ok(event)) => Ok(Some(event.into())),
-            Some(Err(error)) => Err(error.into()),
-            None => Ok(None),
-        }
-    }
-
-    /// Synchronous, timeout-bounded alternative to [`Generation::next_event`].
-    ///
-    /// The UniFFI foreign-future callback path used by `next_event` can stall
-    /// in some client environments; polling from the client side avoids it.
-    /// A timeout yields `PollEvent::Pending`, not an error: callers simply
-    /// poll again until `Done` or an error arrives.
-    pub fn try_next_event(&self, timeout_ms: u64) -> Result<PollEvent, AgentError> {
-        let result = RUNTIME.block_on(async {
-            let mut receiver = self.receiver.lock().await;
-            tokio::time::timeout(
-                std::time::Duration::from_millis(timeout_ms),
-                receiver.recv(),
-            )
-            .await
-        });
-        match result {
-            Ok(Some(Ok(event))) => Ok(PollEvent::Event {
-                event: event.into(),
-            }),
-            Ok(Some(Err(error))) => Err(error.into()),
-            Ok(None) => Ok(PollEvent::Done),
-            Err(_) => Ok(PollEvent::Pending),
-        }
-    }
-
-    pub fn cancel(&self) {
-        self.cancellation.cancel();
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Shared data exports - provider registry, tool definitions, thinking parser.
-// These are free functions so Swift can call them without an AgentCore handle.
+// These are free functions hosts call without a session handle.
 // ---------------------------------------------------------------------------
 
 /// All built-in provider templates, ordered for UI display.
@@ -1004,26 +878,6 @@ pub fn tokenize_query(query: String) -> String {
     core::tokenizer::tokenize_query(&query)
 }
 
-impl From<AgentRequest> for core::AgentRequest {
-    fn from(value: AgentRequest) -> Self {
-        Self {
-            provider: value.provider.into(),
-            model: value.model,
-            messages: value.messages.into_iter().map(Into::into).collect(),
-            parameters: value.parameters.into(),
-            tools: value
-                .tools
-                .into_iter()
-                .map(|t| core::ClientToolDefinition {
-                    name: t.name,
-                    description: t.description,
-                    parameters_json: t.parameters_json,
-                })
-                .collect(),
-        }
-    }
-}
-
 impl From<ProviderConfig> for core::ProviderConfig {
     fn from(value: ProviderConfig) -> Self {
         Self {
@@ -1094,45 +948,6 @@ impl From<SamplingParameters> for core::SamplingParameters {
             temperature: value.temperature,
             max_tokens: value.max_tokens,
             additional_params_json: value.additional_params_json,
-        }
-    }
-}
-
-impl From<core::AgentEvent> for AgentEvent {
-    fn from(value: core::AgentEvent) -> Self {
-        match value {
-            core::AgentEvent::TextDelta { text } => Self::TextDelta { text },
-            core::AgentEvent::ReasoningDelta { text } => Self::ReasoningDelta { text },
-            core::AgentEvent::ToolCallStarted {
-                id,
-                call_id,
-                name,
-                arguments_json,
-            } => Self::ToolCallStarted {
-                id,
-                call_id,
-                name,
-                arguments_json,
-            },
-            core::AgentEvent::ToolCallCompleted { id, output } => {
-                Self::ToolCallCompleted { id, output }
-            }
-            core::AgentEvent::Image { data_url } => Self::Image { data_url },
-            core::AgentEvent::Completed {
-                content,
-                reasoning,
-                input_tokens,
-                output_tokens,
-                cancelled,
-                output_limited,
-            } => Self::Completed {
-                content,
-                reasoning,
-                input_tokens,
-                output_tokens,
-                cancelled,
-                output_limited,
-            },
         }
     }
 }

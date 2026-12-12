@@ -87,52 +87,14 @@ pub struct ClientToolDefinition {
     pub parameters_json: String,
 }
 
+/// A provider request: the provider, the model, the messages (optional
+/// system message, history, and the prompt last), and sampling parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRequest {
     pub provider: ProviderConfig,
     pub model: String,
     pub messages: Vec<ChatMessage>,
     pub parameters: SamplingParameters,
-    /// Tool definitions exposed to the model. When non-empty, the agent runs
-    /// in client-side tool mode: tool calls are emitted as `ToolCallStarted`
-    /// events and NOT executed server-side; the client must execute them and
-    /// send a follow-up request with the tool results.
-    #[serde(default)]
-    pub tools: Vec<ClientToolDefinition>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AgentEvent {
-    TextDelta {
-        text: String,
-    },
-    ReasoningDelta {
-        text: String,
-    },
-    ToolCallStarted {
-        id: String,
-        call_id: Option<String>,
-        name: String,
-        arguments_json: String,
-    },
-    ToolCallCompleted {
-        id: String,
-        output: String,
-    },
-    Image {
-        data_url: String,
-    },
-    Completed {
-        content: String,
-        reasoning: Option<String>,
-        input_tokens: u64,
-        output_tokens: u64,
-        cancelled: bool,
-        /// The last model call stopped at `max_tokens`: the reply is partial
-        /// and should be shown as cut off, not as a finished answer.
-        output_limited: bool,
-    },
 }
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
