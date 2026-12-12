@@ -1,0 +1,449 @@
+use std::sync::{Arc, Mutex};
+
+use rig::agent::{Agent, AgentBuilder};
+use rig::completion::Message;
+use rig::message::{AssistantContent, DocumentSourceKind, Image, ImageMediaType, ReasoningContent};
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use super::progress::{ToolProgressEvent, ToolProgressHook};
+use super::test_support::*;
+use super::*;
+
+async fn record_agent(agent: Agent) -> (Result<TurnResult, AgentError>, Vec<TurnEvent>) {
+    let mut events = Vec::new();
+    let mut sink = |event: TurnEvent| {
+        events.push(event);
+        true
+    };
+    let result = run_turn(
+        agent,
+        Message::user("test prompt"),
+        Vec::new(),
+        &CancellationToken::new(),
+        &TurnOptions::new(DESKTOP_MAX_TURNS, "test"),
+        &mut sink,
+    )
+    .await;
+    (result, events)
+}
+
+async fn record(
+    calls: Vec<Vec<MockEvent>>,
+    with_echo_tool: bool,
+) -> (Result<TurnResult, AgentError>, Vec<TurnEvent>) {
+    record_agent(scripted_agent(calls, with_echo_tool)).await
+}
+
+fn text(t: &str) -> TurnEvent {
+    TurnEvent::TextDelta { text: t.into() }
+}
+
+fn reasoning(t: &str) -> TurnEvent {
+    TurnEvent::ReasoningDelta { text: t.into() }
+}
+
+fn queued(id: &str, input: &str) -> TurnEvent {
+    TurnEvent::ToolCallQueued {
+        id: id.into(),
+        call_id: Some(id.into()),
+        name: "echo".into(),
+        arguments_json: input.into(),
+    }
+}
+
+fn completed(id: &str, output: &str) -> TurnEvent {
+    TurnEvent::ToolCallCompleted {
+        id: id.into(),
+        output: output.into(),
+    }
+}
+
+#[test]
+fn strip_internal_prefixes_removes_each_known_prefix() {
+    assert_eq!(strip_internal_prefixes("CompletionError: boom"), "boom");
+    assert_eq!(strip_internal_prefixes("ProviderError: boom"), "boom");
+    assert_eq!(
+        strip_internal_prefixes("Error sending request: boom"),
+        "boom"
+    );
+    assert_eq!(strip_internal_prefixes("HTTP error: boom"), "boom");
+    assert_eq!(
+        strip_internal_prefixes(
+            "CompletionError: ProviderError: Error sending request: HTTP error: boom"
+        ),
+        "boom"
+    );
+    assert_eq!(strip_internal_prefixes("rate limited"), "rate limited");
+    assert_eq!(
+        strip_internal_prefixes("after HTTP error: boom"),
+        "after HTTP error: boom"
+    );
+}
+
+fn base64_image(data: &str, media_type: Option<ImageMediaType>) -> AssistantContent {
+    AssistantContent::Image(Image {
+        data: DocumentSourceKind::Base64(data.to_string()),
+        media_type,
+        detail: None,
+        additional_params: None,
+    })
+}
+
+#[test]
+fn image_data_urls_converts_base64_and_passes_urls() {
+    let content = vec![
+        base64_image("aGk=", Some(ImageMediaType::JPEG)),
+        base64_image("eHg=", None),
+        AssistantContent::Image(Image {
+            data: DocumentSourceKind::Url("https://example.test/a.png".to_string()),
+            media_type: Some(ImageMediaType::PNG),
+            detail: None,
+            additional_params: None,
+        }),
+        AssistantContent::text("not an image"),
+        AssistantContent::Image(Image {
+            data: DocumentSourceKind::FileId("file-1".to_string()),
+            media_type: Some(ImageMediaType::PNG),
+            detail: None,
+            additional_params: None,
+        }),
+    ];
+    assert_eq!(
+        image_data_urls(&content),
+        vec![
+            "data:image/jpeg;base64,aGk=".to_string(),
+            "data:image/png;base64,eHg=".to_string(),
+            "https://example.test/a.png".to_string(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn text_deltas_stream_in_order_and_aggregate() {
+    let (result, events) = record(
+        vec![vec![
+            text_event("Hello"),
+            text_event(""),
+            text_event(", "),
+            text_event("world"),
+            final_event(),
+        ]],
+        false,
+    )
+    .await;
+    let result = result.expect("turn succeeds");
+    assert_eq!(result.content, "Hello, world");
+    assert_eq!(result.reasoning, None);
+    assert!(!result.cancelled);
+    assert_eq!(result.interrupted, None);
+    assert_eq!(events, vec![text("Hello"), text(", "), text("world")]);
+}
+
+#[tokio::test]
+async fn output_limit_is_flagged_not_reported_as_an_error() {
+    let (result, _) = record(
+        vec![vec![text_event("Day 1: Santa Mon"), length_final_event()]],
+        false,
+    )
+    .await;
+    let result = result.expect("partial output is still returned");
+    assert_eq!(result.content, "Day 1: Santa Mon");
+    assert!(result.output_limited);
+    assert_eq!(result.interrupted, None);
+}
+
+#[tokio::test]
+async fn reasoning_deltas_become_reasoning_and_blocks_supersede_deltas() {
+    let (result, events) = record(
+        vec![vec![
+            reasoning_delta_event("r1", "think "),
+            reasoning_delta_event("r1", "twice"),
+            reasoning_restatement_event("r1", "think twice"),
+            text_event("Answer"),
+            final_event(),
+        ]],
+        false,
+    )
+    .await;
+    let result = result.expect("turn succeeds");
+    assert_eq!(result.reasoning.as_deref(), Some("think twice"));
+    assert_eq!(result.content, "Answer");
+    assert_eq!(
+        events,
+        vec![reasoning("think "), reasoning("twice"), text("Answer")]
+    );
+}
+
+#[tokio::test]
+async fn standalone_reasoning_blocks_stream_once_in_order() {
+    let (result, events) = record(
+        vec![vec![
+            reasoning_block_event(
+                "r2",
+                ReasoningContent::Text {
+                    text: "plain".to_string(),
+                    signature: None,
+                },
+            ),
+            reasoning_block_event("r3", ReasoningContent::Summary("summed".to_string())),
+            reasoning_block_event("r4", ReasoningContent::Encrypted("opaque".to_string())),
+            text_event("ok"),
+            final_event(),
+        ]],
+        false,
+    )
+    .await;
+    let result = result.expect("turn succeeds");
+    assert_eq!(result.reasoning.as_deref(), Some("plainsummed"));
+    assert_eq!(
+        events,
+        vec![reasoning("plain"), reasoning("summed"), text("ok")]
+    );
+}
+
+#[tokio::test]
+async fn tool_calls_execute_and_report_in_call_order() {
+    let (result, events) = record(
+        vec![
+            vec![
+                text_event("Checking."),
+                tool_call_event("call-1", "echo", json!({"text": "first"})),
+                tool_call_event("call-2", "echo", json!({"text": "second"})),
+                final_event(),
+            ],
+            vec![text_event("Done"), final_event()],
+        ],
+        true,
+    )
+    .await;
+    let result = result.expect("turn succeeds");
+    assert_eq!(result.content, "Checking.Done");
+    assert_eq!(
+        events,
+        vec![
+            text("Checking."),
+            queued("call-1", r#"{"text":"first"}"#),
+            queued("call-2", r#"{"text":"second"}"#),
+            completed("call-1", "echo: first"),
+            completed("call-2", "echo: second"),
+            text("Done"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn progress_hook_reports_each_call_before_the_batch_results() {
+    let timeline: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let hook_timeline = timeline.clone();
+    let hook = ToolProgressHook::new(Arc::new(move |event| {
+        hook_timeline.lock().unwrap().push(match event {
+            ToolProgressEvent::Running { tool_call_id } => format!("running {tool_call_id}"),
+            ToolProgressEvent::Finished {
+                tool_call_id,
+                duration_ms,
+            } => format!("finished {tool_call_id} {}", duration_ms.is_some()),
+        });
+    }));
+    let agent = AgentBuilder::new(ScriptedModel::new(vec![
+        vec![
+            tool_call_event("call-1", "echo", json!({"text": "one"})),
+            tool_call_event("call-2", "echo", json!({"text": "two"})),
+            final_event(),
+        ],
+        vec![text_event("done"), final_event()],
+    ]))
+    .add_hook(hook)
+    .tool(EchoTool)
+    .build();
+
+    let stream_timeline = timeline.clone();
+    let mut sink = move |event: TurnEvent| {
+        let entry = match event {
+            TurnEvent::ToolCallQueued { id, .. } => format!("call {id}"),
+            TurnEvent::ToolCallCompleted { id, .. } => format!("result {id}"),
+            _ => return true,
+        };
+        stream_timeline.lock().unwrap().push(entry);
+        true
+    };
+    run_turn(
+        agent,
+        Message::user("test prompt"),
+        Vec::new(),
+        &CancellationToken::new(),
+        &TurnOptions::new(DESKTOP_MAX_TURNS, "test"),
+        &mut sink,
+    )
+    .await
+    .expect("turn succeeds");
+
+    assert_eq!(
+        *timeline.lock().unwrap(),
+        vec![
+            "call call-1",
+            "call call-2",
+            "running call-1",
+            "finished call-1 true",
+            "running call-2",
+            "finished call-2 true",
+            "result call-1",
+            "result call-2",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn error_after_output_returns_partial_content_marked_interrupted() {
+    let (result, events) = record(
+        vec![vec![text_event("Hello"), error_event("rate limited")]],
+        false,
+    )
+    .await;
+    let result = result.expect("received content should be kept");
+    assert_eq!(result.content, "Hello");
+    assert_eq!(result.interrupted.as_deref(), Some("rate limited"));
+    assert_eq!(events, vec![text("Hello")]);
+
+    let (result, _) = record(
+        vec![vec![
+            text_event("Partial answer"),
+            error_event("error decoding response body: connection closed"),
+        ]],
+        false,
+    )
+    .await;
+    let result = result.expect("partial content should be returned");
+    assert_eq!(result.content, "Partial answer");
+    assert!(result.interrupted.is_some());
+}
+
+#[tokio::test]
+async fn provider_error_with_no_content_fails_with_stripped_message() {
+    let (result, events) = record(vec![vec![error_event("boom")]], false).await;
+    assert_eq!(result, Err(AgentError::Provider("boom".to_string())));
+    assert!(events.is_empty());
+}
+
+#[tokio::test]
+async fn cancellation_token_stops_after_the_current_chunk() {
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    let mut events = Vec::new();
+    let mut sink = |event: TurnEvent| {
+        events.push(event);
+        cancel.cancel();
+        true
+    };
+    let result = run_turn(
+        scripted_agent(
+            vec![vec![
+                text_event("Hel"),
+                text_event("lo"),
+                text_event(" world"),
+                final_event(),
+            ]],
+            false,
+        ),
+        Message::user("test prompt"),
+        Vec::new(),
+        &token,
+        &TurnOptions::new(DESKTOP_MAX_TURNS, "test"),
+        &mut sink,
+    )
+    .await
+    .expect("cancelled turn returns the content received so far");
+    assert_eq!(events, vec![text("Hel")]);
+    assert_eq!(result.content, "Hel");
+    assert!(result.cancelled);
+    assert_eq!(result.interrupted, None);
+}
+
+#[tokio::test]
+async fn sink_returning_false_stops_with_partial_content() {
+    let mut events = Vec::new();
+    let mut sink = |event: TurnEvent| {
+        events.push(event);
+        false
+    };
+    let result = run_turn(
+        scripted_agent(
+            vec![vec![text_event("A"), text_event("B"), final_event()]],
+            false,
+        ),
+        Message::user("test prompt"),
+        Vec::new(),
+        &CancellationToken::new(),
+        &TurnOptions::new(DESKTOP_MAX_TURNS, "test"),
+        &mut sink,
+    )
+    .await
+    .expect("sink cancellation returns the content received so far");
+    assert_eq!(events, vec![text("A")]);
+    assert_eq!(result.content, "A");
+    assert!(result.cancelled);
+}
+
+#[tokio::test]
+async fn xml_thinking_is_extracted_and_api_reasoning_takes_precedence() {
+    let (result, events) = record(
+        vec![vec![
+            text_event("<think>hidden step</think>The answer"),
+            final_event(),
+        ]],
+        false,
+    )
+    .await;
+    let result = result.expect("turn succeeds");
+    assert_eq!(result.content, "The answer");
+    assert_eq!(result.reasoning.as_deref(), Some("hidden step"));
+    assert_eq!(events, vec![text("<think>hidden step</think>The answer")]);
+
+    let (result, _) = record(
+        vec![vec![
+            reasoning_delta_event("r1", "model thoughts"),
+            text_event("<think>xml thoughts</think>visible"),
+            final_event(),
+        ]],
+        false,
+    )
+    .await;
+    let result = result.expect("turn succeeds");
+    assert_eq!(result.content, "visible");
+    assert_eq!(result.reasoning.as_deref(), Some("model thoughts"));
+}
+
+#[tokio::test]
+async fn turn_cap_limits_model_calls() {
+    // Two scripted calls, each requesting a tool; a cap of 1 must stop
+    // before the second model call is made.
+    let agent = scripted_agent(
+        vec![vec![
+            tool_call_event("call-1", "echo", json!({"text": "x"})),
+            final_event(),
+        ]],
+        true,
+    );
+    let mut sink = |_event: TurnEvent| true;
+    let result = run_turn(
+        agent,
+        Message::user("test prompt"),
+        Vec::new(),
+        &CancellationToken::new(),
+        &TurnOptions::new(1, "test"),
+        &mut sink,
+    )
+    .await;
+    // rig reports hitting the cap as an error; with no text output the turn
+    // fails instead of calling the model a second time.
+    assert!(result.is_err(), "cap reached: {result:?}");
+}
+
+#[tokio::test]
+async fn empty_stream_completes_with_empty_result() {
+    let (result, events) = record(vec![vec![final_event()]], false).await;
+    let result = result.expect("turn succeeds");
+    assert_eq!(result.content, "");
+    assert_eq!(result.reasoning, None);
+    assert!(events.is_empty());
+}

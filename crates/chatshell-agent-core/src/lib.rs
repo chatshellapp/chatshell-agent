@@ -5,6 +5,7 @@ pub mod bash_ast;
 pub mod bash_security;
 pub mod compaction;
 pub mod context_pruning;
+pub mod conversation;
 pub mod crypto;
 pub mod edit_anchor;
 pub mod file_history;
