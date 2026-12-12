@@ -6,6 +6,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures::FutureExt;
+use std::panic::AssertUnwindSafe;
 use tokio_util::sync::CancellationToken;
 
 use super::TurnResult;
@@ -54,7 +56,17 @@ impl Session {
                 let observer = observer.clone();
                 Arc::new(move |event| observer(SessionEvent::Request(event)))
             };
-            let result = run_request(request, executor, &cancellation, request_observer).await;
+            // A panic inside the turn must still end it with one terminal
+            // event; otherwise the host waits forever.
+            let turn = run_request(request, executor, &cancellation, request_observer);
+            let result = match AssertUnwindSafe(turn).catch_unwind().await {
+                Ok(result) => result,
+                Err(panic) => {
+                    let message = panic_message(panic.as_ref());
+                    tracing::error!("turn panicked: {message}");
+                    Err(AgentError::Provider(format!("internal error: {message}")))
+                }
+            };
             finished.store(true, Ordering::SeqCst);
             observer(match result {
                 Ok(result) => SessionEvent::Finished(result),
@@ -63,6 +75,14 @@ impl Session {
         });
         handle
     }
+}
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string())
 }
 
 /// Controls one running turn. Dropping the handle does not cancel the turn.
@@ -90,6 +110,16 @@ mod tests {
 
     use super::*;
     use crate::types::{ChatMessage, MessageRole, ProviderConfig, ProviderKind};
+
+    #[test]
+    fn panic_payloads_become_readable_messages() {
+        let text = std::panic::catch_unwind(|| panic!("boom")).unwrap_err();
+        assert_eq!(panic_message(text.as_ref()), "boom");
+        let formatted = std::panic::catch_unwind(|| panic!("code {}", 7)).unwrap_err();
+        assert_eq!(panic_message(formatted.as_ref()), "code 7");
+        let other = std::panic::catch_unwind(|| std::panic::panic_any(3_u8)).unwrap_err();
+        assert_eq!(panic_message(other.as_ref()), "unknown panic");
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_turn_ends_with_one_terminal_event() {
