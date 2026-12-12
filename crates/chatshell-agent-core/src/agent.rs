@@ -44,7 +44,7 @@ pub fn create_anthropic_completion_model(
 /// The sampling parameters of an Anthropic request: the caller's, plus a
 /// model-sized `max_tokens` (required by the API) and a readable-thinking
 /// default when the caller set neither (see [`crate::anthropic_models`]).
-fn anthropic_sampling_parameters(
+pub(crate) fn anthropic_sampling_parameters(
     model_id: &str,
     parameters: &SamplingParameters,
 ) -> Result<SamplingParameters, AgentError> {
@@ -73,10 +73,10 @@ fn anthropic_sampling_parameters(
 /// A built agent plus the model handle it was built from. The handle is kept
 /// so the client-side tool path can issue raw completion requests (bypassing
 /// the agent's server-side tool execution).
-struct ProviderAgent {
+pub(crate) struct ProviderAgent {
     #[allow(dead_code)]
     kind: ProviderKind,
-    agent: Agent,
+    pub(crate) agent: Agent,
     model: ModelHandle,
 }
 
@@ -86,7 +86,7 @@ pub async fn run_generation(
     cancellation: CancellationToken,
 ) -> Result<(), AgentError> {
     let (prompt, history, system_prompt) = build_messages(&request.messages)?;
-    let agent = create_agent(&request, system_prompt.as_deref())?;
+    let agent = create_agent(&request, system_prompt.as_deref(), AgentExtras::default())?;
 
     // The client-tool path builds its request from these parameters, not
     // from the agent, so it needs the same Anthropic defaults.
@@ -113,9 +113,19 @@ pub async fn run_generation(
     .await
 }
 
-fn create_agent(
+/// Tools and hooks attached to a provider agent beyond its model settings.
+#[derive(Default)]
+pub(crate) struct AgentExtras {
+    /// Server-side tools rig executes inside the multi-turn loop.
+    pub tools: Vec<rig::tool::DynamicTool>,
+    /// Per-tool progress reporting.
+    pub progress: Option<crate::conversation::progress::ToolProgressHook>,
+}
+
+pub(crate) fn create_agent(
     request: &AgentRequest,
     system_prompt: Option<&str>,
+    extras: AgentExtras,
 ) -> Result<ProviderAgent, AgentError> {
     let http_client = create_http_client();
     let model = request.model.as_str();
@@ -136,7 +146,7 @@ fn create_agent(
                 let client = crate::openai_compat::client(base_url, key, http_client)
                     .map_err(provider_error)?;
                 let model = crate::openai_compat::CompletionModel::new(client, model);
-                build_provider_agent(kind, model, system_prompt, parameters)
+                build_provider_agent(kind, model, system_prompt, parameters, extras)
             } else {
                 // Responses API - default for OpenAI and custom_openai,
                 // matching desktop's `create_openai_agent`.
@@ -147,7 +157,7 @@ fn create_agent(
                     .build()
                     .map_err(provider_error)?;
                 let model = client.completion_model(model);
-                build_provider_agent(kind, model, system_prompt, parameters)
+                build_provider_agent(kind, model, system_prompt, parameters, extras)
             }
         }
         ProviderKind::Anthropic => {
@@ -158,7 +168,7 @@ fn create_agent(
                 model,
             )?;
             let anthropic_parameters = anthropic_sampling_parameters(&request.model, parameters)?;
-            build_provider_agent(kind, model, system_prompt, &anthropic_parameters)
+            build_provider_agent(kind, model, system_prompt, &anthropic_parameters, extras)
         }
         ProviderKind::OpenRouter => {
             let key = required_key(request, "OpenRouter")?;
@@ -177,7 +187,7 @@ fn create_agent(
             let model = crate::tool_images::ToolResultImagesAsUserContent::new(
                 client.completion_model(model),
             );
-            build_provider_agent(kind, model, system_prompt, parameters)
+            build_provider_agent(kind, model, system_prompt, parameters, extras)
         }
         ProviderKind::Ollama => {
             let base_url = request
@@ -195,7 +205,7 @@ fn create_agent(
             let model = crate::tool_images::ToolResultImagesAsUserContent::new(
                 client.completion_model(model),
             );
-            build_provider_agent(kind, model, system_prompt, parameters)
+            build_provider_agent(kind, model, system_prompt, parameters, extras)
         }
     }
 }
@@ -207,12 +217,18 @@ fn build_provider_agent<M>(
     model: M,
     system_prompt: Option<&str>,
     parameters: &SamplingParameters,
+    extras: AgentExtras,
 ) -> Result<ProviderAgent, AgentError>
 where
     M: CompletionModel + 'static,
 {
     let handle = ModelHandle::new(model);
-    let builder = build_agent(AgentBuilder::new(handle.clone()), system_prompt, parameters)?;
+    let builder = build_agent(
+        AgentBuilder::new(handle.clone()),
+        system_prompt,
+        parameters,
+        extras,
+    )?;
     Ok(ProviderAgent {
         kind,
         agent: builder,
@@ -270,6 +286,7 @@ fn build_agent(
     mut builder: AgentBuilder,
     system_prompt: Option<&str>,
     parameters: &SamplingParameters,
+    extras: AgentExtras,
 ) -> Result<Agent, AgentError> {
     if let Some(prompt) = system_prompt {
         builder = builder.preamble(prompt);
@@ -285,10 +302,17 @@ fn build_agent(
             .map_err(|error| AgentError::InvalidProvider(error.to_string()))?;
         builder = builder.additional_params(value);
     }
-    Ok(builder.build())
+    if let Some(progress) = extras.progress {
+        builder = builder.add_hook(progress);
+    }
+    if extras.tools.is_empty() {
+        Ok(builder.build())
+    } else {
+        Ok(builder.dynamic_tools(extras.tools).build())
+    }
 }
 
-fn build_messages(
+pub(crate) fn build_messages(
     messages: &[ChatMessage],
 ) -> Result<(Message, Vec<Message>, Option<String>), AgentError> {
     let system_prompt = messages
@@ -889,7 +913,7 @@ mod tests {
             parameters: SamplingParameters::default(),
             tools: vec![],
         };
-        let agent = create_agent(&request, None).unwrap();
+        let agent = create_agent(&request, None, AgentExtras::default()).unwrap();
         assert_eq!(agent.kind, ProviderKind::OpenAi);
     }
 
@@ -907,7 +931,7 @@ mod tests {
             parameters: SamplingParameters::default(),
             tools: vec![],
         };
-        let agent = create_agent(&request, None).unwrap();
+        let agent = create_agent(&request, None, AgentExtras::default()).unwrap();
         assert_eq!(agent.kind, ProviderKind::CustomOpenAi);
     }
 

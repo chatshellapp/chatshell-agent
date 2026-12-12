@@ -16,7 +16,10 @@
 //! - XML thinking tags in the text are extracted when the API sent no
 //!   reasoning.
 
+pub mod platform;
 pub mod progress;
+pub mod request;
+pub mod session;
 
 use futures::StreamExt;
 use rig::agent::{Agent, MultiTurnStreamItem};

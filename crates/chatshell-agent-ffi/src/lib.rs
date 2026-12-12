@@ -4,6 +4,7 @@ mod ask_user;
 mod auto_review;
 mod documents;
 mod language_detect;
+mod session;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
-static RUNTIME: Lazy<Runtime> =
+pub(crate) static RUNTIME: Lazy<Runtime> =
     Lazy::new(|| Runtime::new().expect("ChatShell agent runtime must initialize"));
 
 /// Outcome of [`Generation::try_next_event`].

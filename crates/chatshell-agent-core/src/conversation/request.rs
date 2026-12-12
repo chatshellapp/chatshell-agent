@@ -1,0 +1,315 @@
+//! A complete turn from a provider request: build the provider agent with
+//! the host's platform tools and the progress hook, then run the shared loop.
+//!
+//! This is the entry point mobile hosts use (through the FFI session). The
+//! whole multi-model-call loop, including tool execution, happens here; the
+//! host only executes its platform tools and observes events.
+
+use std::sync::Arc;
+
+use rig::agent::{Agent, AgentBuilder};
+use rig::completion::Message;
+use rig::tool::DynamicTool;
+use tokio_util::sync::CancellationToken;
+
+use super::platform::{CurrentToolCall, PlatformToolExecutor, platform_tools};
+use super::progress::{ToolProgressEvent, ToolProgressHook};
+use super::{TurnEvent, TurnOptions, TurnResult, run_turn};
+use crate::agent::{AgentExtras, build_messages, create_agent};
+use crate::types::{
+    AgentError, AgentRequest, ChatMessage, ClientToolDefinition, ProviderConfig, SamplingParameters,
+};
+
+/// One turn's input. `messages` follows [`AgentRequest::messages`]: an
+/// optional system message, the history, and the new user message last.
+#[derive(Debug, Clone)]
+pub struct TurnRequest {
+    pub provider: ProviderConfig,
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    pub parameters: SamplingParameters,
+    /// Tools the host executes through its [`PlatformToolExecutor`].
+    pub platform_tools: Vec<ClientToolDefinition>,
+    /// Model-call cap for the turn.
+    pub max_turns: usize,
+}
+
+/// Everything a host observes during a request turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestEvent {
+    Turn(TurnEvent),
+    /// A tool call starts executing (after the batch was queued).
+    ToolCallRunning {
+        id: String,
+    },
+    /// A tool call resolved; `duration_ms` is absent when it never ran.
+    ToolCallFinished {
+        id: String,
+        duration_ms: Option<u64>,
+    },
+}
+
+pub type RequestObserver = Arc<dyn Fn(RequestEvent) + Send + Sync>;
+
+/// The progress hook and the platform tools for one turn, sharing the
+/// current-call slot that gives platform calls their tool call ids.
+pub(crate) fn turn_tooling(
+    definitions: Vec<ClientToolDefinition>,
+    executor: Option<Arc<dyn PlatformToolExecutor>>,
+    observer: RequestObserver,
+) -> (ToolProgressHook, Vec<DynamicTool>) {
+    let current = CurrentToolCall::default();
+    let hook_current = current.clone();
+    let hook = ToolProgressHook::new(Arc::new(move |event| match event {
+        ToolProgressEvent::Running { tool_call_id } => {
+            hook_current.set(&tool_call_id);
+            observer(RequestEvent::ToolCallRunning { id: tool_call_id });
+        }
+        ToolProgressEvent::Finished {
+            tool_call_id,
+            duration_ms,
+        } => observer(RequestEvent::ToolCallFinished {
+            id: tool_call_id,
+            duration_ms,
+        }),
+    }));
+    let tools = match executor {
+        Some(executor) if !definitions.is_empty() => platform_tools(definitions, executor, current),
+        _ => Vec::new(),
+    };
+    (hook, tools)
+}
+
+/// Attach turn tooling to a bare agent builder (tests and custom models).
+pub fn agent_with_tooling(
+    builder: AgentBuilder,
+    hook: ToolProgressHook,
+    tools: Vec<DynamicTool>,
+) -> Agent {
+    let builder = builder.add_hook(hook);
+    if tools.is_empty() {
+        builder.build()
+    } else {
+        builder.dynamic_tools(tools).build()
+    }
+}
+
+async fn run_with_agent(
+    agent: Agent,
+    prompt: Message,
+    history: Vec<Message>,
+    max_turns: usize,
+    cancellation: &CancellationToken,
+    observer: &RequestObserver,
+) -> Result<TurnResult, AgentError> {
+    let options = TurnOptions::new(max_turns, "turn");
+    let observer = observer.clone();
+    let mut sink = move |event: TurnEvent| {
+        observer(RequestEvent::Turn(event));
+        true
+    };
+    run_turn(agent, prompt, history, cancellation, &options, &mut sink).await
+}
+
+/// Run one turn of `request`, executing platform tools through `executor`.
+pub async fn run_request(
+    request: TurnRequest,
+    executor: Option<Arc<dyn PlatformToolExecutor>>,
+    cancellation: &CancellationToken,
+    observer: RequestObserver,
+) -> Result<TurnResult, AgentError> {
+    let (prompt, history, system_prompt) = build_messages(&request.messages)?;
+    let (hook, tools) = turn_tooling(request.platform_tools, executor, observer.clone());
+    let agent_request = AgentRequest {
+        provider: request.provider,
+        model: request.model,
+        messages: Vec::new(),
+        parameters: request.parameters,
+        tools: Vec::new(),
+    };
+    let agent = create_agent(
+        &agent_request,
+        system_prompt.as_deref(),
+        AgentExtras {
+            tools,
+            progress: Some(hook),
+        },
+    )?
+    .agent;
+    run_with_agent(
+        agent,
+        prompt,
+        history,
+        request.max_turns,
+        cancellation,
+        &observer,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use serde_json::json;
+
+    use super::super::platform::{PlatformToolCall, ToolCompletion};
+    use super::super::test_support::*;
+    use super::*;
+
+    struct UpperTool;
+
+    impl PlatformToolExecutor for UpperTool {
+        fn execute(&self, call: PlatformToolCall, completion: Arc<ToolCompletion>) {
+            let args: serde_json::Value = serde_json::from_str(&call.arguments_json).unwrap();
+            let text = args["text"].as_str().unwrap_or_default().to_uppercase();
+            // Complete from another thread, as a host would.
+            std::thread::spawn(move || {
+                completion.succeed(format!("{}:{}", call.id, text));
+            });
+        }
+    }
+
+    fn upper_definition() -> ClientToolDefinition {
+        ClientToolDefinition {
+            name: "upper".into(),
+            description: "Uppercase text".into(),
+            parameters_json: json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"]
+            })
+            .to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn platform_tools_run_inside_the_loop_with_their_call_ids() {
+        let events: Arc<Mutex<Vec<RequestEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let observer: RequestObserver = Arc::new(move |event| {
+            recorded.lock().unwrap().push(event);
+        });
+        let (hook, tools) = turn_tooling(
+            vec![upper_definition()],
+            Some(Arc::new(UpperTool)),
+            observer.clone(),
+        );
+        let agent = agent_with_tooling(
+            AgentBuilder::new(ScriptedModel::new(vec![
+                vec![
+                    tool_call_event("call-1", "upper", json!({"text": "hi"})),
+                    final_event(),
+                ],
+                vec![text_event("done"), final_event()],
+            ])),
+            hook,
+            tools,
+        );
+        let result = run_with_agent(
+            agent,
+            Message::user("go"),
+            Vec::new(),
+            8,
+            &CancellationToken::new(),
+            &observer,
+        )
+        .await
+        .expect("turn succeeds");
+        assert_eq!(result.content, "done");
+
+        let events = events.lock().unwrap().clone();
+        let running = events
+            .iter()
+            .position(|e| matches!(e, RequestEvent::ToolCallRunning { id } if id == "call-1"))
+            .expect("running reported");
+        let finished = events
+            .iter()
+            .position(|e| matches!(e, RequestEvent::ToolCallFinished { id, duration_ms: Some(_) } if id == "call-1"))
+            .expect("finished reported");
+        let completed = events
+            .iter()
+            .position(|e| {
+                matches!(e, RequestEvent::Turn(TurnEvent::ToolCallCompleted { id, output })
+                    if id == "call-1" && output == "call-1:HI")
+            })
+            .expect("tool output carries the call id and result");
+        assert!(running < finished && finished < completed, "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failing_platform_tool_reaches_the_model_as_an_error() {
+        struct Failing;
+        impl PlatformToolExecutor for Failing {
+            fn execute(&self, _call: PlatformToolCall, completion: Arc<ToolCompletion>) {
+                completion.fail("no network".into());
+            }
+        }
+        let events: Arc<Mutex<Vec<RequestEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let observer: RequestObserver = Arc::new(move |event| {
+            recorded.lock().unwrap().push(event);
+        });
+        let (hook, tools) = turn_tooling(
+            vec![upper_definition()],
+            Some(Arc::new(Failing)),
+            observer.clone(),
+        );
+        let agent = agent_with_tooling(
+            AgentBuilder::new(ScriptedModel::new(vec![
+                vec![
+                    tool_call_event("call-1", "upper", json!({"text": "hi"})),
+                    final_event(),
+                ],
+                vec![text_event("could not"), final_event()],
+            ])),
+            hook,
+            tools,
+        );
+        let result = run_with_agent(
+            agent,
+            Message::user("go"),
+            Vec::new(),
+            8,
+            &CancellationToken::new(),
+            &observer,
+        )
+        .await
+        .expect("the loop continues after a tool error");
+        assert_eq!(result.content, "could not");
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            RequestEvent::Turn(TurnEvent::ToolCallCompleted { output, .. }) if output.contains("no network")
+        )));
+    }
+
+    #[tokio::test]
+    async fn run_request_reports_configuration_errors() {
+        let request = TurnRequest {
+            provider: ProviderConfig {
+                kind: crate::types::ProviderKind::Anthropic,
+                api_key: None,
+                base_url: None,
+                api_style: None,
+            },
+            model: "m".into(),
+            messages: vec![ChatMessage {
+                role: crate::types::MessageRole::User,
+                content: "hi".into(),
+                reasoning_content: None,
+                images: vec![],
+                tool_calls: vec![],
+                tool_call_id: None,
+                tool_result_call_id: None,
+            }],
+            parameters: SamplingParameters::default(),
+            platform_tools: vec![],
+            max_turns: 8,
+        };
+        let observer: RequestObserver = Arc::new(|_| {});
+        let error = run_request(request, None, &CancellationToken::new(), observer)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AgentError::MissingApiKey(_)), "{error:?}");
+    }
+}
