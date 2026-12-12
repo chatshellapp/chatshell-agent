@@ -447,3 +447,20 @@ async fn empty_stream_completes_with_empty_result() {
     assert_eq!(result.reasoning, None);
     assert!(events.is_empty());
 }
+
+#[tokio::test]
+async fn a_call_to_an_unregistered_tool_fails_the_turn() {
+    // rig rejects unknown tool names before running anything; every host
+    // shares this (desktop always did).
+    let (result, events) = record(
+        vec![vec![
+            tool_call_event("call-1", "nope", json!({})),
+            final_event(),
+        ]],
+        true,
+    )
+    .await;
+    let error = result.expect_err("unknown tool ends the turn");
+    assert!(error.to_string().contains("nope"), "{error}");
+    assert!(events.is_empty(), "{events:?}");
+}
