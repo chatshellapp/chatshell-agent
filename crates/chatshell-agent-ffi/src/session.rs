@@ -305,6 +305,192 @@ mod tests {
         }
     }
 
+    /// Minimal OpenAI-compatible server: answers each POST with the next
+    /// scripted SSE body, then closes the connection.
+    fn mock_chat_server(bodies: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for body in bodies {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut request = vec![0u8; length];
+                reader.read_exact(&mut request).unwrap();
+                requests.push(String::from_utf8_lossy(&request).into_owned());
+                let mut stream = stream;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+                stream.flush().unwrap();
+            }
+            requests
+        });
+        (url, handle)
+    }
+
+    fn sse(chunks: &[serde_json::Value]) -> String {
+        let mut body = String::new();
+        for chunk in chunks {
+            body.push_str(&format!("data: {chunk}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        body
+    }
+
+    fn chunk(delta: serde_json::Value, finish: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "m",
+            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }]
+        })
+    }
+
+    struct Upper;
+    impl PlatformTools for Upper {
+        fn execute(&self, call: PlatformToolCall, completion: Arc<ToolCompletion>) {
+            std::thread::spawn(move || {
+                let args: serde_json::Value = serde_json::from_str(&call.arguments_json).unwrap();
+                let text = args["text"].as_str().unwrap_or_default().to_uppercase();
+                assert!(completion.succeed(format!("{}={}", call.id, text)));
+            });
+        }
+    }
+
+    fn wait_finished(handle: &TurnHandle, listener: &Collect) {
+        for _ in 0..1000 {
+            let done = listener
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::Finished { .. } | TurnEvent::Failed { .. }));
+            if handle.is_finished() && done {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("turn did not finish: {:?}", listener.0.lock().unwrap());
+    }
+
+    #[test]
+    fn a_turn_runs_a_platform_tool_against_a_live_wire() {
+        let (url, server) = mock_chat_server(vec![
+            sse(&[
+                chunk(
+                    serde_json::json!({
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "index": 0, "id": "call_1", "type": "function",
+                            "function": { "name": "upper", "arguments": "{\"text\":\"hi\"}" }
+                        }]
+                    }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("tool_calls")),
+            ]),
+            sse(&[
+                chunk(
+                    serde_json::json!({ "role": "assistant", "content": "Result: HI" }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("stop")),
+            ]),
+        ]);
+        let session = ChatShellSession::new(Arc::new(Upper));
+        let listener = Arc::new(Collect(Mutex::new(Vec::new())));
+        let handle = session.start_turn(
+            TurnRequest {
+                provider: ProviderConfig {
+                    kind: ProviderKind::CustomOpenAi,
+                    api_key: Some("test-key".into()),
+                    base_url: Some(url),
+                    api_style: Some("chat_completions".into()),
+                },
+                model: "m".into(),
+                messages: vec![ChatMessage {
+                    role: MessageRole::User,
+                    content: "shout hi".into(),
+                    reasoning_content: None,
+                    images: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                    tool_result_call_id: None,
+                }],
+                parameters: SamplingParameters::default(),
+                platform_tools: vec![ClientToolDefinition {
+                    name: "upper".into(),
+                    description: "Uppercase text".into(),
+                    parameters_json: serde_json::json!({
+                        "type": "object",
+                        "properties": { "text": { "type": "string" } },
+                        "required": ["text"]
+                    })
+                    .to_string(),
+                }],
+                max_turns: 8,
+            },
+            listener.clone(),
+        );
+        wait_finished(&handle, &listener);
+        let requests = server.join().unwrap();
+
+        let events = listener.0.lock().unwrap();
+        let names: Vec<&str> = events
+            .iter()
+            .map(|e| match e {
+                TurnEvent::TextDelta { .. } => "text",
+                TurnEvent::ReasoningDelta { .. } => "reasoning",
+                TurnEvent::ToolCallQueued { .. } => "queued",
+                TurnEvent::ToolCallRunning { .. } => "running",
+                TurnEvent::ToolCallFinished { .. } => "finished-call",
+                TurnEvent::ToolCallCompleted { .. } => "completed",
+                TurnEvent::Image { .. } => "image",
+                TurnEvent::Finished { .. } => "finished",
+                TurnEvent::Failed { .. } => "failed",
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "queued",
+                "running",
+                "finished-call",
+                "completed",
+                "text",
+                "finished"
+            ],
+            "{events:?}"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolCallCompleted { id, output } if id == "call_1" && output == "call_1=HI"
+        )));
+        assert!(matches!(
+            events.last(),
+            Some(TurnEvent::Finished { content, cancelled: false, interrupted: None, .. })
+                if content == "Result: HI"
+        ));
+        // The follow-up request replays the tool result to the model.
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("call_1=HI"), "{}", requests[1]);
+    }
+
     #[test]
     fn a_misconfigured_turn_fails_through_the_listener() {
         let session = ChatShellSession::new(Arc::new(NoTools));
