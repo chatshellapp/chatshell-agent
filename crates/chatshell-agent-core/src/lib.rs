@@ -10,6 +10,7 @@ pub mod crypto;
 pub mod edit_anchor;
 pub mod file_history;
 pub mod fuzzy_match;
+pub mod gate;
 pub mod grant_keys;
 pub mod history;
 pub mod image_fit;

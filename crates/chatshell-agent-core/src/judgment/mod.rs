@@ -20,6 +20,7 @@ pub mod evidence;
 pub mod host;
 pub mod log;
 pub mod ruleset;
+pub mod state;
 pub mod transcript;
 pub mod verdict;
 
