@@ -1164,6 +1164,7 @@ impl PermissionGate {
                 "request_id": request_id,
                 "tool_name": tool_name,
                 "subject": subject,
+                "arguments": args,
                 "tier": tier,
                 "warning": match &forced {
                     None => Value::Null,

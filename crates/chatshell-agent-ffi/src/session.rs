@@ -166,6 +166,9 @@ pub struct ApprovalRequest {
     pub tool_name: String,
     /// What the call acts on (`server: tool`, a URL, a resource URI).
     pub subject: String,
+    /// The call's arguments as JSON (`mcp_tool_use`: `{server, tool,
+    /// arguments}`; `mcp_resource_read`: `{server, uri}`).
+    pub arguments_json: String,
     /// `read`, `write` or `exec`.
     pub tier: String,
     /// Why the prompt is forced past chat grants (a destructive tool, a
@@ -222,6 +225,10 @@ fn gate_event(event: GateEvent) -> Option<TurnEvent> {
                 conversation_id: text(p, "conversation_id").unwrap_or_default(),
                 tool_name: text(p, "tool_name").unwrap_or_default(),
                 subject: text(p, "subject").unwrap_or_default(),
+                arguments_json: p
+                    .get("arguments")
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "{}".into()),
                 tier: text(p, "tier").unwrap_or_else(|| "exec".into()),
                 warning: p.get("warning").and_then(|w| text(w, "detail")),
                 offers_chat_grant: p.get("grant").is_some_and(|g| !g.is_null()),
@@ -949,6 +956,9 @@ mod tests {
         assert_eq!(request.conversation_id, "conv-gated");
         assert_eq!(request.tool_name, "mcp_tool_use");
         assert_eq!(request.tier, "write");
+        let arguments: serde_json::Value = serde_json::from_str(&request.arguments_json).unwrap();
+        assert_eq!(arguments["server"], "docs");
+        assert_eq!(arguments["tool"], "update");
         assert!(request.offers_chat_grant);
         assert_eq!(ran, vec!["mcp_tool_use".to_string()]);
         assert!(matches!(
