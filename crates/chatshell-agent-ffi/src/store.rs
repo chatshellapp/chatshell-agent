@@ -423,6 +423,24 @@ impl ChatShellStore {
         Ok(())
     }
 
+    /// Move a reply's timestamps to now (its run ended).
+    pub async fn restamp_message(&self, id: String) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        let target = id.clone();
+        let conversation_id = on_runtime(async move {
+            db.restamp_message(&target).await?;
+            Ok(db
+                .get_message(&target)
+                .await?
+                .and_then(|message| message.conversation_id))
+        })
+        .await?;
+        if let Some(conversation_id) = conversation_id {
+            self.changed(Change::Messages(conversation_id));
+        }
+        Ok(())
+    }
+
     /// Live direct replies to a message, oldest first.
     pub async fn child_message_ids(&self, message_id: String) -> Result<Vec<String>, StoreError> {
         let db = self.db.clone();
