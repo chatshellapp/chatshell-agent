@@ -4,8 +4,10 @@
 //! through this store, or a sync merge the host reports with
 //! [`ChatShellStore::notify_external_change`]).
 //!
-//! Every method runs on the shared runtime (the store is async on tokio);
-//! listeners are called on a runtime thread and must not block.
+//! Every method blocks the calling thread while its query runs on the
+//! shared runtime, as a database call does: call them off the UI thread
+//! where a host's rules require it. Listeners are called on a runtime
+//! thread; they must not block, nor call the store synchronously.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -192,18 +194,22 @@ async fn deliver(db: &Database, listener: &Listener) {
     }
 }
 
-/// Run `future` on the shared runtime (the store needs tokio) and await it
-/// from any executor.
-async fn on_runtime<T, F>(future: F) -> Result<T, StoreError>
+/// Run `future` on the shared runtime (the store needs tokio) and wait for
+/// it on the calling thread, as a database call blocks on IO. Works from
+/// any thread; listeners must still not call the store synchronously from
+/// inside their callback (they would wait on the runtime they run on).
+fn blocking<T, F>(future: F) -> Result<T, StoreError>
 where
     T: Send + 'static,
     F: Future<Output = anyhow::Result<T>> + Send + 'static,
 {
-    RUNTIME
-        .spawn(future)
-        .await
-        .map_err(|error| StoreError::Failed {
-            message: format!("store task failed: {error}"),
+    let (tx, rx) = std::sync::mpsc::channel();
+    RUNTIME.spawn(async move {
+        let _ = tx.send(future.await);
+    });
+    rx.recv()
+        .map_err(|_| StoreError::Failed {
+            message: "store task stopped".to_string(),
         })?
         .map_err(Into::into)
 }
@@ -217,20 +223,19 @@ pub struct ChatShellStore {
 
 /// Open the store on the app's database file. `attached`: another SQLite
 /// library (Room, GRDB) still owns the file's schema version, so the store
-/// leaves it alone (ADR 12 step 3a).
+/// leaves it alone (ADR 12 step 3a). Blocks while the file opens.
 #[uniffi::export]
-pub async fn open_chat_shell_store(
+pub fn open_chat_shell_store(
     db_path: String,
     attached: bool,
 ) -> Result<Arc<ChatShellStore>, StoreError> {
-    let db = on_runtime(async move {
+    let db = blocking(async move {
         if attached {
             Database::open_attached(&db_path).await
         } else {
             Database::new(&db_path).await
         }
-    })
-    .await?;
+    })?;
     Ok(Arc::new(ChatShellStore {
         db,
         hub: Arc::new(Hub {
@@ -296,69 +301,65 @@ impl ChatShellStore {
 
     // ---- Conversations ----
 
-    pub async fn create_conversation(
+    pub fn create_conversation(
         &self,
         id: Option<String>,
         title: String,
     ) -> Result<StoredConversation, StoreError> {
         let db = self.db.clone();
-        let created = on_runtime(async move {
+        let created = blocking(async move {
             db.create_conversation(CreateConversationRequest { id, title })
                 .await
-        })
-        .await?;
+        })?;
         self.changed(Change::Conversations);
         Ok(created.into())
     }
 
-    pub async fn conversation(&self, id: String) -> Result<Option<StoredConversation>, StoreError> {
+    pub fn conversation(&self, id: String) -> Result<Option<StoredConversation>, StoreError> {
         let db = self.db.clone();
-        Ok(on_runtime(async move { db.get_conversation(&id).await })
-            .await?
-            .map(Into::into))
+        Ok(blocking(async move { db.get_conversation(&id).await })?.map(Into::into))
     }
 
     /// Live conversations, newest first (translation scratch excluded).
-    pub async fn conversations(&self) -> Result<Vec<StoredConversation>, StoreError> {
+    pub fn conversations(&self) -> Result<Vec<StoredConversation>, StoreError> {
         let db = self.db.clone();
-        Ok(on_runtime(async move { db.list_conversations().await })
-            .await?
+        Ok(blocking(async move { db.list_conversations().await })?
             .into_iter()
             .map(Into::into)
             .collect())
     }
 
-    pub async fn rename_conversation(&self, id: String, title: String) -> Result<(), StoreError> {
+    pub fn rename_conversation(&self, id: String, title: String) -> Result<(), StoreError> {
         let db = self.db.clone();
-        on_runtime(async move { db.update_conversation(&id, &title).await.map(|_| ()) }).await?;
+        blocking(async move { db.update_conversation(&id, &title).await.map(|_| ()) })?;
         self.changed(Change::Conversations);
         Ok(())
     }
 
     /// Move a conversation to the top of the list.
-    pub async fn touch_conversation(&self, id: String) -> Result<(), StoreError> {
+    pub fn touch_conversation(&self, id: String) -> Result<(), StoreError> {
         let db = self.db.clone();
-        on_runtime(async move { db.touch_conversation(&id).await }).await?;
+        blocking(async move { db.touch_conversation(&id).await })?;
         self.changed(Change::Conversations);
         Ok(())
     }
 
     /// Soft-delete a conversation with everything it owns (wiped tombstones
     /// that sync carries to other devices).
-    pub async fn delete_conversation(&self, id: String) -> Result<(), StoreError> {
+    pub fn delete_conversation(&self, id: String) -> Result<(), StoreError> {
         let db = self.db.clone();
         let target = id.clone();
-        on_runtime(async move { db.delete_conversation(&target).await }).await?;
+        blocking(async move { db.delete_conversation(&target).await })?;
         self.changed(Change::Messages(id));
         Ok(())
     }
 
     // ---- Messages ----
 
-    pub async fn create_message(&self, message: NewMessage) -> Result<StoredMessage, StoreError> {
+    pub fn create_message(&self, message: NewMessage) -> Result<StoredMessage, StoreError> {
         let db = self.db.clone();
         let conversation_id = message.conversation_id.clone();
-        let created = on_runtime(async move {
+        let created = blocking(async move {
             let request = CreateMessageRequest {
                 conversation_id: Some(message.conversation_id),
                 parent_id: message.parent_id,
@@ -371,37 +372,30 @@ impl ChatShellStore {
                 Some(id) => db.create_message_with_id(id, request).await,
                 None => db.create_message(request).await,
             }
-        })
-        .await?;
+        })?;
         self.changed(Change::Messages(conversation_id));
         Ok(created.into())
     }
 
-    pub async fn message(&self, id: String) -> Result<Option<StoredMessage>, StoreError> {
+    pub fn message(&self, id: String) -> Result<Option<StoredMessage>, StoreError> {
         let db = self.db.clone();
-        Ok(on_runtime(async move { db.get_message(&id).await })
-            .await?
-            .map(Into::into))
+        Ok(blocking(async move { db.get_message(&id).await })?.map(Into::into))
     }
 
     /// A conversation's active path, oldest first (the ancestor chain of
     /// its active leaf; a dead pointer heals to the newest message).
-    pub async fn messages(
-        &self,
-        conversation_id: String,
-    ) -> Result<Vec<StoredMessage>, StoreError> {
+    pub fn messages(&self, conversation_id: String) -> Result<Vec<StoredMessage>, StoreError> {
         let db = self.db.clone();
-        Ok(on_runtime(async move {
+        Ok(blocking(async move {
             db.list_messages_by_conversation(&conversation_id, None, None)
                 .await
-        })
-        .await?
+        })?
         .into_iter()
         .map(Into::into)
         .collect())
     }
 
-    pub async fn update_message_content(
+    pub fn update_message_content(
         &self,
         id: String,
         content: String,
@@ -409,14 +403,13 @@ impl ChatShellStore {
     ) -> Result<(), StoreError> {
         let db = self.db.clone();
         let target = id.clone();
-        let conversation_id = on_runtime(async move {
+        let conversation_id = blocking(async move {
             db.update_message_content(&target, &content, tokens).await?;
             Ok(db
                 .get_message(&target)
                 .await?
                 .and_then(|message| message.conversation_id))
-        })
-        .await?;
+        })?;
         if let Some(conversation_id) = conversation_id {
             self.changed(Change::Messages(conversation_id));
         }
@@ -424,17 +417,16 @@ impl ChatShellStore {
     }
 
     /// Move a reply's timestamps to now (its run ended).
-    pub async fn restamp_message(&self, id: String) -> Result<(), StoreError> {
+    pub fn restamp_message(&self, id: String) -> Result<(), StoreError> {
         let db = self.db.clone();
         let target = id.clone();
-        let conversation_id = on_runtime(async move {
+        let conversation_id = blocking(async move {
             db.restamp_message(&target).await?;
             Ok(db
                 .get_message(&target)
                 .await?
                 .and_then(|message| message.conversation_id))
-        })
-        .await?;
+        })?;
         if let Some(conversation_id) = conversation_id {
             self.changed(Change::Messages(conversation_id));
         }
@@ -442,20 +434,19 @@ impl ChatShellStore {
     }
 
     /// Live direct replies to a message, oldest first.
-    pub async fn child_message_ids(&self, message_id: String) -> Result<Vec<String>, StoreError> {
+    pub fn child_message_ids(&self, message_id: String) -> Result<Vec<String>, StoreError> {
         let db = self.db.clone();
-        on_runtime(async move { db.child_message_ids(&message_id).await }).await
+        blocking(async move { db.child_message_ids(&message_id).await })
     }
 
     /// Branch variants per parent, for the branch navigator.
-    pub async fn sibling_groups(
+    pub fn sibling_groups(
         &self,
         conversation_id: String,
     ) -> Result<Vec<MessageSiblings>, StoreError> {
         let db = self.db.clone();
         Ok(
-            on_runtime(async move { db.get_sibling_groups(&conversation_id).await })
-                .await?
+            blocking(async move { db.get_sibling_groups(&conversation_id).await })?
                 .into_iter()
                 .map(|group| MessageSiblings {
                     parent_id: group.parent_id,
@@ -467,7 +458,7 @@ impl ChatShellStore {
 
     /// Switch to the branch containing `message_id`, landing on its newest
     /// leaf. Returns the new active leaf.
-    pub async fn switch_branch(
+    pub fn switch_branch(
         &self,
         conversation_id: String,
         message_id: String,
@@ -475,45 +466,43 @@ impl ChatShellStore {
         let db = self.db.clone();
         let conversation = conversation_id.clone();
         let leaf =
-            on_runtime(async move { db.set_active_message(&conversation, &message_id).await })
-                .await?;
+            blocking(async move { db.set_active_message(&conversation, &message_id).await })?;
         self.changed(Change::Messages(conversation_id));
         Ok(leaf.into())
     }
 
     /// Point the active leaf at exactly `message_id` (a retry ends the path
     /// at the user turn while the new reply is pending).
-    pub async fn set_active_message(
+    pub fn set_active_message(
         &self,
         conversation_id: String,
         message_id: String,
     ) -> Result<(), StoreError> {
         let db = self.db.clone();
         let conversation = conversation_id.clone();
-        on_runtime(async move { db.rewind_active_to(&conversation, &message_id).await }).await?;
+        blocking(async move { db.rewind_active_to(&conversation, &message_id).await })?;
         self.changed(Change::Messages(conversation_id));
         Ok(())
     }
 
     /// Delete `message_id` and everything after it on its branch.
-    pub async fn delete_messages_from(
+    pub fn delete_messages_from(
         &self,
         conversation_id: String,
         message_id: String,
     ) -> Result<(), StoreError> {
         let db = self.db.clone();
         let conversation = conversation_id.clone();
-        on_runtime(async move { db.delete_messages_from(&conversation, &message_id).await })
-            .await?;
+        blocking(async move { db.delete_messages_from(&conversation, &message_id).await })?;
         self.changed(Change::Messages(conversation_id));
         Ok(())
     }
 
     /// Delete every message of a conversation.
-    pub async fn delete_messages_in(&self, conversation_id: String) -> Result<(), StoreError> {
+    pub fn delete_messages_in(&self, conversation_id: String) -> Result<(), StoreError> {
         let db = self.db.clone();
         let conversation = conversation_id.clone();
-        on_runtime(async move { db.delete_messages_in_conversation(&conversation).await }).await?;
+        blocking(async move { db.delete_messages_in_conversation(&conversation).await })?;
         self.changed(Change::Messages(conversation_id));
         Ok(())
     }
@@ -539,8 +528,6 @@ impl StoreSubscription {
 mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
-
-    use futures::executor::block_on;
 
     use super::*;
 
@@ -575,8 +562,7 @@ mod tests {
 
     fn open(dir: &tempfile::TempDir) -> Arc<ChatShellStore> {
         let path = dir.path().join("app.db").to_str().unwrap().to_string();
-        // An app's executor is not tokio: the store hops to its runtime.
-        block_on(open_chat_shell_store(path, true)).unwrap()
+        open_chat_shell_store(path, true).unwrap()
     }
 
     fn user_message(conversation_id: &str, content: &str) -> NewMessage {
@@ -602,7 +588,7 @@ mod tests {
         });
         assert!(seen.conversations.lock().unwrap()[0].is_empty());
 
-        let conversation = block_on(store.create_conversation(None, "First".into())).unwrap();
+        let conversation = store.create_conversation(None, "First".into()).unwrap();
         wait_for("the new conversation", || {
             seen.conversations
                 .lock()
@@ -612,9 +598,11 @@ mod tests {
         });
 
         let messages = store.observe_messages(conversation.id.clone(), seen.clone());
-        let message =
-            block_on(store.create_message(user_message(&conversation.id, "hello"))).unwrap();
-        block_on(store.update_message_content(message.id.clone(), "hello there".into(), None))
+        let message = store
+            .create_message(user_message(&conversation.id, "hello"))
+            .unwrap();
+        store
+            .update_message_content(message.id.clone(), "hello there".into(), None)
             .unwrap();
         wait_for("the updated message", || {
             seen.messages
@@ -636,14 +624,13 @@ mod tests {
         list.cancel();
         messages.cancel();
         let deliveries = seen.conversations.lock().unwrap().len();
-        block_on(store.rename_conversation(conversation.id.clone(), "Renamed".into())).unwrap();
+        store
+            .rename_conversation(conversation.id.clone(), "Renamed".into())
+            .unwrap();
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(seen.conversations.lock().unwrap().len(), deliveries);
         assert_eq!(
-            block_on(store.conversation(conversation.id))
-                .unwrap()
-                .unwrap()
-                .title,
+            store.conversation(conversation.id).unwrap().unwrap().title,
             "Renamed"
         );
     }
@@ -652,42 +639,67 @@ mod tests {
     fn branches_and_deletion() {
         let dir = tempfile::tempdir().unwrap();
         let store = open(&dir);
-        let conversation = block_on(store.create_conversation(None, "t".into())).unwrap();
-        let first = block_on(store.create_message(user_message(&conversation.id, "q"))).unwrap();
-        let reply = block_on(store.create_message(NewMessage {
-            sender_type: "assistant".into(),
-            ..user_message(&conversation.id, "a1")
-        }))
-        .unwrap();
+        let conversation = store.create_conversation(None, "t".into()).unwrap();
+        let first = store
+            .create_message(user_message(&conversation.id, "q"))
+            .unwrap();
+        let reply = store
+            .create_message(NewMessage {
+                sender_type: "assistant".into(),
+                ..user_message(&conversation.id, "a1")
+            })
+            .unwrap();
         // A second variant of the reply.
-        let variant = block_on(store.create_message(NewMessage {
-            parent_id: Some(first.id.clone()),
-            sender_type: "assistant".into(),
-            ..user_message(&conversation.id, "a2")
-        }))
-        .unwrap();
+        let variant = store
+            .create_message(NewMessage {
+                parent_id: Some(first.id.clone()),
+                sender_type: "assistant".into(),
+                ..user_message(&conversation.id, "a2")
+            })
+            .unwrap();
 
-        let path = block_on(store.messages(conversation.id.clone())).unwrap();
+        let path = store.messages(conversation.id.clone()).unwrap();
         assert_eq!(
             path.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
             vec!["q", "a2"]
         );
-        let groups = block_on(store.sibling_groups(conversation.id.clone())).unwrap();
+        let groups = store.sibling_groups(conversation.id.clone()).unwrap();
         assert_eq!(groups.len(), 1);
         assert_eq!(
             groups[0].message_ids,
             vec![reply.id.clone(), variant.id.clone()]
         );
         assert_eq!(
-            block_on(store.child_message_ids(first.id.clone())).unwrap(),
+            store.child_message_ids(first.id.clone()).unwrap(),
             vec![reply.id.clone(), variant.id.clone()]
         );
 
-        block_on(store.switch_branch(conversation.id.clone(), reply.id.clone())).unwrap();
-        let path = block_on(store.messages(conversation.id.clone())).unwrap();
+        store
+            .switch_branch(conversation.id.clone(), reply.id.clone())
+            .unwrap();
+        let path = store.messages(conversation.id.clone()).unwrap();
         assert_eq!(path.last().unwrap().id, reply.id);
 
-        block_on(store.delete_conversation(conversation.id.clone())).unwrap();
-        assert!(block_on(store.conversations()).unwrap().is_empty());
+        store.delete_conversation(conversation.id.clone()).unwrap();
+        assert!(store.conversations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn calls_from_many_threads_at_once_complete() {
+        // Each call waits on its own channel while the runtime runs it.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    store.create_conversation(None, format!("c{i}")).unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(store.conversations().unwrap().len(), 8);
     }
 }

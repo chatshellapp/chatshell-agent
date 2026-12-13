@@ -61,3 +61,9 @@ uuid = { version = "1", features = ["v7", "v5", "serde"] }
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+# Build scripts and proc-macros run on the build machine: never strip
+# them. Stripping a proc-macro dylib on macOS corrupts it ("mis-aligned
+# LINKEDIT string pool") and rustc can no longer load it.
+[profile.release.build-override]
+strip = false
