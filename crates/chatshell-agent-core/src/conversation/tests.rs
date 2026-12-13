@@ -2,7 +2,9 @@ use std::sync::{Arc, Mutex};
 
 use rig::agent::{Agent, AgentBuilder};
 use rig::completion::Message;
-use rig::message::{AssistantContent, DocumentSourceKind, Image, ImageMediaType, ReasoningContent};
+use rig::message::{
+    AssistantContent, DocumentSourceKind, Image, ImageMediaType, ReasoningContent, ToolChoice,
+};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -21,7 +23,7 @@ async fn record_agent(agent: Agent) -> (Result<TurnResult, AgentError>, Vec<Turn
         Message::user("test prompt"),
         Vec::new(),
         &CancellationToken::new(),
-        &TurnOptions::new(DESKTOP_MAX_TURNS, "test"),
+        &TurnOptions::new(MAX_TURNS, "test"),
         &mut sink,
     )
     .await;
@@ -272,7 +274,7 @@ async fn progress_hook_reports_each_call_before_the_batch_results() {
         Message::user("test prompt"),
         Vec::new(),
         &CancellationToken::new(),
-        &TurnOptions::new(DESKTOP_MAX_TURNS, "test"),
+        &TurnOptions::new(MAX_TURNS, "test"),
         &mut sink,
     )
     .await
@@ -348,7 +350,7 @@ async fn cancellation_token_stops_after_the_current_chunk() {
         Message::user("test prompt"),
         Vec::new(),
         &token,
-        &TurnOptions::new(DESKTOP_MAX_TURNS, "test"),
+        &TurnOptions::new(MAX_TURNS, "test"),
         &mut sink,
     )
     .await
@@ -374,7 +376,7 @@ async fn sink_returning_false_stops_with_partial_content() {
         Message::user("test prompt"),
         Vec::new(),
         &CancellationToken::new(),
-        &TurnOptions::new(DESKTOP_MAX_TURNS, "test"),
+        &TurnOptions::new(MAX_TURNS, "test"),
         &mut sink,
     )
     .await
@@ -479,4 +481,97 @@ async fn a_cap_of_one_allows_a_single_answering_call() {
     .await
     .expect("one model call fits a cap of one");
     assert_eq!(result.content, "only call");
+}
+
+async fn run_with_budget(
+    model: ScriptedModel,
+    max_turns: usize,
+) -> (Result<TurnResult, AgentError>, Vec<TurnEvent>) {
+    let agent = AgentBuilder::new(model).tool(EchoTool).build();
+    let mut events = Vec::new();
+    let mut sink = |event: TurnEvent| {
+        events.push(event);
+        true
+    };
+    let result = run_turn(
+        agent,
+        Message::user("test prompt"),
+        Vec::new(),
+        &CancellationToken::new(),
+        &TurnOptions::new(max_turns, "test"),
+        &mut sink,
+    )
+    .await;
+    (result, events)
+}
+
+fn has_limit_notice(request: &rig::completion::CompletionRequest) -> bool {
+    request.chat_history.iter().any(|message| {
+        matches!(message, Message::System { content } if content == limit::TURN_LIMIT_NOTICE)
+    })
+}
+
+#[tokio::test]
+async fn final_call_at_the_limit_runs_without_tools_and_summarizes() {
+    let model = ScriptedModel::new(vec![
+        vec![
+            tool_call_event("call-1", "echo", json!({"text": "one"})),
+            final_event(),
+        ],
+        vec![text_event("Summary of the work"), final_event()],
+    ]);
+    let requests = model.requests.clone();
+
+    let (result, events) = run_with_budget(model, 2).await;
+
+    let result = result.expect("turn succeeds");
+    assert_eq!(result.content, "Summary of the work");
+    assert_eq!(result.interrupted, None);
+    assert_eq!(events.last(), Some(&text("Summary of the work")));
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_ne!(requests[0].tool_choice, Some(ToolChoice::None));
+    assert!(!has_limit_notice(&requests[0]));
+    assert_eq!(requests[1].tool_choice, Some(ToolChoice::None));
+    assert!(has_limit_notice(&requests[1]));
+    // Tool definitions stay advertised for the tool history.
+    assert!(!requests[1].tools.is_empty());
+}
+
+#[tokio::test]
+async fn tools_requested_on_the_final_call_are_not_run() {
+    let (result, events) = run_with_budget(
+        ScriptedModel::new(vec![
+            vec![
+                tool_call_event("call-1", "echo", json!({"text": "one"})),
+                final_event(),
+            ],
+            vec![
+                text_event("Partial summary"),
+                tool_call_event("call-2", "echo", json!({"text": "two"})),
+                final_event(),
+            ],
+        ]),
+        2,
+    )
+    .await;
+
+    let result = result.expect("turn ends without an error");
+    assert_eq!(result.content, "Partial summary");
+    assert_eq!(result.interrupted, None);
+    assert!(!events.contains(&completed("call-2", "echo: two")));
+}
+
+#[tokio::test]
+async fn single_call_budget_is_left_unpatched() {
+    let model = ScriptedModel::new(vec![vec![text_event("Hi"), final_event()]]);
+    let requests = model.requests.clone();
+
+    let (result, _) = run_with_budget(model, 1).await;
+
+    assert_eq!(result.expect("turn succeeds").content, "Hi");
+    let requests = requests.lock().unwrap();
+    assert_ne!(requests[0].tool_choice, Some(ToolChoice::None));
+    assert!(!has_limit_notice(&requests[0]));
 }

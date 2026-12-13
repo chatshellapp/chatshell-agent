@@ -15,15 +15,20 @@
 //!   after output ends the turn with the partial content marked interrupted;
 //! - XML thinking tags in the text are extracted when the API sent no
 //!   reasoning.
+//!
+//! The final call of the turn's budget runs with tools disabled and asks
+//! the model to summarize (see [`limit`]), so hitting the cap ends the turn
+//! on an answer rather than mid-task.
 
+pub mod limit;
 pub mod platform;
 pub mod progress;
 pub mod request;
 pub mod session;
 
 use futures::StreamExt;
-use rig::agent::{Agent, MultiTurnStreamItem};
-use rig::completion::{FinishReason, Message};
+use rig::agent::{Agent, MultiTurnStreamItem, StreamingError};
+use rig::completion::{FinishReason, Message, PromptError};
 use rig::message::{AssistantContent, DocumentSourceKind, Image, Reasoning};
 use rig::prelude::StreamingChat;
 use rig::streaming::{StreamedAssistantContent, StreamedUserContent};
@@ -32,10 +37,9 @@ use tokio_util::sync::CancellationToken;
 use crate::thinking::parse_thinking_content;
 use crate::types::AgentError;
 
-/// Default model-call cap for desktop turns.
-pub const DESKTOP_MAX_TURNS: usize = 1000;
-/// Default model-call cap for mobile turns.
-pub const MOBILE_MAX_TURNS: usize = 8;
+/// Model-call cap for a chat turn, on every platform. The last call is the
+/// tool-free summary call.
+pub const MAX_TURNS: usize = 1000;
 
 const MAX_CONSECUTIVE_ERRORS: u32 = 3;
 
@@ -199,6 +203,19 @@ fn reasoning_text(parts: &[rig::message::ReasoningContent]) -> String {
         .collect()
 }
 
+/// The run stopped because the model-call budget ran out: rig refused a
+/// further call, or the final-call hook refused tools on the last one.
+fn is_turn_limit_end(error: &StreamingError) -> bool {
+    match error {
+        StreamingError::Prompt(error) => match error.as_ref() {
+            PromptError::MaxTurnsError { .. } => true,
+            PromptError::PromptCancelled { reason, .. } => reason == limit::TURN_LIMIT_STOP,
+            _ => false,
+        },
+        StreamingError::Completion(_) => false,
+    }
+}
+
 macro_rules! stream_error {
     ($errors:expr, $($arg:tt)*) => {
         match $errors {
@@ -224,10 +241,13 @@ pub async fn run_turn(
     let errors = options.errors;
     tracing::info!("🤖 [{}] Agent created, starting stream chat", log_prefix);
 
-    let mut stream = agent
+    let mut request = agent
         .stream_chat(prompt, history)
-        .max_turns(options.max_turns)
-        .await;
+        .max_turns(options.max_turns);
+    if let Some(hook) = limit::FinalCallHook::for_budget(options.max_turns) {
+        request = request.add_hook(hook);
+    }
+    let mut stream = request.await;
 
     let mut full_content = String::new();
     // Aggregated reasoning per correlator id (rig's streaming contract: a
@@ -435,6 +455,16 @@ pub async fn run_turn(
             Ok(_) => {
                 consecutive_errors = 0;
                 trailing_error = None;
+            }
+            Err(e) if is_turn_limit_end(&e) && !full_content.is_empty() => {
+                // The budget is spent: the turn ends on the text so far.
+                // With no text at all it falls through and fails below.
+                tracing::warn!(
+                    "⏱️ [{}] Turn ended at the model-call limit ({})",
+                    log_prefix,
+                    options.max_turns
+                );
+                break;
             }
             Err(e) => {
                 consecutive_errors += 1;

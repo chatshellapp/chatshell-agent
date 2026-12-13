@@ -92,12 +92,15 @@ pub fn error_event(message: &str) -> MockEvent {
 /// scripted fails the test.
 pub struct ScriptedModel {
     pub calls: Arc<Mutex<VecDeque<Vec<MockEvent>>>>,
+    /// Every streamed request, in call order.
+    pub requests: Arc<Mutex<Vec<CompletionRequest>>>,
 }
 
 impl ScriptedModel {
     pub fn new(calls: Vec<Vec<MockEvent>>) -> Self {
         Self {
             calls: Arc::new(Mutex::new(calls.into())),
+            requests: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -114,8 +117,9 @@ impl CompletionModel for ScriptedModel {
 
     async fn stream(
         &self,
-        _request: CompletionRequest,
+        request: CompletionRequest,
     ) -> Result<StreamingCompletionResponse, CompletionError> {
+        self.requests.lock().unwrap().push(request);
         let events = self
             .calls
             .lock()

@@ -86,7 +86,8 @@ pub struct TurnRequest {
     pub parameters: SamplingParameters,
     /// Tools executed by the session's `PlatformTools`.
     pub platform_tools: Vec<ClientToolDefinition>,
-    /// Model-call cap for the turn (desktop uses 1000, mobile 8).
+    /// Model-call cap for the turn (1000 on every platform). The last call
+    /// runs without tools and asks the model to summarize.
     pub max_turns: u32,
 }
 
