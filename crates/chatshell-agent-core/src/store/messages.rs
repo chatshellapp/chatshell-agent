@@ -448,6 +448,62 @@ impl Database {
     /// Point the active leaf DIRECTLY at `message_id` (no newest-descendant
     /// descent). Used by regenerate: the leaf must sit on the user message
     /// so the regenerated assistant lands as its sibling, not its child.
+    /// Replace a message's content (a streaming reply growing, an edit),
+    /// keeping its search entry in step. `tokens` replaces the count when
+    /// given.
+    pub async fn update_message_content(
+        &self,
+        id: &str,
+        content: &str,
+        tokens: Option<i64>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        let updated = sqlx::query(
+            "UPDATE messages SET content = ?, tokens = COALESCE(?, tokens), updated_at = ?
+             WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(content)
+        .bind(tokens)
+        .bind(&now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            anyhow::bail!("Message {id} is not a live message");
+        }
+        let conversation_id: Option<String> =
+            sqlx::query_scalar("SELECT conversation_id FROM messages WHERE id = ?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        sqlx::query("DELETE FROM messages_fts WHERE message_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO messages_fts(content, message_id, conversation_id) VALUES (?, ?, ?)",
+        )
+        .bind(tokenizer::tokenize_for_search(content))
+        .bind(id)
+        .bind(conversation_id.unwrap_or_default())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Live direct replies to a message, oldest first.
+    pub async fn child_message_ids(&self, message_id: &str) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM messages WHERE parent_id = ? AND deleted_at IS NULL
+             ORDER BY created_at, id",
+        )
+        .bind(message_id)
+        .fetch_all(self.pool.as_ref())
+        .await?)
+    }
+
     pub async fn rewind_active_to(&self, conversation_id: &str, message_id: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
@@ -790,6 +846,78 @@ mod tests {
         .execute(db.pool())
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn content_updates_keep_the_search_entry_in_step() {
+        let (db, _dir) = test_db().await;
+        let conversation = db
+            .create_conversation(crate::store::models::CreateConversationRequest {
+                id: None,
+                title: "t".into(),
+            })
+            .await
+            .unwrap();
+        let message = db
+            .create_message(CreateMessageRequest {
+                conversation_id: Some(conversation.id.clone()),
+                parent_id: None,
+                sender_type: "assistant".into(),
+                sender_id: None,
+                content: "".into(),
+                tokens: None,
+            })
+            .await
+            .unwrap();
+
+        db.update_message_content(&message.id, "zebra crossing", Some(7))
+            .await
+            .unwrap();
+
+        let stored = db.get_message(&message.id).await.unwrap().unwrap();
+        assert_eq!(stored.content, "zebra crossing");
+        assert_eq!(stored.tokens, Some(7));
+        assert_eq!(fts_entry_count(&db, &message.id).await, 1);
+        let hits = db.search_messages("zebra", 10, 0).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(
+            db.update_message_content("missing", "x", None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn child_ids_list_live_replies_oldest_first() {
+        let (db, _dir) = test_db().await;
+        let conversation = db
+            .create_conversation(crate::store::models::CreateConversationRequest {
+                id: None,
+                title: "t".into(),
+            })
+            .await
+            .unwrap();
+        let request = |parent: Option<String>, content: &str| CreateMessageRequest {
+            conversation_id: Some(conversation.id.clone()),
+            parent_id: parent,
+            sender_type: "user".into(),
+            sender_id: None,
+            content: content.into(),
+            tokens: None,
+        };
+        let root = db.create_message(request(None, "root")).await.unwrap();
+        let first = db
+            .create_message(request(Some(root.id.clone()), "a"))
+            .await
+            .unwrap();
+        let second = db
+            .create_message(request(Some(root.id.clone()), "b"))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.child_message_ids(&root.id).await.unwrap(),
+            vec![first.id, second.id]
+        );
     }
 
     async fn fts_entry_count(db: &Database, message_id: &str) -> i64 {

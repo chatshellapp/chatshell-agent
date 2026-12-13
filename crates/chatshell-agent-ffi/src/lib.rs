@@ -8,6 +8,7 @@ mod language_detect;
 mod mcp;
 mod providers;
 mod session;
+mod store;
 mod sync;
 mod sync_crypto;
 mod visual;
@@ -15,6 +16,7 @@ mod web;
 
 pub use mcp::*;
 pub use providers::*;
+pub use store::*;
 pub use sync::*;
 pub use sync_crypto::*;
 pub use visual::*;

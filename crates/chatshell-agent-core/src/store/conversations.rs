@@ -209,6 +209,16 @@ impl Database {
     /// behind (the app quit or reloaded mid-translation, so the panel's
     /// delete never ran). Runs at startup, before any sync pass, so the
     /// tombstones ship and peers drop the copies they already received.
+    /// Bump a conversation's `updated_at` (it moves to the top of the list).
+    pub async fn touch_conversation(&self, id: &str) -> Result<()> {
+        sqlx::query("UPDATE conversations SET updated_at = ? WHERE id = ? AND deleted_at IS NULL")
+            .bind(Utc::now().to_rfc3339())
+            .bind(id)
+            .execute(self.pool.as_ref())
+            .await?;
+        Ok(())
+    }
+
     pub async fn sweep_translation_scratch_conversations(&self) -> Result<usize> {
         let ids: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM conversations WHERE title = ? AND deleted_at IS NULL",
