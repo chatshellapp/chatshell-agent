@@ -33,6 +33,7 @@ mod translation_history;
 mod users;
 
 pub use conversation_settings::DEFAULT_PERMISSION_MODE_KEY;
+pub use messages::MessageSearchRow;
 
 use anyhow::Result;
 use sqlx::sqlite::{
@@ -256,6 +257,52 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(fts, 1);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_conversation_tombstones_rows_another_library_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.db");
+        let db = Database::open_attached(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let conversation = db
+            .create_conversation(crate::store::models::CreateConversationRequest {
+                id: None,
+                title: "t".into(),
+            })
+            .await
+            .unwrap();
+        let message = db
+            .create_message(crate::store::models::CreateMessageRequest {
+                conversation_id: Some(conversation.id.clone()),
+                parent_id: None,
+                sender_type: "user".into(),
+                sender_id: None,
+                content: "x".into(),
+                tokens: None,
+            })
+            .await
+            .unwrap();
+        // The other library's write, on its own connection.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO tool_calls (id, message_id, tool_name, tool_input, tool_output, created_at, updated_at)
+                 VALUES ('tc', ?1, 'web_search', '{}', 'result', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                [&message.id],
+            )
+            .unwrap();
+        }
+
+        db.delete_conversation(&conversation.id).await.unwrap();
+
+        let deleted: Option<String> =
+            sqlx::query_scalar("SELECT deleted_at FROM tool_calls WHERE id = 'tc'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert!(deleted.is_some());
     }
 
     #[test]

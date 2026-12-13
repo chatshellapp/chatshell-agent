@@ -136,6 +136,22 @@ const MESSAGE_CHILD_TABLES: &[&str] = &[
     "message_attachments",
 ];
 
+/// `sql` with each anonymous `?` numbered, from `first` on; numbered
+/// placeholders (`?2`) are left as they are.
+fn number_placeholders(sql: &str, first: usize) -> String {
+    let mut out = String::with_capacity(sql.len() + 8);
+    let mut next = first;
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == '?' && !chars.peek().is_some_and(char::is_ascii_digit) {
+            out.push_str(&next.to_string());
+            next += 1;
+        }
+    }
+    out
+}
+
 /// Tombstone every per-message child row whose parent matches
 /// `message_predicate` (anonymous `?` placeholders, bound from `params`).
 /// Call before tombstoning the parent messages themselves, so the predicate
@@ -146,10 +162,15 @@ pub async fn tombstone_children_of_messages(
     params: &[&str],
 ) -> anyhow::Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
+    // The update binds the timestamp at ?1. sqlx binds an anonymous `?`
+    // after a numbered one wrongly (the statement silently matched no
+    // rows, so a deleted conversation's children stayed live): number the
+    // predicate's anonymous placeholders from ?2.
+    let predicate = number_placeholders(message_predicate, 2);
     for table in MESSAGE_CHILD_TABLES {
         let sql = tombstone_update(
             table,
-            &format!("message_id IN (SELECT id FROM messages WHERE {message_predicate})"),
+            &format!("message_id IN (SELECT id FROM messages WHERE {predicate})"),
         );
         let mut query = sqlx::query(&sql).bind(now.clone());
         for param in params {
@@ -162,6 +183,16 @@ pub async fn tombstone_children_of_messages(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn anonymous_placeholders_are_numbered_after_the_timestamp() {
+        assert_eq!(
+            super::number_placeholders("conversation_id = ? AND x = ?", 2),
+            "conversation_id = ?2 AND x = ?3"
+        );
+        assert_eq!(super::number_placeholders("id IN (?2)", 2), "id IN (?2)");
+    }
+
     use super::*;
     async fn canonical_pool() -> sqlx::sqlite::SqlitePool {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
