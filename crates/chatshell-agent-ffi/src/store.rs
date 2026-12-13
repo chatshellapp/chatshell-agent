@@ -35,8 +35,8 @@ impl From<anyhow::Error> for StoreError {
     }
 }
 
-/// A conversation row, with the text of its newest live message on the
-/// active branch (the list preview).
+/// A conversation row, with the beginning of its newest live message on
+/// the active branch (the list preview, [`PREVIEW_CHARS`] characters).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct StoredConversation {
     pub id: String,
@@ -47,6 +47,17 @@ pub struct StoredConversation {
     pub last_message: Option<String>,
 }
 
+/// Characters of the newest message a list row shows. The list refreshes
+/// on every write, and a long reply streaming in should not travel whole.
+pub const PREVIEW_CHARS: usize = 300;
+
+fn preview(text: String) -> String {
+    match text.char_indices().nth(PREVIEW_CHARS) {
+        Some((cut, _)) => text[..cut].to_string(),
+        None => text,
+    }
+}
+
 impl From<Conversation> for StoredConversation {
     fn from(value: Conversation) -> Self {
         Self {
@@ -55,7 +66,7 @@ impl From<Conversation> for StoredConversation {
             active_message_id: value.active_message_id,
             created_at: value.created_at,
             updated_at: value.updated_at,
-            last_message: value.last_message,
+            last_message: value.last_message.map(preview),
         }
     }
 }
@@ -108,6 +119,26 @@ pub struct NewMessage {
 pub struct MessageSiblings {
     pub parent_id: Option<String>,
     pub message_ids: Vec<String>,
+}
+
+/// A message matching a search, best first, with its full content.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MessageSearchHit {
+    pub message_id: String,
+    pub conversation_id: Option<String>,
+    pub conversation_title: Option<String>,
+    pub sender_type: String,
+    pub content: String,
+    pub created_at: String,
+}
+
+/// A conversation whose title matches a search.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ConversationSearchHit {
+    pub id: String,
+    pub title: String,
+    pub updated_at: String,
+    pub last_message: Option<String>,
 }
 
 /// Receives the conversation list (newest first) after every change.
@@ -315,7 +346,7 @@ impl ChatShellStore {
         Ok(created.into())
     }
 
-    pub fn conversation(&self, id: String) -> Result<Option<StoredConversation>, StoreError> {
+    pub fn find_conversation(&self, id: String) -> Result<Option<StoredConversation>, StoreError> {
         let db = self.db.clone();
         Ok(blocking(async move { db.get_conversation(&id).await })?.map(Into::into))
     }
@@ -354,6 +385,66 @@ impl ChatShellStore {
         Ok(())
     }
 
+    /// Remove a conversation that never got a message (a draft whose first
+    /// write failed halfway), leaving no tombstone.
+    pub fn discard_conversation(&self, id: String) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.discard_conversation(&id).await })?;
+        self.changed(Change::Conversations);
+        Ok(())
+    }
+
+    // ---- Search ----
+
+    /// Messages matching `query`, best first.
+    pub fn search_messages(
+        &self,
+        query: String,
+        limit: u32,
+    ) -> Result<Vec<MessageSearchHit>, StoreError> {
+        let db = self.db.clone();
+        Ok(
+            blocking(async move { db.search_message_rows(&query, i64::from(limit), 0).await })?
+                .into_iter()
+                .map(|row| MessageSearchHit {
+                    message_id: row.message_id,
+                    conversation_id: row.conversation_id,
+                    conversation_title: row.conversation_title,
+                    sender_type: row.sender_type,
+                    content: row.content,
+                    created_at: row.created_at,
+                })
+                .collect(),
+        )
+    }
+
+    /// Conversations whose title contains `query`, newest first.
+    pub fn search_conversations(
+        &self,
+        query: String,
+        limit: u32,
+    ) -> Result<Vec<ConversationSearchHit>, StoreError> {
+        let db = self.db.clone();
+        Ok(
+            blocking(async move { db.search_conversations(&query, i64::from(limit)).await })?
+                .into_iter()
+                .map(|row| ConversationSearchHit {
+                    id: row.id,
+                    title: row.title,
+                    updated_at: row.updated_at,
+                    last_message: row.last_message.map(preview),
+                })
+                .collect(),
+        )
+    }
+
+    /// Bring the search index in line with the messages after a sync merge
+    /// (index merged messages, drop entries of dead ones).
+    pub fn reconcile_search_index(&self) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.sync_fts_incremental().await })
+    }
+
     // ---- Messages ----
 
     pub fn create_message(&self, message: NewMessage) -> Result<StoredMessage, StoreError> {
@@ -377,7 +468,7 @@ impl ChatShellStore {
         Ok(created.into())
     }
 
-    pub fn message(&self, id: String) -> Result<Option<StoredMessage>, StoreError> {
+    pub fn find_message(&self, id: String) -> Result<Option<StoredMessage>, StoreError> {
         let db = self.db.clone();
         Ok(blocking(async move { db.get_message(&id).await })?.map(Into::into))
     }
@@ -630,7 +721,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(seen.conversations.lock().unwrap().len(), deliveries);
         assert_eq!(
-            store.conversation(conversation.id).unwrap().unwrap().title,
+            store
+                .find_conversation(conversation.id)
+                .unwrap()
+                .unwrap()
+                .title,
             "Renamed"
         );
     }
@@ -682,6 +777,42 @@ mod tests {
 
         store.delete_conversation(conversation.id.clone()).unwrap();
         assert!(store.conversations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_and_discard() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let conversation = store.create_conversation(None, "Zebras".into()).unwrap();
+        store
+            .create_message(user_message(&conversation.id, "the zebra crossing"))
+            .unwrap();
+
+        let hits = store.search_messages("zebra".into(), 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].content, "the zebra crossing");
+        let titles = store.search_conversations("Zeb".into(), 5).unwrap();
+        assert_eq!(titles[0].id, conversation.id);
+        store.reconcile_search_index().unwrap();
+
+        // Only a conversation without messages can be discarded.
+        assert!(store.discard_conversation(conversation.id.clone()).is_err());
+        let draft = store.create_conversation(None, "Draft".into()).unwrap();
+        store.discard_conversation(draft.id.clone()).unwrap();
+        assert!(store.find_conversation(draft.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn previews_carry_only_the_beginning_of_a_long_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let conversation = store.create_conversation(None, "t".into()).unwrap();
+        store
+            .create_message(user_message(&conversation.id, &"结论".repeat(1000)))
+            .unwrap();
+        let listed = store.conversations().unwrap();
+        let preview = listed[0].last_message.clone().unwrap();
+        assert_eq!(preview.chars().count(), PREVIEW_CHARS);
     }
 
     #[test]

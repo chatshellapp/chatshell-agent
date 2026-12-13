@@ -209,6 +209,31 @@ impl Database {
     /// behind (the app quit or reloaded mid-translation, so the panel's
     /// delete never ran). Runs at startup, before any sync pass, so the
     /// tombstones ship and peers drop the copies they already received.
+    /// Remove a conversation that never got a message (a draft whose first
+    /// write failed halfway), without leaving a tombstone. Refused once the
+    /// conversation has messages: those go through [`Self::delete_conversation`].
+    pub async fn discard_conversation(&self, id: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let messages: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE conversation_id = ?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if messages > 0 {
+            anyhow::bail!("Conversation {id} has messages; delete it instead");
+        }
+        sqlx::query("DELETE FROM conversation_settings WHERE conversation_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM conversations WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Bump a conversation's `updated_at` (it moves to the top of the list).
     pub async fn touch_conversation(&self, id: &str) -> Result<()> {
         sqlx::query("UPDATE conversations SET updated_at = ? WHERE id = ? AND deleted_at IS NULL")

@@ -16,6 +16,17 @@ use crate::tokenizer;
 /// descent loop forever.
 const MAX_TREE_DEPTH: i64 = 100_000;
 
+/// A message search hit with its full content.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct MessageSearchRow {
+    pub message_id: String,
+    pub conversation_id: Option<String>,
+    pub conversation_title: Option<String>,
+    pub sender_type: String,
+    pub content: String,
+    pub created_at: String,
+}
+
 impl Database {
     pub async fn create_message(&self, req: CreateMessageRequest) -> Result<Message> {
         self.create_message_with_id(Uuid::now_v7().to_string(), req)
@@ -731,28 +742,20 @@ impl Database {
         Ok(())
     }
 
-    pub async fn search_messages(
+    /// Messages matching `query`, best first, with their full content (a
+    /// host that builds its own snippets). The query is tokenized like the
+    /// index.
+    pub async fn search_message_rows(
         &self,
         query: &str,
         limit: i64,
         offset: i64,
-    ) -> Result<Vec<MessageSearchResult>> {
+    ) -> Result<Vec<MessageSearchRow>> {
         let tokenized_query = tokenizer::tokenize_query(query);
         if tokenized_query.trim().is_empty() {
             return Ok(Vec::new());
         }
-
-        #[derive(sqlx::FromRow)]
-        struct Row {
-            message_id: String,
-            conversation_id: Option<String>,
-            conversation_title: Option<String>,
-            sender_type: String,
-            content: String,
-            created_at: String,
-        }
-
-        let rows = sqlx::query_as::<_, Row>(
+        Ok(sqlx::query_as::<_, MessageSearchRow>(
             "SELECT m.id as message_id, m.conversation_id, c.title as conversation_title,
                     m.sender_type, m.content, m.created_at
              FROM messages_fts fts
@@ -767,14 +770,22 @@ impl Database {
         .bind(limit)
         .bind(offset)
         .fetch_all(self.pool.as_ref())
-        .await?;
+        .await?)
+    }
 
+    pub async fn search_messages(
+        &self,
+        query: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<MessageSearchResult>> {
+        let tokenized_query = tokenizer::tokenize_query(query);
         let query_terms: Vec<String> = tokenized_query
             .split_whitespace()
             .map(String::from)
             .collect();
-
-        let results = rows
+        let rows = self.search_message_rows(query, limit, offset).await?;
+        Ok(rows
             .into_iter()
             .map(|r| {
                 let content_snippet = snippet::build_snippet(&r.content, &query_terms, 6, 1, 120);
@@ -787,9 +798,7 @@ impl Database {
                     created_at: r.created_at,
                 }
             })
-            .collect();
-
-        Ok(results)
+            .collect())
     }
 
     pub async fn search_conversations(
@@ -813,7 +822,14 @@ impl Database {
 
         let rows = sqlx::query_as::<_, Row>(
             "SELECT c.id, c.title, c.updated_at,
-                    (SELECT m.content FROM messages m WHERE m.conversation_id = c.id AND m.deleted_at IS NULL ORDER BY m.created_at DESC LIMIT 1) as last_message
+                    COALESCE(
+                        (SELECT m.content FROM messages m
+                         WHERE m.id = c.active_message_id
+                           AND m.conversation_id = c.id AND m.deleted_at IS NULL),
+                        (SELECT m.content FROM messages m
+                         WHERE m.conversation_id = c.id AND m.deleted_at IS NULL
+                         ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
+                    ) as last_message
              FROM conversations c
              WHERE c.title LIKE ? AND c.deleted_at IS NULL
              ORDER BY c.updated_at DESC
