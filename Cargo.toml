@@ -48,7 +48,10 @@ urlencoding = "2"
 uniffi = "0.32"
 unicode-normalization = "0.1"
 rusqlite = { version = "0.32", features = ["bundled"] }
-uuid = { version = "1", features = ["v7"] }
+# The shared store (ADR 13); shares rusqlite's libsqlite3-sys.
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "derive"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v7", "v5", "serde"] }
 
 
 # Mobile FFI artifacts ship from release builds of this workspace: strip

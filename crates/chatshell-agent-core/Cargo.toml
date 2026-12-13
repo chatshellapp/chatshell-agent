@@ -7,6 +7,8 @@ edition.workspace = true
 default = ["tls-native"]
 tls-native = ["reqwest/native-tls", "rig/native-tls"]
 rustls = ["reqwest/rustls", "rig/rustls"]
+# TypeScript bindings of the store models (desktop's frontend).
+ts = ["dep:ts-rs"]
 
 [dependencies]
 dirs = "5"
@@ -64,6 +66,10 @@ urlencoding.workspace = true
 tracing.workspace = true
 unicode-normalization.workspace = true
 rusqlite.workspace = true
+sqlx.workspace = true
+chrono.workspace = true
+iana-time-zone = "0.1.65"
+ts-rs = { version = "12", features = ["serde-json-impl"], optional = true }
 uuid.workspace = true
 zstd.workspace = true
 blake3 = "1"
