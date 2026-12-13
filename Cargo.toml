@@ -50,3 +50,11 @@ unicode-normalization = "0.1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v7"] }
 
+
+# Mobile FFI artifacts ship from release builds of this workspace: strip
+# symbols and run fat LTO across crates (arm64 Android library 49.8 MB ->
+# 33.9 MB). Panics stay unwinding: a panicking turn is caught and reported.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
