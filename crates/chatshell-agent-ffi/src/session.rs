@@ -9,12 +9,26 @@ use std::sync::Arc;
 
 use chatshell_agent_core as core;
 use chatshell_agent_core::conversation::TurnEvent as CoreTurnEvent;
+use chatshell_agent_core::conversation::permission::{
+    AutoModeResolution, GateEvent, TurnPermission as CoreTurnPermission,
+};
 use chatshell_agent_core::conversation::platform as core_platform;
 use chatshell_agent_core::conversation::request::{RequestEvent, TurnRequest as CoreTurnRequest};
 use chatshell_agent_core::conversation::session::{
     Session as CoreSession, SessionEvent, TurnHandle as CoreTurnHandle,
 };
+use chatshell_agent_core::gate::{
+    AUTO_REVIEW_EVENT, ApprovalAnswer, ApprovalDecision, PERMISSION_REQUESTED_EVENT,
+    PERMISSION_RESOLVED_EVENT,
+};
+use chatshell_agent_core::judgment::host::GenerationJudge;
+use chatshell_agent_core::permission::PermissionMode;
+use serde_json::Value;
 
+use crate::auto_review::{
+    AutoReviewEligibility, AutoReviewJudge, AutoReviewTranscriptEntry, McpToolHintsEntry,
+    eligibility_record, hint_map,
+};
 use crate::{ChatMessage, ClientToolDefinition, ProviderConfig, RUNTIME, SamplingParameters};
 
 /// One host tool invocation.
@@ -89,6 +103,153 @@ pub struct TurnRequest {
     /// Model-call cap for the turn (1000 on every platform). The last call
     /// runs without tools and asks the model to summarize.
     pub max_turns: u32,
+    /// How tool calls are gated; `None` runs every call (tool-free turns).
+    pub permission: Option<TurnPermission>,
+}
+
+/// A conversation's tool-approval mode (desktop `PermissionMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ApprovalMode {
+    /// Gated calls ask the user.
+    Ask,
+    /// The judge model decides; without an eligible judge, `Ask`.
+    Auto,
+    /// Every call runs.
+    Yolo,
+}
+
+impl From<ApprovalMode> for PermissionMode {
+    fn from(value: ApprovalMode) -> Self {
+        match value {
+            ApprovalMode::Ask => PermissionMode::Ask,
+            ApprovalMode::Auto => PermissionMode::Auto,
+            ApprovalMode::Yolo => PermissionMode::Yolo,
+        }
+    }
+}
+
+/// How one turn's tool calls are gated.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TurnPermission {
+    pub conversation_id: String,
+    pub mode: ApprovalMode,
+    /// Server-declared annotations of the conversation's MCP tools.
+    pub mcp_tool_hints: Vec<McpToolHintsEntry>,
+    /// The MCP servers enabled for the conversation (the judge's posture).
+    pub mcp_servers: Vec<String>,
+    /// The model that judges in `Auto`.
+    pub judge: Option<AutoReviewJudge>,
+    /// The judge transcript before this turn, ending with the new user
+    /// message: each user message's text and each earlier tool input.
+    pub history: Vec<AutoReviewTranscriptEntry>,
+}
+
+impl From<TurnPermission> for CoreTurnPermission {
+    fn from(value: TurnPermission) -> Self {
+        Self {
+            conversation_id: value.conversation_id,
+            mode: value.mode.into(),
+            mcp_tool_hints: hint_map(value.mcp_tool_hints),
+            mcp_servers: value.mcp_servers,
+            judge: value.judge.map(Into::into),
+            history: value.history.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// A tool call waiting for the user's decision.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ApprovalRequest {
+    /// Answer with `ChatShellSession.answer_approval`.
+    pub request_id: String,
+    pub conversation_id: String,
+    pub tool_name: String,
+    /// What the call acts on (`server: tool`, a URL, a resource URI).
+    pub subject: String,
+    /// `read`, `write` or `exec`.
+    pub tier: String,
+    /// Why the prompt is forced past chat grants (a destructive tool, a
+    /// sensitive file, a private-network fetch); such prompts offer no
+    /// chat grant.
+    pub warning: Option<String>,
+    /// "Allow in this chat" may be offered.
+    pub offers_chat_grant: bool,
+}
+
+/// An auto-review card for one tool call (judged allow or deny, a failed
+/// review, a run-anyway retry).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AutoReviewCard {
+    pub conversation_id: String,
+    pub tool_call_id: Option<String>,
+    /// Pass to `ChatShellSession.arm_run_anyway` for a denied call.
+    pub decision_id: Option<String>,
+    /// `allowed`, `denied`, `failed` or `override`.
+    pub kind: String,
+    pub tool_name: String,
+    pub subject: String,
+    /// `low` / `medium` / `high` / `critical`, when the judge gave a verdict.
+    pub risk_level: Option<String>,
+    /// `unknown` / `low` / `medium` / `high`, when the judge gave a verdict.
+    pub user_authorization: Option<String>,
+    pub rationale: Option<String>,
+    pub duration_ms: Option<u64>,
+    /// Repeated denials: suggest switching the conversation to `Ask`.
+    pub suggest_mode_switch: bool,
+}
+
+/// The user's answer to an [`ApprovalRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ApprovalChoice {
+    AllowOnce,
+    /// Allow this tool for the rest of the conversation.
+    AllowInChat,
+    Deny,
+}
+
+fn text(payload: &Value, key: &str) -> Option<String> {
+    payload.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// A gate event as the typed event hosts receive; `None` for events
+/// mobile has no use for.
+fn gate_event(event: GateEvent) -> Option<TurnEvent> {
+    let p = &event.payload;
+    match event.event.as_str() {
+        PERMISSION_REQUESTED_EVENT => Some(TurnEvent::ApprovalRequested {
+            request: ApprovalRequest {
+                request_id: text(p, "request_id").unwrap_or_default(),
+                conversation_id: text(p, "conversation_id").unwrap_or_default(),
+                tool_name: text(p, "tool_name").unwrap_or_default(),
+                subject: text(p, "subject").unwrap_or_default(),
+                tier: text(p, "tier").unwrap_or_else(|| "exec".into()),
+                warning: p.get("warning").and_then(|w| text(w, "detail")),
+                offers_chat_grant: p.get("grant").is_some_and(|g| !g.is_null()),
+            },
+        }),
+        PERMISSION_RESOLVED_EVENT => Some(TurnEvent::ApprovalClosed {
+            request_id: text(p, "request_id").unwrap_or_default(),
+        }),
+        AUTO_REVIEW_EVENT => Some(TurnEvent::AutoReviewDecided {
+            card: AutoReviewCard {
+                conversation_id: text(p, "conversation_id").unwrap_or_default(),
+                tool_call_id: text(p, "tool_call_id"),
+                decision_id: text(p, "decision_id"),
+                kind: text(p, "kind").unwrap_or_default(),
+                tool_name: text(p, "tool_name").unwrap_or_default(),
+                subject: text(p, "subject").unwrap_or_default(),
+                risk_level: text(p, "risk_level"),
+                user_authorization: text(p, "user_authorization"),
+                rationale: text(p, "rationale"),
+                duration_ms: p.get("duration_ms").and_then(Value::as_u64),
+                suggest_mode_switch: p
+                    .get("suggest_mode_switch")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            },
+        }),
+        _ => None,
+    }
 }
 
 /// Why a turn failed before producing output.
@@ -132,6 +293,22 @@ pub enum TurnEvent {
     Image {
         data_url: String,
     },
+    /// How `Auto` resolved for the turn's judge (before any tool call).
+    AutoModeResolved {
+        eligibility: AutoReviewEligibility,
+    },
+    /// A tool call waits for the user.
+    ApprovalRequested {
+        request: ApprovalRequest,
+    },
+    /// A prompt closed without an answer (the turn ended or it timed out).
+    ApprovalClosed {
+        request_id: String,
+    },
+    /// An auto-review card for a tool call.
+    AutoReviewDecided {
+        card: AutoReviewCard,
+    },
     Finished {
         content: String,
         reasoning: Option<String>,
@@ -172,9 +349,33 @@ fn failure(error: core::AgentError) -> TurnEvent {
     TurnEvent::Failed { kind, message }
 }
 
+fn auto_mode(resolution: AutoModeResolution) -> TurnEvent {
+    TurnEvent::AutoModeResolved {
+        eligibility: AutoReviewEligibility {
+            eligible: resolution.eligible,
+            cause: resolution.cause,
+            reason: resolution.reason,
+            judge: resolution.judge,
+        },
+    }
+}
+
+impl TurnEvent {
+    /// A session event for the host; `None` for gate events it does not use.
+    fn from_session(event: SessionEvent) -> Option<Self> {
+        Some(match event {
+            SessionEvent::AutoMode(resolution) => auto_mode(resolution),
+            SessionEvent::Gate(event) => return gate_event(event),
+            other => other.into(),
+        })
+    }
+}
+
 impl From<SessionEvent> for TurnEvent {
     fn from(event: SessionEvent) -> Self {
         match event {
+            SessionEvent::AutoMode(resolution) => auto_mode(resolution),
+            SessionEvent::Gate(_) => unreachable!("gate events map through from_session"),
             SessionEvent::Request(RequestEvent::Turn(event)) => match event {
                 CoreTurnEvent::TextDelta { text } => Self::TextDelta { text },
                 CoreTurnEvent::ReasoningDelta { text } => Self::ReasoningDelta { text },
@@ -236,7 +437,8 @@ impl From<TurnRequest> for CoreTurnRequest {
     }
 }
 
-/// A host's entry point for running turns.
+/// A host's entry point for running turns. Keep one for the app: it holds
+/// what outlives a turn (open prompts, chat grants, auto-review state).
 #[derive(uniffi::Object)]
 pub struct ChatShellSession {
     inner: CoreSession,
@@ -245,26 +447,87 @@ pub struct ChatShellSession {
 #[uniffi::export]
 impl ChatShellSession {
     #[uniffi::constructor]
-    pub fn new(platform_tools: Arc<dyn PlatformTools>) -> Arc<Self> {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            inner: CoreSession::new(
-                RUNTIME.handle().clone(),
-                Some(Arc::new(ForeignExecutor(platform_tools))),
-            ),
+            inner: CoreSession::new(RUNTIME.handle().clone()),
         })
     }
 
-    /// Start a turn; events arrive on `listener`. Returns immediately.
+    /// Start a turn; `platform_tools` runs the request's platform tools and
+    /// events arrive on `listener`. Returns immediately.
     pub fn start_turn(
         &self,
         request: TurnRequest,
+        platform_tools: Arc<dyn PlatformTools>,
         listener: Arc<dyn TurnListener>,
     ) -> Arc<TurnHandle> {
+        let permission = request.permission.clone().map(Into::into);
         let handle = self.inner.start_turn(
             request.into(),
-            Arc::new(move |event: SessionEvent| listener.on_event(event.into())),
+            permission,
+            Some(Arc::new(ForeignExecutor(platform_tools))),
+            Arc::new(move |event: SessionEvent| {
+                if let Some(event) = TurnEvent::from_session(event) {
+                    listener.on_event(event);
+                }
+            }),
         );
         Arc::new(TurnHandle { inner: handle })
+    }
+
+    /// Answer a prompt. `false` when it is unknown or already closed.
+    pub fn answer_approval(&self, request_id: String, choice: ApprovalChoice) -> bool {
+        let decision = match choice {
+            ApprovalChoice::AllowOnce => ApprovalDecision::AllowOnce,
+            ApprovalChoice::AllowInChat => ApprovalDecision::AllowSession,
+            ApprovalChoice::Deny => ApprovalDecision::Deny,
+        };
+        self.inner.gate().answer(
+            &request_id,
+            ApprovalAnswer {
+                decision,
+                remember: false,
+            },
+        )
+    }
+
+    /// Run a denied call anyway: its next identical call runs once without
+    /// a judgment. `false` when the denial is unknown or already used.
+    pub fn arm_run_anyway(&self, conversation_id: String, decision_id: String) -> bool {
+        self.inner
+            .gate()
+            .arm_override(&conversation_id, &decision_id)
+            .is_some()
+    }
+
+    /// Forget a deleted conversation's chat grants and auto-review state.
+    pub fn forget_conversation(&self, conversation_id: String) {
+        self.inner.gate().forget_conversation(&conversation_id);
+    }
+
+    /// How `Auto` resolves for `judge`: probed once per model for this
+    /// session (concurrent callers share the probe). `recheck` drops the
+    /// cached result first (the user changed models or the judge setting).
+    pub async fn auto_review_eligibility(
+        &self,
+        judge: AutoReviewJudge,
+        recheck: bool,
+    ) -> AutoReviewEligibility {
+        let judge: GenerationJudge = judge.into();
+        let gate = self.inner.gate().clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.inner.runtime().spawn(async move {
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let eligibility = gate.eligibility(&judge, recheck, &cancel).await;
+            let _ = tx.send(eligibility_record(&judge, &eligibility));
+        });
+        rx.await.unwrap_or_else(|_| AutoReviewEligibility {
+            eligible: false,
+            cause: Some("cancelled".to_string()),
+            reason: Some("The capability check stopped.".to_string()),
+            judge: String::new(),
+        })
     }
 }
 
@@ -414,7 +677,7 @@ mod tests {
                 chunk(serde_json::json!({}), Some("stop")),
             ]),
         ]);
-        let session = ChatShellSession::new(Arc::new(Upper));
+        let session = ChatShellSession::new();
         let listener = Arc::new(Collect(Mutex::new(Vec::new())));
         let handle = session.start_turn(
             TurnRequest {
@@ -446,7 +709,9 @@ mod tests {
                     .to_string(),
                 }],
                 max_turns: 8,
+                permission: None,
             },
+            Arc::new(Upper),
             listener.clone(),
         );
         wait_finished(&handle, &listener);
@@ -463,6 +728,10 @@ mod tests {
                 TurnEvent::ToolCallFinished { .. } => "finished-call",
                 TurnEvent::ToolCallCompleted { .. } => "completed",
                 TurnEvent::Image { .. } => "image",
+                TurnEvent::AutoModeResolved { .. } => "auto-mode",
+                TurnEvent::ApprovalRequested { .. } => "approval",
+                TurnEvent::ApprovalClosed { .. } => "approval-closed",
+                TurnEvent::AutoReviewDecided { .. } => "auto-review",
                 TurnEvent::Finished { .. } => "finished",
                 TurnEvent::Failed { .. } => "failed",
             })
@@ -495,7 +764,7 @@ mod tests {
 
     #[test]
     fn a_misconfigured_turn_fails_through_the_listener() {
-        let session = ChatShellSession::new(Arc::new(NoTools));
+        let session = ChatShellSession::new();
         let listener = Arc::new(Collect(Mutex::new(Vec::new())));
         let handle = session.start_turn(
             TurnRequest {
@@ -522,7 +791,9 @@ mod tests {
                 },
                 platform_tools: vec![],
                 max_turns: 8,
+                permission: None,
             },
+            Arc::new(NoTools),
             listener.clone(),
         );
         for _ in 0..200 {
@@ -540,5 +811,166 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Records the platform calls it runs and answers `ok`.
+    struct Recording(Mutex<Vec<String>>);
+    impl PlatformTools for Recording {
+        fn execute(&self, call: PlatformToolCall, completion: Arc<ToolCompletion>) {
+            self.0.lock().unwrap().push(call.name);
+            completion.succeed("ok".into());
+        }
+    }
+
+    /// Answers every prompt with `choice` through the session.
+    struct Answering {
+        session: Mutex<Option<Arc<ChatShellSession>>>,
+        choice: ApprovalChoice,
+        events: Mutex<Vec<TurnEvent>>,
+    }
+    impl TurnListener for Answering {
+        fn on_event(&self, event: TurnEvent) {
+            if let TurnEvent::ApprovalRequested { request } = &event {
+                let session = self.session.lock().unwrap().clone().unwrap();
+                let id = request.request_id.clone();
+                let choice = self.choice;
+                // Answer from another thread, as a UI would.
+                std::thread::spawn(move || assert!(session.answer_approval(id, choice)));
+            }
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    fn gated_turn(choice: ApprovalChoice) -> (Vec<TurnEvent>, Vec<String>, Vec<String>) {
+        let mcp_call = serde_json::json!({
+            "server": "docs", "tool": "update", "arguments": { "id": 1 }
+        })
+        .to_string();
+        let (url, server) = mock_chat_server(vec![
+            sse(&[
+                chunk(
+                    serde_json::json!({
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "index": 0, "id": "call_1", "type": "function",
+                            "function": { "name": "mcp_tool_use", "arguments": mcp_call }
+                        }]
+                    }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("tool_calls")),
+            ]),
+            sse(&[
+                chunk(
+                    serde_json::json!({ "role": "assistant", "content": "Done" }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("stop")),
+            ]),
+        ]);
+        let session = ChatShellSession::new();
+        let listener = Arc::new(Answering {
+            session: Mutex::new(Some(session.clone())),
+            choice,
+            events: Mutex::new(Vec::new()),
+        });
+        let tools = Arc::new(Recording(Mutex::new(Vec::new())));
+        let handle = session.start_turn(
+            TurnRequest {
+                provider: ProviderConfig {
+                    kind: ProviderKind::CustomOpenAi,
+                    api_key: Some("test-key".into()),
+                    base_url: Some(url),
+                    api_style: Some("chat_completions".into()),
+                },
+                model: "m".into(),
+                messages: vec![ChatMessage {
+                    role: MessageRole::User,
+                    content: "update doc 1".into(),
+                    reasoning_content: None,
+                    images: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                    tool_result_call_id: None,
+                }],
+                parameters: SamplingParameters {
+                    temperature: None,
+                    max_tokens: None,
+                    additional_params_json: None,
+                },
+                platform_tools: vec![ClientToolDefinition {
+                    name: "mcp_tool_use".into(),
+                    description: "Call an MCP tool".into(),
+                    parameters_json: serde_json::json!({ "type": "object" }).to_string(),
+                }],
+                max_turns: 8,
+                permission: Some(TurnPermission {
+                    conversation_id: "conv-gated".into(),
+                    mode: ApprovalMode::Ask,
+                    mcp_tool_hints: vec![],
+                    mcp_servers: vec!["docs".into()],
+                    judge: None,
+                    history: vec![],
+                }),
+            },
+            tools.clone(),
+            listener.clone(),
+        );
+        for _ in 0..1000 {
+            let done = listener
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::Finished { .. } | TurnEvent::Failed { .. }));
+            if handle.is_finished() && done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Break the session <-> listener cycle.
+        listener.session.lock().unwrap().take();
+        let requests = server.join().unwrap();
+        let events = listener.events.lock().unwrap().clone();
+        let ran = tools.0.lock().unwrap().clone();
+        (events, ran, requests)
+    }
+
+    #[test]
+    fn an_allowed_prompt_runs_the_platform_tool() {
+        let (events, ran, _) = gated_turn(ApprovalChoice::AllowOnce);
+        let request = events
+            .iter()
+            .find_map(|e| match e {
+                TurnEvent::ApprovalRequested { request } => Some(request.clone()),
+                _ => None,
+            })
+            .expect("prompted");
+        assert_eq!(request.conversation_id, "conv-gated");
+        assert_eq!(request.tool_name, "mcp_tool_use");
+        assert_eq!(request.tier, "write");
+        assert!(request.offers_chat_grant);
+        assert_eq!(ran, vec!["mcp_tool_use".to_string()]);
+        assert!(matches!(
+            events.last(),
+            Some(TurnEvent::Finished { content, .. }) if content == "Done"
+        ));
+    }
+
+    #[test]
+    fn a_denied_prompt_skips_the_tool_and_tells_the_model() {
+        let (events, ran, requests) = gated_turn(ApprovalChoice::Deny);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TurnEvent::ApprovalRequested { .. }))
+        );
+        assert!(ran.is_empty(), "the denied call never reaches the host");
+        assert!(
+            requests[1].contains("User denied this tool call"),
+            "{}",
+            requests[1]
+        );
+        assert!(matches!(events.last(), Some(TurnEvent::Finished { .. })));
     }
 }

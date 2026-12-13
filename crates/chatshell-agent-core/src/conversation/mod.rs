@@ -21,6 +21,7 @@
 //! on an answer rather than mid-task.
 
 pub mod limit;
+pub mod permission;
 pub mod platform;
 pub mod progress;
 pub mod request;

@@ -99,22 +99,29 @@ pub struct McpToolHintsEntry {
     pub trusted: bool,
 }
 
+/// Annotated tools keyed `server/tool`, as the gate reads them.
+pub(crate) fn hint_map(
+    hints: Vec<McpToolHintsEntry>,
+) -> std::collections::HashMap<String, McpToolHints> {
+    hints
+        .into_iter()
+        .filter(|h| h.read_only || h.destructive)
+        .map(|h| {
+            (
+                McpToolHints::key(&h.server, &h.tool),
+                McpToolHints {
+                    read_only: h.read_only,
+                    destructive: h.destructive,
+                    trusted: h.trusted,
+                },
+            )
+        })
+        .collect()
+}
+
 fn gate_context(hints: Vec<McpToolHintsEntry>) -> GateContext {
     GateContext {
-        mcp_tool_hints: hints
-            .into_iter()
-            .filter(|h| h.read_only || h.destructive)
-            .map(|h| {
-                (
-                    McpToolHints::key(&h.server, &h.tool),
-                    McpToolHints {
-                        read_only: h.read_only,
-                        destructive: h.destructive,
-                        trusted: h.trusted,
-                    },
-                )
-            })
-            .collect(),
+        mcp_tool_hints: hint_map(hints),
         ..GateContext::default()
     }
 }
@@ -234,7 +241,10 @@ async fn eligibility(judge: &GenerationJudge, cancel: &CancellationToken) -> Eli
         .await
 }
 
-fn eligibility_record(judge: &GenerationJudge, eligibility: &Eligibility) -> AutoReviewEligibility {
+pub(crate) fn eligibility_record(
+    judge: &GenerationJudge,
+    eligibility: &Eligibility,
+) -> AutoReviewEligibility {
     match eligibility {
         Eligibility::Eligible(_) => AutoReviewEligibility {
             eligible: true,

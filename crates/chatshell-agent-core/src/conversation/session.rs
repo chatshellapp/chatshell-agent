@@ -11,14 +11,20 @@ use std::panic::AssertUnwindSafe;
 use tokio_util::sync::CancellationToken;
 
 use super::TurnResult;
+use super::permission::{AutoModeResolution, GateEvent, SessionGate, TurnPermission};
 use super::platform::PlatformToolExecutor;
-use super::request::{RequestEvent, RequestObserver, TurnRequest, run_request};
+use super::request::{RequestEvent, RequestObserver, TurnRequest, run_request_gated};
 use crate::types::AgentError;
 
 /// Everything a session reports for one turn, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEvent {
     Request(RequestEvent),
+    /// How `auto` resolved for the turn's judge (gated `auto` turns only,
+    /// before any tool call).
+    AutoMode(AutoModeResolution),
+    /// A prompt, a closed prompt, or an auto-review card from the gate.
+    Gate(GateEvent),
     /// The turn settled (including cancelled and interrupted turns).
     Finished(TurnResult),
     /// The turn failed before producing output.
@@ -27,38 +33,73 @@ pub enum SessionEvent {
 
 pub type SessionObserver = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 
-/// Runs turns for one host.
+/// Runs turns for one host and keeps what outlives a turn: pending
+/// approvals, chat grants and the auto-review state.
 pub struct Session {
     runtime: tokio::runtime::Handle,
-    executor: Option<Arc<dyn PlatformToolExecutor>>,
+    gate: Arc<SessionGate>,
 }
 
 impl Session {
-    pub fn new(
-        runtime: tokio::runtime::Handle,
-        executor: Option<Arc<dyn PlatformToolExecutor>>,
-    ) -> Self {
-        Self { runtime, executor }
+    pub fn new(runtime: tokio::runtime::Handle) -> Self {
+        Self {
+            runtime,
+            gate: Arc::new(SessionGate::new()),
+        }
+    }
+
+    /// The session's gate state (answers, run-anyway, eligibility).
+    pub fn gate(&self) -> &Arc<SessionGate> {
+        &self.gate
+    }
+
+    /// The runtime turns run on.
+    pub fn runtime(&self) -> &tokio::runtime::Handle {
+        &self.runtime
     }
 
     /// Start a turn. Returns immediately; events arrive on `observer` from a
-    /// runtime thread.
-    pub fn start_turn(&self, request: TurnRequest, observer: SessionObserver) -> TurnHandle {
+    /// runtime thread. With `permission`, every tool call goes through the
+    /// approval gate first; `executor` runs the platform tools.
+    pub fn start_turn(
+        &self,
+        request: TurnRequest,
+        permission: Option<TurnPermission>,
+        executor: Option<Arc<dyn PlatformToolExecutor>>,
+        observer: SessionObserver,
+    ) -> TurnHandle {
         let cancellation = CancellationToken::new();
         let finished = Arc::new(AtomicBool::new(false));
         let handle = TurnHandle {
             cancellation: cancellation.clone(),
             finished: finished.clone(),
         };
-        let executor = self.executor.clone();
+        let session_gate = self.gate.clone();
         self.runtime.spawn(async move {
             let request_observer: RequestObserver = {
                 let observer = observer.clone();
                 Arc::new(move |event| observer(SessionEvent::Request(event)))
             };
+            let emit_gate: Arc<dyn Fn(GateEvent) + Send + Sync> = {
+                let observer = observer.clone();
+                Arc::new(move |event| observer(SessionEvent::Gate(event)))
+            };
+            let conversation_id = permission.as_ref().map(|p| p.conversation_id.clone());
             // A panic inside the turn must still end it with one terminal
             // event; otherwise the host waits forever.
-            let turn = run_request(request, executor, &cancellation, request_observer);
+            let turn = async {
+                let gate = match permission {
+                    Some(permission) => Some(
+                        session_gate
+                            .prepare(permission, &cancellation, emit_gate.clone(), |mode| {
+                                observer(SessionEvent::AutoMode(mode))
+                            })
+                            .await,
+                    ),
+                    None => None,
+                };
+                run_request_gated(request, executor, gate, &cancellation, request_observer).await
+            };
             let result = match AssertUnwindSafe(turn).catch_unwind().await {
                 Ok(result) => result,
                 Err(panic) => {
@@ -67,6 +108,9 @@ impl Session {
                     Err(AgentError::Provider(format!("internal error: {message}")))
                 }
             };
+            if let Some(conversation_id) = conversation_id {
+                session_gate.finish(&conversation_id, &|event| emit_gate(event));
+            }
             finished.store(true, Ordering::SeqCst);
             observer(match result {
                 Ok(result) => SessionEvent::Finished(result),
@@ -123,7 +167,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_turn_ends_with_one_terminal_event() {
-        let session = Session::new(tokio::runtime::Handle::current(), None);
+        let session = Session::new(tokio::runtime::Handle::current());
         let events: Arc<Mutex<Vec<SessionEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let done_tx = Mutex::new(Some(done_tx));
@@ -151,6 +195,8 @@ mod tests {
                 max_turns: 8,
                 stream_errors: crate::conversation::StreamErrors::Log,
             },
+            None,
+            None,
             Arc::new(move |event| {
                 let terminal = matches!(event, SessionEvent::Finished(_) | SessionEvent::Failed(_));
                 recorded.lock().unwrap().push(event);

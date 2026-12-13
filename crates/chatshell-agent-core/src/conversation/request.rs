@@ -16,6 +16,7 @@ use super::platform::{CurrentToolCall, PlatformToolExecutor, platform_tools};
 use super::progress::{ToolProgressEvent, ToolProgressHook};
 use super::{StreamErrors, TurnEvent, TurnOptions, TurnResult, run_turn};
 use crate::agent::{AgentExtras, build_messages, create_agent};
+use crate::gate::PermissionGate;
 use crate::types::{
     AgentError, AgentRequest, ChatMessage, ClientToolDefinition, ProviderConfig, SamplingParameters,
 };
@@ -121,6 +122,17 @@ pub async fn run_request(
     cancellation: &CancellationToken,
     observer: RequestObserver,
 ) -> Result<TurnResult, AgentError> {
+    run_request_gated(request, executor, None, cancellation, observer).await
+}
+
+/// [`run_request`] with every tool call going through `gate` first.
+pub async fn run_request_gated(
+    request: TurnRequest,
+    executor: Option<Arc<dyn PlatformToolExecutor>>,
+    gate: Option<Arc<PermissionGate>>,
+    cancellation: &CancellationToken,
+    observer: RequestObserver,
+) -> Result<TurnResult, AgentError> {
     let (prompt, history, system_prompt) = build_messages(&request.messages)?;
     let (hook, tools) = turn_tooling(request.platform_tools, executor, observer.clone());
     let agent_request = AgentRequest {
@@ -135,6 +147,7 @@ pub async fn run_request(
         AgentExtras {
             tools,
             progress: Some(hook),
+            gate,
         },
     )?
     .agent;

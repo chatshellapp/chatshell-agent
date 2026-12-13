@@ -72,6 +72,8 @@ pub(crate) struct AgentExtras {
     pub tools: Vec<rig::tool::DynamicTool>,
     /// Per-tool progress reporting.
     pub progress: Option<crate::conversation::progress::ToolProgressHook>,
+    /// Approval gate; intercepts every tool call before it runs.
+    pub gate: Option<std::sync::Arc<crate::gate::PermissionGate>>,
 }
 
 pub(crate) fn create_agent(
@@ -247,6 +249,11 @@ fn build_agent(
         let value = serde_json::from_str(json)
             .map_err(|error| AgentError::InvalidProvider(error.to_string()))?;
         builder = builder.additional_params(value);
+    }
+    // The gate's hook goes first, as on desktop: a skipped call never
+    // reports progress as running.
+    if let Some(gate) = extras.gate {
+        builder = builder.add_hook(crate::gate::PermissionHook::new(gate));
     }
     if let Some(progress) = extras.progress {
         builder = builder.add_hook(progress);
