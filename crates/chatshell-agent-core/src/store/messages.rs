@@ -504,12 +504,12 @@ impl Database {
         Ok(())
     }
 
-    /// Move a message's timestamps to now: a host that writes the reply's
+    /// Move a message's timestamps to `at` (now when `None`): a host that writes the reply's
     /// row when its run starts restamps it when the run ends, so its
     /// `created_at` minus the user message's is the run time, as for rows
     /// desktop writes at the end.
-    pub async fn restamp_message(&self, id: &str) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
+    pub async fn restamp_message(&self, id: &str, at: Option<&str>) -> Result<()> {
+        let now = at.map_or_else(|| Utc::now().to_rfc3339(), str::to_string);
         sqlx::query(
             "UPDATE messages SET created_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
         )

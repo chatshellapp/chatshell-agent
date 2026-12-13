@@ -507,12 +507,13 @@ impl ChatShellStore {
         Ok(())
     }
 
-    /// Move a reply's timestamps to now (its run ended).
-    pub fn restamp_message(&self, id: String) -> Result<(), StoreError> {
+    /// Move a reply's timestamps to `at` (an RFC 3339 time; now when absent):
+    /// its run ended.
+    pub fn restamp_message(&self, id: String, at: Option<String>) -> Result<(), StoreError> {
         let db = self.db.clone();
         let target = id.clone();
         let conversation_id = blocking(async move {
-            db.restamp_message(&target).await?;
+            db.restamp_message(&target, at.as_deref()).await?;
             Ok(db
                 .get_message(&target)
                 .await?
