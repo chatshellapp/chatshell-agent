@@ -133,6 +133,7 @@ impl Session {
             };
             let emit_gate: Arc<dyn Fn(GateEvent) + Send + Sync> = {
                 let observer = observer.clone();
+                let row_ids = row_ids.clone();
                 Arc::new(move |event| {
                     let event = match &row_ids {
                         Some(ids) => ids.map_gate(event),
@@ -148,9 +149,13 @@ impl Session {
                 let gate = match permission {
                     Some(permission) => Some(
                         session_gate
-                            .prepare(permission, &cancellation, emit_gate.clone(), |mode| {
-                                observer(SessionEvent::AutoMode(mode))
-                            })
+                            .prepare_recorded(
+                                permission,
+                                &cancellation,
+                                emit_gate.clone(),
+                                |mode| observer(SessionEvent::AutoMode(mode)),
+                                row_ids.clone(),
+                            )
                             .await,
                     ),
                     None => None,

@@ -138,6 +138,20 @@ impl SessionGate {
         emit: Arc<dyn Fn(GateEvent) + Send + Sync>,
         on_auto_mode: impl FnOnce(AutoModeResolution),
     ) -> Arc<PermissionGate> {
+        self.prepare_recorded(permission, cancel, emit, on_auto_mode, None)
+            .await
+    }
+
+    /// [`SessionGate::prepare`] for a recorded turn: calls are gated under
+    /// their row ids (`call_ids`).
+    pub async fn prepare_recorded(
+        &self,
+        permission: TurnPermission,
+        cancel: &CancellationToken,
+        emit: Arc<dyn Fn(GateEvent) + Send + Sync>,
+        on_auto_mode: impl FnOnce(AutoModeResolution),
+        call_ids: Option<crate::conversation::recorder::RowIds>,
+    ) -> Arc<PermissionGate> {
         let mut judge_session = None;
         let mut mode = permission.mode;
         if mode == PermissionMode::Auto {
@@ -208,6 +222,7 @@ impl SessionGate {
                 judge: judge_session,
                 mcp_tool_hints: Arc::new(RwLock::new(permission.mcp_tool_hints)),
                 review: self.review.clone(),
+                call_ids,
                 ..GateEnvironment::default()
             },
         )

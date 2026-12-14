@@ -726,6 +726,7 @@ fn jailed_ask_fixture_with(
             dialect: Default::default(),
             persistent: None,
             review: Default::default(),
+            call_ids: None,
         },
     );
     Fixture {
@@ -949,6 +950,7 @@ fn judged_fixture_with(
             dialect: Default::default(),
             persistent: None,
             review: Default::default(),
+            call_ids: None,
         },
     );
     JudgedFixture {
@@ -1634,4 +1636,31 @@ async fn calls_that_need_no_review_start_none() {
         .prefetch_reviews(&[("read".to_string(), json!({ "path": "/tmp/x" }))]);
     assert!(f.session.prefetched.lock().unwrap().is_empty());
     assert_eq!(f.judge.calls(), 0);
+}
+
+#[tokio::test]
+async fn a_recorded_turn_gates_calls_under_their_row_ids() {
+    let (emitter, _captured) = test_emitter();
+    let ids = crate::conversation::recorder::RowIds::default();
+    let gate = PermissionGate::with_environment(
+        "conv-1".to_string(),
+        PermissionMode::Yolo,
+        Arc::new(Mutex::new(HashMap::new())),
+        ApprovalRegistry::new(),
+        emitter,
+        GateEnvironment {
+            call_ids: Some(ids.clone()),
+            ..GateEnvironment::default()
+        },
+    );
+
+    let outcome = gate
+        .check_call(Some("call_1"), "web_search", &json!({"query": "x"}))
+        .await;
+
+    assert_eq!(outcome, CheckOutcome::Allow);
+    // The call was decided (and would be logged and carded) under its row id.
+    let row_id = ids.get("call_1").expect("the call got a row id");
+    assert_ne!(row_id, "call_1");
+    assert_eq!(uuid::Uuid::parse_str(&row_id).unwrap().get_version_num(), 7);
 }

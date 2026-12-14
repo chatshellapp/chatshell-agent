@@ -213,6 +213,13 @@ impl TurnRecorder {
         &self.message_id
     }
 
+    /// Use `ids` for the tool calls' row ids (a host that built the turn's
+    /// gate and events with them first).
+    pub fn with_row_ids(mut self, ids: RowIds) -> Self {
+        self.row_ids = ids;
+        self
+    }
+
     /// The tool calls' row ids, shared with whoever reports the turn.
     pub fn row_ids(&self) -> RowIds {
         self.row_ids.clone()

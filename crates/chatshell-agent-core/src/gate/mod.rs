@@ -310,6 +310,9 @@ pub struct GateEnvironment {
     pub persistent: Option<PersistentGrantStore>,
     /// The session's auto-review state (eligibility, denials, run-anyway).
     pub review: Arc<ReviewState>,
+    /// Row ids for the turn's tool calls when the turn is recorded: the
+    /// gate logs, emits and judges each call under the id it is saved as.
+    pub call_ids: Option<crate::conversation::recorder::RowIds>,
 }
 
 /// Shared, late-filled MCP tool hints for one turn.
@@ -602,6 +605,11 @@ impl PermissionGate {
         tool_name: &str,
         args: &Value,
     ) -> CheckOutcome {
+        let row_id = match (&self.environment.call_ids, tool_call_id) {
+            (Some(ids), Some(id)) => Some(ids.assign(id)),
+            _ => None,
+        };
+        let tool_call_id = row_id.as_deref().or(tool_call_id);
         let (outcome, source) = self.decide(tool_call_id, tool_name, args).await;
         tracing::info!("{}", decision_line(tool_name, args, &outcome, &source));
         outcome
