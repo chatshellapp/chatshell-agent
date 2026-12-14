@@ -9,6 +9,8 @@ tls-native = ["reqwest/native-tls", "rig/native-tls"]
 rustls = ["reqwest/rustls", "rig/rustls"]
 # TypeScript bindings of the store models (desktop's frontend).
 ts = ["dep:ts-rs"]
+# In-process MCP servers for other crates' tests.
+test-support = ["rmcp/server", "rmcp/transport-async-rw"]
 
 [dependencies]
 async-trait = "0.1"

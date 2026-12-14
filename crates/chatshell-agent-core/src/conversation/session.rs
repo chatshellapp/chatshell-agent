@@ -12,6 +12,7 @@ use std::panic::AssertUnwindSafe;
 use tokio_util::sync::CancellationToken;
 
 use super::TurnResult;
+use super::mcp::{McpTurnEvent, TurnMcp};
 use super::permission::{AutoModeResolution, GateEvent, SessionGate, TurnPermission};
 use super::platform::PlatformToolExecutor;
 use super::recorder::{RecordedReply, TurnRecorder};
@@ -19,9 +20,11 @@ use super::request::{RequestEvent, RequestObserver, TurnRequest, run_request_gat
 use crate::types::AgentError;
 
 /// Everything a session reports for one turn, in order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
     Request(RequestEvent),
+    /// The turn's MCP servers connected, failed or reported progress.
+    Mcp(McpTurnEvent),
     /// How `auto` resolved for the turn's judge (gated `auto` turns only,
     /// before any tool call).
     AutoMode(AutoModeResolution),
@@ -73,17 +76,20 @@ impl Session {
         executor: Option<Arc<dyn PlatformToolExecutor>>,
         observer: SessionObserver,
     ) -> TurnHandle {
-        self.start_recorded_turn(request, permission, executor, None, observer)
+        self.start_recorded_turn(request, permission, executor, None, None, observer)
     }
 
     /// [`Session::start_turn`], saving the reply through `recorder` while
-    /// the turn runs. The terminal event is sent once the reply is saved.
+    /// the turn runs (the terminal event is sent once the reply is saved),
+    /// with `mcp`'s servers connected for the turn and their tools offered
+    /// beside the platform tools.
     pub fn start_recorded_turn(
         &self,
         request: TurnRequest,
         permission: Option<TurnPermission>,
         executor: Option<Arc<dyn PlatformToolExecutor>>,
         recorder: Option<TurnRecorder>,
+        mcp: Option<TurnMcp>,
         observer: SessionObserver,
     ) -> TurnHandle {
         let cancellation = CancellationToken::new();
@@ -146,6 +152,23 @@ impl Session {
             // A panic inside the turn must still end it with one terminal
             // event; otherwise the host waits forever.
             let turn = async {
+                // MCP first: its tools' annotations feed the gate.
+                let mut permission = permission;
+                let mut core_tools = Vec::new();
+                if let Some(mcp) = &mcp {
+                    let emit: Arc<dyn Fn(McpTurnEvent) + Send + Sync> = {
+                        let observer = observer.clone();
+                        Arc::new(move |event| observer(SessionEvent::Mcp(event)))
+                    };
+                    let prepared = super::mcp::prepare(mcp, emit).await;
+                    if let Some(permission) = permission.as_mut() {
+                        permission.mcp_tool_hints.extend(prepared.hints);
+                        if permission.mcp_servers.is_empty() {
+                            permission.mcp_servers = prepared.server_names;
+                        }
+                    }
+                    core_tools = prepared.tools;
+                }
                 let gate = match permission {
                     Some(permission) => Some(
                         session_gate
@@ -160,7 +183,15 @@ impl Session {
                     ),
                     None => None,
                 };
-                run_request_gated(request, executor, gate, &cancellation, request_observer).await
+                run_request_gated(
+                    request,
+                    executor,
+                    gate,
+                    core_tools,
+                    &cancellation,
+                    request_observer,
+                )
+                .await
             };
             let result = match AssertUnwindSafe(turn).catch_unwind().await {
                 Ok(result) => result,
@@ -346,6 +377,7 @@ mod tests {
             None,
             None,
             Some(TurnRecorder::new(db.clone(), reply.id.clone())),
+            None,
             Arc::new(move |event| {
                 let terminal = matches!(event, SessionEvent::Finished(_) | SessionEvent::Failed(_));
                 recorded.lock().unwrap().push(event);

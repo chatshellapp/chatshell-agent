@@ -52,7 +52,7 @@ pub use listing::{
 pub use manager::{
     ConnectFailure, ConnectMultipleResult, McpConnectionManager, McpServerConnection,
     McpTokenCipher, McpTokenStore, McpToolsChanged, McpToolsChangedHook, StoreKeysCipher,
-    TokenUpdate, sync_tool_definitions,
+    StoreTokenStore, TokenUpdate, sync_tool_definitions,
 };
 pub use prompt::{
     MAX_PROMPT_CHARS, McpPromptArgument, McpPromptInfo, get_prompt_text, list_all_prompts_bounded,

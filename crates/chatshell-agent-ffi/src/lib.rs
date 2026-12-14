@@ -6,6 +6,7 @@ mod conversions;
 mod documents;
 mod language_detect;
 mod mcp;
+mod mcp_manager;
 mod mcp_oauth;
 mod providers;
 mod session;

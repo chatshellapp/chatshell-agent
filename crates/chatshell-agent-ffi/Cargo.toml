@@ -39,4 +39,6 @@ jni = "0.22"
 rustls-platform-verifier = "0.7"
 
 [dev-dependencies]
+chatshell-agent-core = { path = "../chatshell-agent-core", default-features = false, features = ["test-support"] }
+rmcp = { workspace = true, features = ["server", "transport-async-rw"] }
 tempfile = "3"

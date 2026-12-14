@@ -268,6 +268,13 @@ pub struct ChatShellStore {
     hub: Arc<Hub>,
 }
 
+impl ChatShellStore {
+    /// The store's database (shared connections).
+    pub(crate) fn db(&self) -> Database {
+        self.db.clone()
+    }
+}
+
 /// Open the store on the app's database file. `attached`: another SQLite
 /// library (Room, GRDB) still owns the file's schema version, so the store
 /// leaves it alone (ADR 12 step 3a). Blocks while the file opens.

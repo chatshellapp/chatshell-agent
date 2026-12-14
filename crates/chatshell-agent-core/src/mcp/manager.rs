@@ -81,6 +81,59 @@ pub trait McpTokenStore: Send + Sync {
 }
 
 /// The decrypted OAuth token JSON stored in `tools.auth_token`.
+/// [`McpTokenStore`] over the store's `tools` table: refreshed grants are
+/// written with the same columns and config JSON shape a sign-in uses, so
+/// they sync to other devices like a fresh sign-in.
+pub struct StoreTokenStore {
+    db: crate::store::Database,
+}
+
+impl StoreTokenStore {
+    pub fn new(db: crate::store::Database) -> Self {
+        Self { db }
+    }
+}
+
+#[async_trait::async_trait]
+impl McpTokenStore for StoreTokenStore {
+    async fn load(&self, server_id: &str) -> Result<Tool> {
+        self.db.get_tool(server_id).await
+    }
+
+    async fn save_grant(
+        &self,
+        server_id: &str,
+        token: TokenUpdate,
+        metadata: OAuthMetadata,
+    ) -> Result<Tool> {
+        match token {
+            TokenUpdate::Keep => {}
+            TokenUpdate::Set(sealed) => {
+                self.db
+                    .set_tool_auth_token(server_id, Some(&sealed))
+                    .await?
+            }
+            TokenUpdate::Clear => self.db.set_tool_auth_token(server_id, None).await?,
+        }
+        let tool = self.db.get_tool(server_id).await?;
+        let mut config = tool.parse_mcp_config().unwrap_or_else(McpConfig::http);
+        config.oauth_metadata = Some(metadata);
+        self.db
+            .update_tool(
+                server_id,
+                crate::store::models::CreateToolRequest {
+                    name: tool.name.clone(),
+                    r#type: tool.r#type.clone(),
+                    endpoint: tool.endpoint.clone(),
+                    config: Some(config.to_json()?),
+                    description: tool.description.clone(),
+                    is_enabled: Some(tool.is_enabled),
+                },
+            )
+            .await
+    }
+}
+
 struct StoredGrant {
     access_token: String,
     refresh_token: Option<String>,
@@ -1147,6 +1200,45 @@ impl McpConnectionManager {
 }
 
 /// Split per-server connection results into connections and failures.
+#[cfg(any(test, feature = "test-support"))]
+impl McpConnectionManager {
+    /// Serve `tool` from the in-process `server` (tests): the connection is
+    /// cached as fresh with the server's tools listed.
+    pub async fn connect_in_process<S>(&self, tool: &Tool, server: S) -> Result<()>
+    where
+        S: rmcp::ServerHandler + 'static,
+    {
+        use rmcp::ServiceExt;
+        let (server_io, client_io) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            if let Ok(running) = server.serve(server_io).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let running = ChatShellClientHandler::new(&tool.name, None)
+            .serve(client_io)
+            .await
+            .context("in-process MCP server")?;
+        let peer = running.peer().clone();
+        let mcp_tools = list_all_tools_bounded(&peer, &tool.name).await?;
+        let connection = McpServerConnection {
+            tool: tool.clone(),
+            mcp_tools,
+            client: peer,
+            call_options: McpCallOptions::default(),
+            resources: Vec::new(),
+            resource_templates: Vec::new(),
+            validated_at: std::time::Instant::now(),
+            _running_service: Arc::new(running),
+        };
+        self.connections
+            .write()
+            .await
+            .insert(tool.id.clone(), connection);
+        Ok(())
+    }
+}
+
 fn collect_connect_results(
     tools: &[Tool],
     results: Vec<Result<McpServerConnection>>,

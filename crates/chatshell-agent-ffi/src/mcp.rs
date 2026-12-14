@@ -116,6 +116,13 @@ impl chatshell_agent_core::mcp::McpElicitationPrompter for ForeignElicitation {
     }
 }
 
+/// `handler` as core's elicitation prompter.
+pub(crate) fn elicitation_prompter(
+    handler: Arc<dyn McpElicitationHandler>,
+) -> Arc<dyn chatshell_agent_core::mcp::McpElicitationPrompter> {
+    Arc::new(ForeignElicitation(handler))
+}
+
 /// Connect to an MCP server via HTTP. Returns a handle that can list tools
 /// and call them. Dropping the handle disconnects. With `elicitation`, the
 /// server may ask the user for input during calls (the capability is

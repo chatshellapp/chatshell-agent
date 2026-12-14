@@ -105,6 +105,10 @@ pub struct TurnRequest {
     pub max_turns: u32,
     /// How tool calls are gated; `None` runs every call (tool-free turns).
     pub permission: Option<TurnPermission>,
+    /// MCP servers (tool ids) the turn connects through the `McpManager`
+    /// passed to `start_turn`; core offers their tools.
+    #[uniffi(default)]
+    pub mcp_server_ids: Vec<String>,
 }
 
 /// A conversation's tool-approval mode (desktop `PermissionMode`).
@@ -337,6 +341,37 @@ pub enum TurnEvent {
         discarded: bool,
         tokens: Option<i64>,
     },
+    /// MCP servers the turn could not use, before the model runs:
+    /// rejected credentials (the user signs in again) and other failures.
+    McpServersUnavailable {
+        needs_auth: Vec<McpServerRef>,
+        unreachable: Vec<String>,
+    },
+    /// MCP servers that connected for the turn (their ids).
+    McpServersConnected {
+        server_ids: Vec<String>,
+    },
+    /// A server rejected the credentials during a call; its connection is
+    /// dropped and the user signs in again.
+    McpAuthFailed {
+        server_id: String,
+        server_name: String,
+    },
+    /// A server reported progress on a call.
+    McpProgress {
+        server: String,
+        tool: String,
+        progress: f64,
+        total: Option<f64>,
+        message: Option<String>,
+    },
+}
+
+/// An MCP server by id and name.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct McpServerRef {
+    pub id: String,
+    pub name: String,
 }
 
 /// Receives a turn's events on a runtime thread; hop to the UI thread as
@@ -485,7 +520,45 @@ impl From<SessionEvent> for TurnEvent {
                 discarded: recorded.discarded,
                 tokens: recorded.tokens,
             },
+            SessionEvent::Mcp(event) => mcp_event(event),
         }
+    }
+}
+
+fn mcp_event(event: chatshell_agent_core::conversation::mcp::McpTurnEvent) -> TurnEvent {
+    use chatshell_agent_core::conversation::mcp::McpTurnEvent;
+    match event {
+        McpTurnEvent::Unavailable {
+            needs_auth,
+            unreachable,
+        } => TurnEvent::McpServersUnavailable {
+            needs_auth: needs_auth
+                .into_iter()
+                .map(|(id, name)| McpServerRef { id, name })
+                .collect(),
+            unreachable,
+        },
+        McpTurnEvent::Connected { server_ids } => TurnEvent::McpServersConnected { server_ids },
+        McpTurnEvent::AuthFailed {
+            server_id,
+            server_name,
+        } => TurnEvent::McpAuthFailed {
+            server_id,
+            server_name,
+        },
+        McpTurnEvent::Progress {
+            server,
+            tool,
+            progress,
+            total,
+            message,
+        } => TurnEvent::McpProgress {
+            server,
+            tool,
+            progress,
+            total,
+            message,
+        },
     }
 }
 
@@ -528,7 +601,8 @@ impl ChatShellSession {
         })
     }
 
-    /// Start a turn; `platform_tools` runs the request's platform tools and
+    /// Start a turn; `platform_tools` runs the request's platform tools,
+    /// `mcp` connects the request's MCP servers (core runs their tools), and
     /// events arrive on `listener`. With `reply`, the turn saves its reply
     /// as it runs and reports `ReplyRecorded` before its terminal event.
     /// Returns immediately.
@@ -536,16 +610,24 @@ impl ChatShellSession {
         &self,
         request: TurnRequest,
         platform_tools: Arc<dyn PlatformTools>,
+        mcp: Option<Arc<crate::mcp_manager::McpManager>>,
         reply: Option<Arc<crate::store::ReplyRecording>>,
         listener: Arc<dyn TurnListener>,
     ) -> Arc<TurnHandle> {
         let permission = request.permission.clone().map(Into::into);
         let recorder = reply.as_ref().and_then(|reply| reply.take());
+        let turn_mcp = match &mcp {
+            Some(manager) if !request.mcp_server_ids.is_empty() => {
+                Some(manager.turn_mcp(request.mcp_server_ids.clone()))
+            }
+            _ => None,
+        };
         let handle = self.inner.start_recorded_turn(
             request.into(),
             permission,
             Some(Arc::new(ForeignExecutor(platform_tools))),
             recorder,
+            turn_mcp,
             Arc::new(move |event: SessionEvent| {
                 if let Some(reply) = &reply {
                     match &event {
@@ -807,8 +889,10 @@ mod tests {
                 }],
                 max_turns: 8,
                 permission: None,
+                mcp_server_ids: vec![],
             },
             Arc::new(Upper),
+            None,
             None,
             listener.clone(),
         );
@@ -833,6 +917,10 @@ mod tests {
                 TurnEvent::Finished { .. } => "finished",
                 TurnEvent::Failed { .. } => "failed",
                 TurnEvent::ReplyRecorded { .. } => "recorded",
+                TurnEvent::McpServersUnavailable { .. } => "mcp-unavailable",
+                TurnEvent::McpServersConnected { .. } => "mcp-connected",
+                TurnEvent::McpAuthFailed { .. } => "mcp-auth-failed",
+                TurnEvent::McpProgress { .. } => "mcp-progress",
             })
             .collect();
         assert_eq!(
@@ -949,8 +1037,10 @@ mod tests {
                 }],
                 max_turns: 8,
                 permission: None,
+                mcp_server_ids: vec![],
             },
             Arc::new(Upper),
+            None,
             Some(store.record_reply(reply.id.clone())),
             listener.clone(),
         );
@@ -1032,8 +1122,10 @@ mod tests {
                 platform_tools: vec![],
                 max_turns: 8,
                 permission: None,
+                mcp_server_ids: vec![],
             },
             Arc::new(NoTools),
+            None,
             None,
             listener.clone(),
         );
@@ -1153,8 +1245,10 @@ mod tests {
                     judge: None,
                     history: vec![],
                 }),
+                mcp_server_ids: vec![],
             },
             tools.clone(),
+            None,
             None,
             listener.clone(),
         );
@@ -1217,5 +1311,222 @@ mod tests {
             requests[1]
         );
         assert!(matches!(events.last(), Some(TurnEvent::Finished { .. })));
+    }
+    // ---- MCP through the session's manager ----
+
+    /// An in-process MCP server with one tool, `update`, that records its calls.
+    #[derive(Clone, Default)]
+    struct DocsServer {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl rmcp::ServerHandler for DocsServer {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            rmcp::model::ServerConfig::new(
+                rmcp::model::ServerCapabilities::builder()
+                    .enable_tools()
+                    .build(),
+            )
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<rmcp::model::PaginatedRequestParams>,
+            _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+            let schema = serde_json::json!({
+                "type": "object",
+                "properties": { "id": { "type": "integer" } }
+            });
+            let tool = rmcp::model::Tool::new(
+                "update".to_string(),
+                "Update a document".to_string(),
+                Arc::new(schema.as_object().unwrap().clone()),
+            );
+            Ok(rmcp::model::ListToolsResult {
+                tools: vec![tool],
+                ..Default::default()
+            })
+        }
+
+        async fn call_tool(
+            &self,
+            request: rmcp::model::CallToolRequestParams,
+            _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+            self.calls.lock().unwrap().push(request.name.to_string());
+            Ok(rmcp::model::CallToolResponse::Complete(
+                rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+                    "document 1 updated",
+                )]),
+            ))
+        }
+    }
+
+    struct PlainSealer;
+    impl crate::mcp_manager::McpTokenSealer for PlainSealer {
+        fn seal(&self, plaintext: String) -> Result<String, crate::mcp_manager::McpSealError> {
+            Ok(plaintext)
+        }
+        fn open(&self, sealed: String) -> Result<String, crate::mcp_manager::McpSealError> {
+            Ok(sealed)
+        }
+    }
+
+    #[derive(Default)]
+    struct Events(Mutex<Vec<TurnEvent>>);
+    impl TurnListener for Events {
+        fn on_event(&self, event: TurnEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    #[test]
+    fn core_runs_the_turns_mcp_tools_through_the_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::open_chat_shell_store(
+            dir.path().join("app.db").to_str().unwrap().to_string(),
+            false,
+        )
+        .unwrap();
+        let now = "2026-01-01T00:00:00Z".to_string();
+        store
+            .put_mcp_tool(crate::store::StoredTool {
+                id: "srv-docs".into(),
+                name: "docs".into(),
+                tool_type: "mcp".into(),
+                endpoint: Some("http://127.0.0.1:9/mcp".into()),
+                config: Some(r#"{"transport":"http"}"#.into()),
+                description: None,
+                is_enabled: Some(true),
+                auth_token: None,
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+        let manager = crate::mcp_manager::McpManager::new(
+            store.clone(),
+            Arc::new(PlainSealer),
+            None,
+            dir.path().join("mcp-tools").to_string_lossy().into_owned(),
+        );
+        let docs = DocsServer::default();
+        {
+            let inner = manager.inner.clone();
+            let db = manager.db.clone();
+            let docs = docs.clone();
+            crate::RUNTIME.block_on(async move {
+                let row = db.get_tool("srv-docs").await.unwrap();
+                inner.connect_in_process(&row, docs).await.unwrap();
+            });
+        }
+
+        let mcp_call = serde_json::json!({
+            "server": "docs", "tool": "update", "arguments": { "id": 1 }
+        })
+        .to_string();
+        let (url, server) = mock_chat_server(vec![
+            sse(&[
+                chunk(
+                    serde_json::json!({
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "index": 0, "id": "call_1", "type": "function",
+                            "function": { "name": "mcp_tool_use", "arguments": mcp_call }
+                        }]
+                    }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("tool_calls")),
+            ]),
+            sse(&[
+                chunk(
+                    serde_json::json!({ "role": "assistant", "content": "Done" }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("stop")),
+            ]),
+        ]);
+        let session = ChatShellSession::new();
+        let listener = Arc::new(Events::default());
+        let handle = session.start_turn(
+            TurnRequest {
+                provider: ProviderConfig {
+                    kind: ProviderKind::CustomOpenAi,
+                    api_key: Some("test-key".into()),
+                    base_url: Some(url),
+                    api_style: Some("chat_completions".into()),
+                },
+                model: "m".into(),
+                messages: vec![ChatMessage {
+                    role: MessageRole::User,
+                    content: "update doc 1".into(),
+                    reasoning_content: None,
+                    images: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                    tool_result_call_id: None,
+                }],
+                parameters: SamplingParameters {
+                    temperature: None,
+                    max_tokens: None,
+                    additional_params_json: None,
+                },
+                platform_tools: vec![],
+                max_turns: 8,
+                permission: Some(TurnPermission {
+                    conversation_id: "conv-mcp".into(),
+                    mode: ApprovalMode::Yolo,
+                    mcp_tool_hints: vec![],
+                    mcp_servers: vec![],
+                    judge: None,
+                    history: vec![],
+                }),
+                mcp_server_ids: vec!["srv-docs".into()],
+            },
+            Arc::new(Recording(Mutex::new(Vec::new()))),
+            Some(manager),
+            None,
+            listener.clone(),
+        );
+        for _ in 0..1000 {
+            let done = listener
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::Finished { .. } | TurnEvent::Failed { .. }));
+            if handle.is_finished() && done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let requests = server.join().unwrap();
+        let events = listener.0.lock().unwrap().clone();
+
+        assert_eq!(*docs.calls.lock().unwrap(), vec!["update".to_string()]);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                TurnEvent::McpServersConnected { server_ids } if server_ids == &vec!["srv-docs".to_string()]
+            )),
+            "{events:?}"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolCallCompleted { output, .. } if output.contains("document 1 updated")
+        )));
+        assert!(
+            requests[0].contains("mcp_schema"),
+            "the catalog tool is offered"
+        );
+        assert!(
+            requests[1].contains("document 1 updated"),
+            "the result reaches the model"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(TurnEvent::Finished { content, .. }) if content == "Done"
+        ));
     }
 }

@@ -15,6 +15,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use rig::agent::tool::{IntoToolOutput, Tool as RigTool};
+use rig::tool::{DynamicTool, ToolExecutionError};
 use rmcp::model::{Resource, ResourceTemplate, Tool as RmcpTool};
 use tokio::sync::RwLock;
 
@@ -231,6 +233,50 @@ pub fn mcp_turn_tools(
         out.tool_use = Some(McpToolUseTool::new(Arc::new(RwLock::new(client_map))));
     }
     out
+}
+
+impl McpTurnTools {
+    /// The tools as rig dynamic tools, for a turn built from a request.
+    pub fn into_dynamic(self) -> Vec<DynamicTool> {
+        let mut tools = Vec::new();
+        if let Some(schema) = self.schema {
+            tools.push(dynamic_tool(schema));
+        }
+        if let Some(resource_read) = self.resource_read {
+            tools.push(dynamic_tool(resource_read));
+        }
+        if let Some(tool_use) = self.tool_use {
+            tools.push(dynamic_tool(tool_use));
+        }
+        tools
+    }
+}
+
+/// A rig tool as a dynamic tool: same name, description, schema and call.
+pub fn dynamic_tool<T>(tool: T) -> DynamicTool
+where
+    T: RigTool + Clone + 'static,
+{
+    let description = tool.description();
+    let parameters = tool.parameters();
+    DynamicTool::new(
+        T::NAME,
+        description,
+        parameters,
+        move |context, arguments| {
+            let tool = tool.clone();
+            Box::pin(async move {
+                let args: T::Args = serde_json::from_value(arguments).map_err(|e| {
+                    ToolExecutionError::other(format!("invalid arguments for `{}`: {e}", T::NAME))
+                })?;
+                let output = tool
+                    .call(context, args)
+                    .await
+                    .map_err(|error| tool.map_error(error))?;
+                output.into_tool_output()
+            })
+        },
+    )
 }
 
 /// The `skill` tool over the enabled skills; `None` when there are none.

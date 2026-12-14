@@ -122,19 +122,23 @@ pub async fn run_request(
     cancellation: &CancellationToken,
     observer: RequestObserver,
 ) -> Result<TurnResult, AgentError> {
-    run_request_gated(request, executor, None, cancellation, observer).await
+    run_request_gated(request, executor, None, Vec::new(), cancellation, observer).await
 }
 
-/// [`run_request`] with every tool call going through `gate` first.
+/// [`run_request`] with every tool call going through `gate` first, and
+/// `core_tools` (tools core runs itself, such as MCP) beside the platform
+/// tools.
 pub async fn run_request_gated(
     request: TurnRequest,
     executor: Option<Arc<dyn PlatformToolExecutor>>,
     gate: Option<Arc<PermissionGate>>,
+    core_tools: Vec<DynamicTool>,
     cancellation: &CancellationToken,
     observer: RequestObserver,
 ) -> Result<TurnResult, AgentError> {
     let (prompt, history, system_prompt) = build_messages(&request.messages)?;
-    let (hook, tools) = turn_tooling(request.platform_tools, executor, observer.clone());
+    let (hook, mut tools) = turn_tooling(request.platform_tools, executor, observer.clone());
+    tools.extend(core_tools);
     let agent_request = AgentRequest {
         provider: request.provider,
         model: request.model,
