@@ -421,6 +421,127 @@ impl From<StoredProcessText> for chatshell_agent_core::store::reply::ProcessSegm
     }
 }
 
+/// A file attached to a message.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StoredMessageFile {
+    /// The attachment link's id.
+    pub id: String,
+    pub message_id: String,
+    pub file_id: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub file_size: i64,
+    /// Where this device keeps the bytes; `None` when it holds none.
+    pub storage_path: Option<String>,
+    pub content_hash: Option<String>,
+}
+
+impl From<chatshell_agent_core::store::message_files::MessageFile> for StoredMessageFile {
+    fn from(f: chatshell_agent_core::store::message_files::MessageFile) -> Self {
+        Self {
+            id: f.id,
+            message_id: f.message_id,
+            file_id: f.file_id,
+            file_name: f.file_name,
+            mime_type: f.mime_type,
+            file_size: f.file_size,
+            storage_path: f.storage_path,
+            content_hash: f.content_hash,
+        }
+    }
+}
+
+/// A file to attach; the host already wrote its bytes (or holds none).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NewAttachedFile {
+    /// Chosen by the host, which names the stored bytes after it.
+    pub file_id: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub file_size: i64,
+    /// Empty when the bytes could not be stored.
+    pub storage_path: String,
+    pub content_hash: Option<String>,
+}
+
+/// A live file row with a content hash (a blob sync can ship).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct HashedFileRecord {
+    pub file_id: String,
+    pub storage_path: Option<String>,
+    pub content_hash: String,
+    pub file_size: i64,
+}
+
+/// An attachment that carries bytes somewhere (blob prefetch).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AttachmentRefRecord {
+    pub message_id: String,
+    pub content_hash: String,
+    pub file_size: i64,
+}
+
+/// A conversation's settings row, column for column (JSON columns as text).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StoredConversationSettings {
+    pub conversation_id: String,
+    pub use_provider_defaults: Option<bool>,
+    pub use_custom_parameters: Option<bool>,
+    pub parameter_overrides: Option<String>,
+    pub context_message_count: Option<i32>,
+    pub selected_preset_id: Option<String>,
+    pub system_prompt_mode: Option<String>,
+    pub selected_system_prompt_id: Option<String>,
+    pub custom_system_prompt: Option<String>,
+    pub user_prompt_mode: Option<String>,
+    pub selected_user_prompt_id: Option<String>,
+    pub custom_user_prompt: Option<String>,
+    pub enabled_mcp_server_ids: Option<String>,
+    pub enabled_skill_ids: Option<String>,
+    pub working_directory: Option<String>,
+    pub permission_mode: Option<String>,
+    pub updated_at: String,
+}
+
+impl From<chatshell_agent_core::store::settings_rows::SettingsRow> for StoredConversationSettings {
+    fn from(r: chatshell_agent_core::store::settings_rows::SettingsRow) -> Self {
+        Self {
+            conversation_id: r.conversation_id,
+            use_provider_defaults: r.use_provider_defaults,
+            use_custom_parameters: r.use_custom_parameters,
+            parameter_overrides: r.parameter_overrides,
+            context_message_count: r.context_message_count,
+            selected_preset_id: r.selected_preset_id,
+            system_prompt_mode: r.system_prompt_mode,
+            selected_system_prompt_id: r.selected_system_prompt_id,
+            custom_system_prompt: r.custom_system_prompt,
+            user_prompt_mode: r.user_prompt_mode,
+            selected_user_prompt_id: r.selected_user_prompt_id,
+            custom_user_prompt: r.custom_user_prompt,
+            enabled_mcp_server_ids: r.enabled_mcp_server_ids,
+            enabled_skill_ids: r.enabled_skill_ids,
+            working_directory: r.working_directory,
+            permission_mode: r.permission_mode,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+/// A conversation's compaction: the model's view replaces everything before
+/// `first_kept_message_id` with the summary (or the snapcompact archive).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StoredCompaction {
+    pub id: String,
+    pub conversation_id: String,
+    pub summary: String,
+    pub first_kept_message_id: String,
+    pub tokens_before: i64,
+    /// `soft` or `snapcompact`.
+    pub method: String,
+    pub archive_json: Option<String>,
+    pub created_at: String,
+}
+
 /// What a recording left in the store.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RecordedReplyInfo {
@@ -670,6 +791,201 @@ impl ChatShellStore {
             db.replace_reply_process_text(&message_id, &thinking, &blocks)
                 .await
         })
+    }
+
+    // ---- Files ----
+
+    /// A live message's files, in display order.
+    pub fn message_files(&self, message_id: String) -> Result<Vec<StoredMessageFile>, StoreError> {
+        let db = self.db.clone();
+        let files = blocking(async move { db.message_files(&message_id).await })?;
+        Ok(files.into_iter().map(Into::into).collect())
+    }
+
+    /// The files of every live message of a conversation, each message's in
+    /// display order.
+    pub fn conversation_files(
+        &self,
+        conversation_id: String,
+    ) -> Result<Vec<StoredMessageFile>, StoreError> {
+        let db = self.db.clone();
+        let files = blocking(async move { db.conversation_files(&conversation_id).await })?;
+        Ok(files.into_iter().map(Into::into).collect())
+    }
+
+    /// Attach files to a live message, after its current ones (one
+    /// transaction).
+    pub fn attach_files(
+        &self,
+        message_id: String,
+        files: Vec<NewAttachedFile>,
+    ) -> Result<Vec<StoredMessageFile>, StoreError> {
+        let db = self.db.clone();
+        let stored = blocking(async move {
+            let files: Vec<_> = files
+                .into_iter()
+                .map(
+                    |f| chatshell_agent_core::store::message_files::NewMessageFile {
+                        file_id: f.file_id,
+                        file_name: f.file_name,
+                        mime_type: f.mime_type,
+                        file_size: f.file_size,
+                        storage_path: f.storage_path,
+                        content_hash: f.content_hash,
+                    },
+                )
+                .collect();
+            db.attach_files(&message_id, &files).await
+        })?;
+        Ok(stored.into_iter().map(Into::into).collect())
+    }
+
+    /// Live file rows with a content hash (blob upload candidates).
+    pub fn hashed_files(&self) -> Result<Vec<HashedFileRecord>, StoreError> {
+        let db = self.db.clone();
+        let files = blocking(async move { db.hashed_files().await })?;
+        Ok(files
+            .into_iter()
+            .map(|f| HashedFileRecord {
+                file_id: f.file_id,
+                storage_path: f.storage_path,
+                content_hash: f.content_hash,
+                file_size: f.file_size,
+            })
+            .collect())
+    }
+
+    /// A conversation's attachments that carry bytes somewhere, newest
+    /// message first.
+    pub fn attachment_refs(
+        &self,
+        conversation_id: String,
+    ) -> Result<Vec<AttachmentRefRecord>, StoreError> {
+        let db = self.db.clone();
+        let refs = blocking(async move { db.attachment_refs(&conversation_id).await })?;
+        Ok(refs
+            .into_iter()
+            .map(|r| AttachmentRefRecord {
+                message_id: r.message_id,
+                content_hash: r.content_hash,
+                file_size: r.file_size,
+            })
+            .collect())
+    }
+
+    /// Where this device now keeps a file's bytes (a fetched blob).
+    pub fn set_file_storage_path(
+        &self,
+        file_id: String,
+        storage_path: String,
+    ) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.set_file_storage_path(&file_id, &storage_path).await })
+    }
+
+    // ---- Conversation settings ----
+
+    /// The conversation's live settings row, if it has one.
+    pub fn conversation_settings(
+        &self,
+        conversation_id: String,
+    ) -> Result<Option<StoredConversationSettings>, StoreError> {
+        let db = self.db.clone();
+        Ok(blocking(async move { db.settings_row(&conversation_id).await })?.map(Into::into))
+    }
+
+    /// Save the system prompt section. Each save creates the row when the
+    /// conversation has none and keeps the other sections.
+    pub fn save_system_prompt_settings(
+        &self,
+        conversation_id: String,
+        mode: String,
+        selected_prompt_id: Option<String>,
+        custom_prompt: Option<String>,
+    ) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move {
+            db.save_system_prompt_section(
+                &conversation_id,
+                &mode,
+                selected_prompt_id.as_deref(),
+                custom_prompt.as_deref(),
+            )
+            .await
+        })
+    }
+
+    /// Save the parameter source section together.
+    pub fn save_parameter_settings(
+        &self,
+        conversation_id: String,
+        use_provider_defaults: bool,
+        use_custom_parameters: bool,
+        selected_preset_id: Option<String>,
+        parameter_overrides: Option<String>,
+    ) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move {
+            db.save_parameters_section(
+                &conversation_id,
+                use_provider_defaults,
+                use_custom_parameters,
+                selected_preset_id.as_deref(),
+                parameter_overrides.as_deref(),
+            )
+            .await
+        })
+    }
+
+    /// Save the MCP server and skill selections (JSON arrays; `None`: no
+    /// conversation-level choice).
+    pub fn save_selection_settings(
+        &self,
+        conversation_id: String,
+        enabled_mcp_server_ids: Option<String>,
+        enabled_skill_ids: Option<String>,
+    ) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move {
+            db.save_selections_section(
+                &conversation_id,
+                enabled_mcp_server_ids.as_deref(),
+                enabled_skill_ids.as_deref(),
+            )
+            .await
+        })
+    }
+
+    /// Save the tool-approval mode (`ask` | `auto` | `yolo`).
+    pub fn save_permission_mode_setting(
+        &self,
+        conversation_id: String,
+        mode: String,
+    ) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move {
+            db.save_permission_mode_section(&conversation_id, &mode)
+                .await
+        })
+    }
+
+    /// The conversation's newest live compaction, if any.
+    pub fn latest_compaction(
+        &self,
+        conversation_id: String,
+    ) -> Result<Option<StoredCompaction>, StoreError> {
+        let db = self.db.clone();
+        let row = blocking(async move { db.latest_active_compaction(&conversation_id).await })?;
+        Ok(row.map(|c| StoredCompaction {
+            id: c.id,
+            conversation_id: c.conversation_id,
+            summary: c.summary,
+            first_kept_message_id: c.first_kept_message_id,
+            tokens_before: c.tokens_before,
+            method: c.method,
+            archive_json: c.archive_json,
+            created_at: c.created_at,
+        }))
     }
 
     // ---- Compaction ----
@@ -1363,6 +1679,72 @@ mod tests {
         };
         assert_eq!(all.get(&reply.id), Some(&expected));
         assert_eq!(store.steps_of_message(reply.id).unwrap(), expected);
+    }
+
+    #[test]
+    fn files_settings_and_compactions_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let conversation = store.create_conversation(None, "c".into()).unwrap();
+        let message = store
+            .create_message(user_message(&conversation.id, "see attached"))
+            .unwrap();
+        let stored = store
+            .attach_files(
+                message.id.clone(),
+                vec![NewAttachedFile {
+                    file_id: "f1".into(),
+                    file_name: "a.png".into(),
+                    mime_type: "image/png".into(),
+                    file_size: 3,
+                    storage_path: "/x/f1.png".into(),
+                    content_hash: Some("h1".into()),
+                }],
+            )
+            .unwrap();
+        assert_eq!(store.message_files(message.id.clone()).unwrap(), stored);
+        assert_eq!(
+            store.conversation_files(conversation.id.clone()).unwrap(),
+            stored
+        );
+        assert_eq!(store.hashed_files().unwrap().len(), 1);
+        assert_eq!(
+            store
+                .attachment_refs(conversation.id.clone())
+                .unwrap()
+                .len(),
+            1
+        );
+        store
+            .set_file_storage_path("f1".into(), "/y/f1.png".into())
+            .unwrap();
+        assert_eq!(
+            store.message_files(message.id).unwrap()[0]
+                .storage_path
+                .as_deref(),
+            Some("/y/f1.png")
+        );
+
+        assert!(
+            store
+                .conversation_settings(conversation.id.clone())
+                .unwrap()
+                .is_none()
+        );
+        store
+            .save_permission_mode_setting(conversation.id.clone(), "yolo".into())
+            .unwrap();
+        store
+            .save_selection_settings(conversation.id.clone(), Some("[\"s\"]".into()), None)
+            .unwrap();
+        let settings = store
+            .conversation_settings(conversation.id.clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.permission_mode.as_deref(), Some("yolo"));
+        assert_eq!(settings.enabled_mcp_server_ids.as_deref(), Some("[\"s\"]"));
+
+        assert!(store.latest_compaction(conversation.id).unwrap().is_none());
     }
 
     #[test]
