@@ -299,6 +299,32 @@ pub struct ReplyRecording {
     saved: tokio::sync::watch::Sender<Option<RecordedReplyInfo>>,
 }
 
+/// The conversation's model, for the compaction threshold and method.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CompactionModelInfo {
+    /// The provider type (snapcompact frames are shaped per provider).
+    pub provider_type: String,
+    /// The context window in tokens; `None` when unknown.
+    pub context_window: Option<u64>,
+    pub supports_vision: bool,
+}
+
+/// The model that writes a soft summary (the aux tiny model, or the
+/// conversation's model).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SummarizerModel {
+    pub provider: crate::ProviderConfig,
+    pub model: String,
+}
+
+/// How a compaction check ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CompactionOutcome {
+    NotNeeded,
+    Snapcompact,
+    Soft,
+}
+
 /// What a recording left in the store.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RecordedReplyInfo {
@@ -501,6 +527,47 @@ impl ChatShellStore {
                 },
             ),
         ))
+    }
+
+    // ---- Compaction ----
+
+    /// After a completed turn: when the conversation's context crossed the
+    /// threshold, record a compaction (a snapcompact archive for a model
+    /// that sees images, else a soft summary written by `summarizer`).
+    /// Blocks for as long as the summary call takes: call it off the UI
+    /// thread, after the turn's reply is saved.
+    pub fn compact_if_needed(
+        &self,
+        conversation_id: String,
+        model: CompactionModelInfo,
+        summarizer: SummarizerModel,
+    ) -> Result<CompactionOutcome, StoreError> {
+        let db = self.db.clone();
+        let outcome = blocking(async move {
+            use chatshell_agent_core::compaction::runner;
+            runner::compact_if_needed(
+                &db,
+                &conversation_id,
+                &runner::CompactionModel {
+                    provider_type: model.provider_type,
+                    context_window: model.context_window.map(|window| window as usize),
+                    supports_vision: model.supports_vision,
+                },
+                runner::model_summarizer(summarizer.provider.into(), summarizer.model),
+            )
+            .await
+        })?;
+        Ok(match outcome {
+            chatshell_agent_core::compaction::runner::CompactionOutcome::NotNeeded => {
+                CompactionOutcome::NotNeeded
+            }
+            chatshell_agent_core::compaction::runner::CompactionOutcome::Snapcompact => {
+                CompactionOutcome::Snapcompact
+            }
+            chatshell_agent_core::compaction::runner::CompactionOutcome::Soft => {
+                CompactionOutcome::Soft
+            }
+        })
     }
 
     // ---- Conversations ----
@@ -1055,6 +1122,60 @@ mod tests {
         assert!(saved.discarded);
         // No row was written (the core test checks for tombstones).
         assert!(store.find_message(id.clone()).unwrap().is_none());
+    }
+
+    #[test]
+    fn compaction_runs_in_the_core_against_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let conversation = store.create_conversation(None, "c".into()).unwrap();
+        let summarizer = || SummarizerModel {
+            // Unreachable: the checks below never call it.
+            provider: crate::ProviderConfig {
+                kind: crate::ProviderKind::CustomOpenAi,
+                api_key: Some("k".into()),
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                api_style: Some("chat_completions".into()),
+            },
+            model: "m".into(),
+        };
+        let model = |vision| CompactionModelInfo {
+            provider_type: "custom_anthropic".into(),
+            context_window: Some(40_000),
+            supports_vision: vision,
+        };
+        store
+            .create_message(user_message(&conversation.id, "hi"))
+            .unwrap();
+        assert_eq!(
+            store
+                .compact_if_needed(conversation.id.clone(), model(true), summarizer())
+                .unwrap(),
+            CompactionOutcome::NotNeeded
+        );
+
+        let body = "lorem ipsum dolor sit amet ".repeat(450);
+        for turn in 0..8 {
+            for sender in ["user", "model"] {
+                store
+                    .create_message(NewMessage {
+                        id: None,
+                        conversation_id: conversation.id.clone(),
+                        parent_id: None,
+                        sender_type: sender.into(),
+                        sender_id: None,
+                        content: format!("{sender} {turn}: {body}"),
+                        tokens: None,
+                    })
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            store
+                .compact_if_needed(conversation.id.clone(), model(true), summarizer())
+                .unwrap(),
+            CompactionOutcome::Snapcompact
+        );
     }
 
     #[test]

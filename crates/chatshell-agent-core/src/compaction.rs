@@ -5,6 +5,8 @@
 //! the host decides methods (soft summary / snapcompact) and persists the
 //! result.
 
+pub mod runner;
+
 use crate::context_pruning::estimate_tokens;
 use crate::tools::ask_user::ASK_USER_TOOL_NAME;
 
