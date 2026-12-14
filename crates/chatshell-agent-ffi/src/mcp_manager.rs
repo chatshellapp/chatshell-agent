@@ -41,8 +41,8 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for McpSealError {
 /// synced master key).
 #[uniffi::export(with_foreign)]
 pub trait McpTokenSealer: Send + Sync {
-    fn seal(&self, plaintext: String) -> Result<String, McpSealError>;
-    fn open(&self, sealed: String) -> Result<String, McpSealError>;
+    fn seal_token(&self, plaintext: String) -> Result<String, McpSealError>;
+    fn open_token(&self, sealed: String) -> Result<String, McpSealError>;
 }
 
 struct ForeignSealer(Arc<dyn McpTokenSealer>);
@@ -50,13 +50,13 @@ struct ForeignSealer(Arc<dyn McpTokenSealer>);
 impl McpTokenCipher for ForeignSealer {
     fn seal(&self, plaintext: &str) -> anyhow::Result<String> {
         self.0
-            .seal(plaintext.to_string())
+            .seal_token(plaintext.to_string())
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     fn open(&self, sealed: &str) -> anyhow::Result<String> {
         self.0
-            .open(sealed.to_string())
+            .open_token(sealed.to_string())
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 }

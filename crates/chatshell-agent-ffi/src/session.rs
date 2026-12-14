@@ -1377,10 +1377,13 @@ mod tests {
 
     struct PlainSealer;
     impl crate::mcp_manager::McpTokenSealer for PlainSealer {
-        fn seal(&self, plaintext: String) -> Result<String, crate::mcp_manager::McpSealError> {
+        fn seal_token(
+            &self,
+            plaintext: String,
+        ) -> Result<String, crate::mcp_manager::McpSealError> {
             Ok(plaintext)
         }
-        fn open(&self, sealed: String) -> Result<String, crate::mcp_manager::McpSealError> {
+        fn open_token(&self, sealed: String) -> Result<String, crate::mcp_manager::McpSealError> {
             Ok(sealed)
         }
     }

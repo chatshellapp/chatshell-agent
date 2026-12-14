@@ -121,6 +121,15 @@ pub struct MessageSiblings {
     pub message_ids: Vec<String>,
 }
 
+/// A model or assistant that wrote AI replies, with its latest reply's time.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ReplySender {
+    /// `model` or `assistant`.
+    pub sender_type: String,
+    pub sender_id: String,
+    pub last_reply_at: String,
+}
+
 /// A message matching a search, best first, with its full content.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MessageSearchHit {
@@ -2306,6 +2315,24 @@ impl ChatShellStore {
         blocking(async move { db.child_message_ids(&message_id).await })
     }
 
+    /// Models and assistants that wrote AI replies, newest reply first,
+    /// one entry per sender. Replies in deleted conversations and in
+    /// translation scratch conversations do not count. A new conversation
+    /// defaults to the first one still usable.
+    pub fn recent_reply_senders(&self, limit: u32) -> Result<Vec<ReplySender>, StoreError> {
+        let db = self.db.clone();
+        Ok(
+            blocking(async move { db.recent_reply_senders(i64::from(limit)).await })?
+                .into_iter()
+                .map(|sender| ReplySender {
+                    sender_type: sender.sender_type,
+                    sender_id: sender.sender_id,
+                    last_reply_at: sender.last_reply_at,
+                })
+                .collect(),
+        )
+    }
+
     /// Branch variants per parent, for the branch navigator.
     pub fn sibling_groups(
         &self,
@@ -2615,6 +2642,42 @@ mod tests {
                 .unwrap()
                 .title,
             "Renamed"
+        );
+    }
+
+    #[test]
+    fn recent_reply_senders_name_each_sender_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let conversation = store.create_conversation(None, "t".into()).unwrap();
+        store
+            .create_message(user_message(&conversation.id, "q"))
+            .unwrap();
+        // A reply without a sender id names no sender.
+        store
+            .create_message(NewMessage {
+                sender_type: "assistant".into(),
+                ..user_message(&conversation.id, "a0")
+            })
+            .unwrap();
+        assert!(store.recent_reply_senders(10).unwrap().is_empty());
+        for content in ["a1", "a2"] {
+            store
+                .create_message(NewMessage {
+                    sender_type: "model".into(),
+                    sender_id: Some("m1".into()),
+                    ..user_message(&conversation.id, content)
+                })
+                .unwrap();
+        }
+        let senders = store.recent_reply_senders(10).unwrap();
+        assert_eq!(senders.len(), 1);
+        assert_eq!(
+            (
+                senders[0].sender_type.as_str(),
+                senders[0].sender_id.as_str()
+            ),
+            ("model", "m1")
         );
     }
 
