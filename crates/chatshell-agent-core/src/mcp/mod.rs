@@ -22,6 +22,7 @@ mod connection;
 mod elicitation;
 mod handler;
 mod listing;
+pub mod oauth;
 mod prompt;
 mod resource;
 mod result;
