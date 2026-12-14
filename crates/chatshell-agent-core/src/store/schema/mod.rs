@@ -20,7 +20,7 @@ mod translation_history;
 mod users;
 
 /// Current schema version. Increment this when adding new migrations.
-const CURRENT_SCHEMA_VERSION: i32 = 13;
+pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 13;
 
 async fn get_user_version(pool: &SqlitePool) -> Result<i32> {
     let row: (i32,) = sqlx::query_as("PRAGMA user_version")

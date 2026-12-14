@@ -3,6 +3,7 @@
 //! database (published whole as the sync snapshot) plus a device-local
 //! companion for data that never leaves the device.
 
+mod adopt;
 mod assistants;
 mod attachments;
 pub mod compactions;
@@ -143,6 +144,9 @@ impl Database {
             local_pool: Arc::new(open_pool(local_path).await?),
         };
 
+        // A file another library managed (the iOS app's) becomes the
+        // store's own first, keeping its data.
+        adopt::adopt_foreign_file(&db.pool, schema::CURRENT_SCHEMA_VERSION).await?;
         schema::init_schema(&db.pool).await?;
         schema::init_local_schema(&db.local_pool).await?;
 
