@@ -1,6 +1,7 @@
 //! Adopting a database another SQLite library managed: the iOS app's file,
 //! which GRDB kept until the store owned the whole file (ADR 12 decision
-//! 3). Released iOS data must survive the move.
+//! 3), and the Android app's, which Room kept. Released iOS data must
+//! survive the move; Android's is kept the same way.
 //!
 //! The iOS tables already have the canonical layout (the sync schema
 //! desktop's own matches column for column), but GRDB tracked its schema
@@ -14,8 +15,12 @@
 use anyhow::Result;
 use sqlx::sqlite::SqlitePool;
 
-/// The migration log tables of the libraries a file may come from.
+/// The migration log tables of the libraries a file may come from (they
+/// leave `user_version` at 0).
 const FOREIGN_MIGRATION_LOGS: &[&str] = &["schema_migrations", "grdb_migrations"];
+
+/// Room's identity table; Room keeps its own version in `user_version`.
+const ROOM_MASTER_TABLE: &str = "room_master_table";
 
 /// Adopt the file behind `pool` when another library managed it. Returns
 /// whether it did.
@@ -23,10 +28,12 @@ pub(crate) async fn adopt_foreign_file(pool: SqlitePool, version: i32) -> Result
     let (user_version,): (i32,) = sqlx::query_as("PRAGMA user_version")
         .fetch_one(&pool)
         .await?;
-    if user_version != 0 {
+    let mut logs: Vec<String> = Vec::new();
+    if table_exists(pool.clone(), ROOM_MASTER_TABLE.to_string()).await? {
+        logs.push(ROOM_MASTER_TABLE.to_string());
+    } else if user_version != 0 {
         return Ok(false);
     }
-    let mut logs: Vec<String> = Vec::new();
     for table in FOREIGN_MIGRATION_LOGS {
         if table_exists(pool.clone(), table.to_string()).await? {
             logs.push(table.to_string());
@@ -172,6 +179,67 @@ mod tests {
         let again = Database::new(&path).await.unwrap();
         assert!(!adopt_foreign_file(again.pool().clone(), 13).await.unwrap());
         assert_eq!(again.list_conversations().await.unwrap().len(), 1);
+    }
+
+    /// A database the Android app wrote before the store owned the file
+    /// (Room's tables, `user_version` 5, plus rows the attached store
+    /// wrote) opens as the store's own, with its data, instead of running
+    /// the store's ladder from version 5.
+    #[tokio::test]
+    async fn the_android_room_database_is_adopted_with_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chatshell.sqlite");
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/android-room.sqlite"
+            ),
+            &path,
+        )
+        .unwrap();
+
+        let db = Database::new(path.to_str().unwrap()).await.unwrap();
+
+        let (version,): (i32,) = sqlx::query_as("PRAGMA user_version")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(version, crate::store::schema::CURRENT_SCHEMA_VERSION);
+        assert!(
+            !table_exists(db.pool().clone(), ROOM_MASTER_TABLE.into())
+                .await
+                .unwrap()
+        );
+        let conversation = db
+            .list_conversations()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.title == "Lisbon trip")
+            .expect("the conversation");
+        let messages = db
+            .list_messages_by_conversation(&conversation.id, None, None)
+            .await
+            .unwrap();
+        assert_eq!(messages[0].content, "plan two days in Lisbon");
+        assert!(
+            db.provider_rows()
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.name == "OpenAI")
+        );
+        assert!(
+            db.prompt_rows(None)
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.name == "Brief")
+        );
+
+        drop(db);
+        let again = Database::new(path.to_str().unwrap()).await.unwrap();
+        assert!(!adopt_foreign_file(again.pool().clone(), 13).await.unwrap());
     }
 
     #[tokio::test]

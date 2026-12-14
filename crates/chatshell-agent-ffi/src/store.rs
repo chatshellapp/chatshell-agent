@@ -1996,6 +1996,29 @@ impl ChatShellStore {
         })
     }
 
+    // ---- Statements as text (tests, diagnostics) ----
+
+    /// Run `sql` (one or more statements) on the store's connections, then
+    /// refresh every subscription. For tests and diagnostics: a host seeds
+    /// or repairs rows without opening the file with a SQLite library of
+    /// its own.
+    pub fn execute_sql(&self, sql: String) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.execute_sql(&sql).await })?;
+        self.changed(Change::Everything);
+        Ok(())
+    }
+
+    /// Run one query; each row maps column name to its value as text (NULL
+    /// as nil). For tests and diagnostics.
+    pub fn query_sql(
+        &self,
+        sql: String,
+    ) -> Result<Vec<HashMap<String, Option<String>>>, StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.query_sql(&sql).await })
+    }
+
     // ---- Compaction ----
 
     /// After a completed turn: when the conversation's context crossed the
