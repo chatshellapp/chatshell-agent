@@ -894,6 +894,37 @@ impl ChatShellStore {
         Ok(blocking(async move { db.settings_row(&conversation_id).await })?.map(Into::into))
     }
 
+    /// A draft's first write: `settings` become the conversation's row when
+    /// it has none; an existing live row is kept as it is.
+    pub fn insert_conversation_settings(
+        &self,
+        settings: StoredConversationSettings,
+    ) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move {
+            let row = chatshell_agent_core::store::settings_rows::SettingsRow {
+                conversation_id: settings.conversation_id,
+                use_provider_defaults: settings.use_provider_defaults,
+                use_custom_parameters: settings.use_custom_parameters,
+                parameter_overrides: settings.parameter_overrides,
+                context_message_count: settings.context_message_count,
+                selected_preset_id: settings.selected_preset_id,
+                system_prompt_mode: settings.system_prompt_mode,
+                selected_system_prompt_id: settings.selected_system_prompt_id,
+                custom_system_prompt: settings.custom_system_prompt,
+                user_prompt_mode: settings.user_prompt_mode,
+                selected_user_prompt_id: settings.selected_user_prompt_id,
+                custom_user_prompt: settings.custom_user_prompt,
+                enabled_mcp_server_ids: settings.enabled_mcp_server_ids,
+                enabled_skill_ids: settings.enabled_skill_ids,
+                working_directory: settings.working_directory,
+                permission_mode: settings.permission_mode,
+                updated_at: settings.updated_at,
+            };
+            db.insert_settings_row(&row).await
+        })
+    }
+
     /// Save the system prompt section. Each save creates the row when the
     /// conversation has none and keeps the other sections.
     pub fn save_system_prompt_settings(

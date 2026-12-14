@@ -59,6 +59,60 @@ impl Database {
         .await?)
     }
 
+    /// `row` becomes the conversation's settings when it has none (a draft's
+    /// first write); an existing live row is kept as it is, a tombstoned one
+    /// is replaced.
+    pub async fn insert_settings_row(&self, row: &SettingsRow) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO conversation_settings (conversation_id, use_provider_defaults, \
+                 use_custom_parameters, parameter_overrides, context_message_count, \
+                 selected_preset_id, system_prompt_mode, selected_system_prompt_id, \
+                 custom_system_prompt, user_prompt_mode, selected_user_prompt_id, \
+                 custom_user_prompt, enabled_mcp_server_ids, enabled_skill_ids, \
+                 working_directory, permission_mode, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(conversation_id) DO UPDATE SET \
+                 use_provider_defaults = excluded.use_provider_defaults, \
+                 use_custom_parameters = excluded.use_custom_parameters, \
+                 parameter_overrides = excluded.parameter_overrides, \
+                 context_message_count = excluded.context_message_count, \
+                 selected_preset_id = excluded.selected_preset_id, \
+                 system_prompt_mode = excluded.system_prompt_mode, \
+                 selected_system_prompt_id = excluded.selected_system_prompt_id, \
+                 custom_system_prompt = excluded.custom_system_prompt, \
+                 user_prompt_mode = excluded.user_prompt_mode, \
+                 selected_user_prompt_id = excluded.selected_user_prompt_id, \
+                 custom_user_prompt = excluded.custom_user_prompt, \
+                 enabled_mcp_server_ids = excluded.enabled_mcp_server_ids, \
+                 enabled_skill_ids = excluded.enabled_skill_ids, \
+                 working_directory = excluded.working_directory, \
+                 permission_mode = excluded.permission_mode, \
+                 updated_at = excluded.updated_at, deleted_at = NULL \
+             WHERE conversation_settings.deleted_at IS NOT NULL",
+        )
+        .bind(&row.conversation_id)
+        .bind(row.use_provider_defaults)
+        .bind(row.use_custom_parameters)
+        .bind(&row.parameter_overrides)
+        .bind(row.context_message_count)
+        .bind(&row.selected_preset_id)
+        .bind(&row.system_prompt_mode)
+        .bind(&row.selected_system_prompt_id)
+        .bind(&row.custom_system_prompt)
+        .bind(&row.user_prompt_mode)
+        .bind(&row.selected_user_prompt_id)
+        .bind(&row.custom_user_prompt)
+        .bind(&row.enabled_mcp_server_ids)
+        .bind(&row.enabled_skill_ids)
+        .bind(&row.working_directory)
+        .bind(&row.permission_mode)
+        .bind(&now)
+        .execute(self.pool.as_ref())
+        .await?;
+        Ok(())
+    }
+
     /// Save the system prompt section (mode, selected prompt, custom text).
     pub async fn save_system_prompt_section(
         &self,
@@ -230,6 +284,39 @@ mod tests {
         assert_eq!(row.custom_system_prompt.as_deref(), Some("Be brief."));
         assert_eq!(row.enabled_mcp_server_ids.as_deref(), Some(r#"["s1"]"#));
         assert_eq!(row.enabled_skill_ids, None);
+    }
+
+    #[tokio::test]
+    async fn a_whole_row_lands_only_where_none_lives() {
+        let (db, _dir, id) = conversation().await;
+        let draft = SettingsRow {
+            conversation_id: id.clone(),
+            system_prompt_mode: Some("custom".into()),
+            custom_system_prompt: Some("Draft prompt".into()),
+            permission_mode: Some("auto".into()),
+            ..Default::default()
+        };
+        db.insert_settings_row(&draft).await.unwrap();
+        let row = db.settings_row(&id).await.unwrap().unwrap();
+        assert_eq!(row.custom_system_prompt.as_deref(), Some("Draft prompt"));
+        assert_eq!(row.permission_mode.as_deref(), Some("auto"));
+
+        // A live row is kept.
+        db.insert_settings_row(&SettingsRow {
+            permission_mode: Some("yolo".into()),
+            ..draft.clone()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.settings_row(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .permission_mode
+                .as_deref(),
+            Some("auto")
+        );
     }
 
     #[tokio::test]
