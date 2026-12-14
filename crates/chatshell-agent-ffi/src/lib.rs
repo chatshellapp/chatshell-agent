@@ -5,6 +5,8 @@ mod auto_review;
 mod conversions;
 mod documents;
 mod language_detect;
+#[cfg(test)]
+mod live_parity_tests;
 mod mcp;
 mod mcp_manager;
 mod mcp_oauth;
