@@ -13,6 +13,7 @@ mod conversation_settings;
 mod conversations;
 mod fetch_results;
 pub mod keys;
+pub mod library_rows;
 pub mod message_files;
 mod messages;
 mod model_parameter_presets;

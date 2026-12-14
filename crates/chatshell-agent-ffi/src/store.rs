@@ -692,6 +692,113 @@ impl From<StoredModel> for chatshell_agent_core::store::catalog_rows::ModelRow {
     }
 }
 
+/// A `prompts` row, column for column.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct StoredPrompt {
+    pub id: String,
+    pub name: String,
+    pub content: String,
+    pub description: Option<String>,
+    pub category: Option<String>,
+    pub is_system: Option<bool>,
+    pub is_starred: Option<bool>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl From<chatshell_agent_core::store::library_rows::PromptRow> for StoredPrompt {
+    fn from(r: chatshell_agent_core::store::library_rows::PromptRow) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            content: r.content,
+            description: r.description,
+            category: r.category,
+            is_system: r.is_system,
+            is_starred: r.is_starred,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+impl From<StoredPrompt> for chatshell_agent_core::store::library_rows::PromptRow {
+    fn from(r: StoredPrompt) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            content: r.content,
+            description: r.description,
+            category: r.category,
+            is_system: r.is_system,
+            is_starred: r.is_starred,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+/// A `model_parameter_presets` row, column for column.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct StoredPreset {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<i64>,
+    pub top_p: Option<f64>,
+    pub frequency_penalty: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    pub additional_params: Option<String>,
+    pub is_system: Option<bool>,
+    pub is_default: Option<bool>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+}
+
+impl From<chatshell_agent_core::store::library_rows::PresetRow> for StoredPreset {
+    fn from(r: chatshell_agent_core::store::library_rows::PresetRow) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            description: r.description,
+            temperature: r.temperature,
+            max_tokens: r.max_tokens,
+            top_p: r.top_p,
+            frequency_penalty: r.frequency_penalty,
+            presence_penalty: r.presence_penalty,
+            additional_params: r.additional_params,
+            is_system: r.is_system,
+            is_default: r.is_default,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            deleted_at: r.deleted_at,
+        }
+    }
+}
+
+impl From<StoredPreset> for chatshell_agent_core::store::library_rows::PresetRow {
+    fn from(r: StoredPreset) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            description: r.description,
+            temperature: r.temperature,
+            max_tokens: r.max_tokens,
+            top_p: r.top_p,
+            frequency_penalty: r.frequency_penalty,
+            presence_penalty: r.presence_penalty,
+            additional_params: r.additional_params,
+            is_system: r.is_system,
+            is_default: r.is_default,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            deleted_at: r.deleted_at,
+        }
+    }
+}
+
 /// What a recording left in the store.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RecordedReplyInfo {
@@ -1309,6 +1416,113 @@ impl ChatShellStore {
     pub fn conversations_with_model(&self, model_id: String) -> Result<Vec<String>, StoreError> {
         let db = self.db.clone();
         blocking(async move { db.conversations_with_model(&model_id).await })
+    }
+
+    // ---- Prompts and parameter presets ----
+
+    /// Live prompts, starred first, then by category and name;
+    /// `is_system` keeps only system or only user prompts.
+    pub fn prompts(&self, is_system: Option<bool>) -> Result<Vec<StoredPrompt>, StoreError> {
+        let db = self.db.clone();
+        let rows = blocking(async move { db.prompt_rows(is_system).await })?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub fn prompt(&self, id: String) -> Result<Option<StoredPrompt>, StoreError> {
+        let db = self.db.clone();
+        Ok(blocking(async move { db.prompt_row(&id).await })?.map(Into::into))
+    }
+
+    /// Insert or update a prompt by id (a tombstoned one comes back); an
+    /// existing row keeps its creation time, an empty one on a new row
+    /// means now.
+    pub fn put_prompt(&self, prompt: StoredPrompt) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.put_prompt_row(&prompt.into()).await })
+    }
+
+    pub fn set_prompt_starred(&self, id: String, starred: bool) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.set_prompt_starred(&id, starred).await })
+    }
+
+    pub fn delete_prompt(&self, id: String) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.delete_prompt_row(&id).await })
+    }
+
+    /// Move a category's prompts to `new_name` (None: uncategorized).
+    pub fn rename_prompt_category(
+        &self,
+        category: String,
+        new_name: Option<String>,
+    ) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move {
+            db.rename_prompt_category(&category, new_name.as_deref())
+                .await
+        })
+    }
+
+    /// Live conversations whose settings select the prompt (as system or
+    /// user prompt), most recently updated first.
+    pub fn conversations_using_prompt(&self, prompt_id: String) -> Result<Vec<String>, StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.list_conversation_ids_by_prompt(&prompt_id, -1).await })
+    }
+
+    /// Live presets: the default first, then system ones, then by name.
+    pub fn presets(&self) -> Result<Vec<StoredPreset>, StoreError> {
+        let db = self.db.clone();
+        let rows = blocking(async move { db.preset_rows().await })?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// A preset by id; `include_deleted` also finds a tombstone.
+    pub fn preset(
+        &self,
+        id: String,
+        include_deleted: bool,
+    ) -> Result<Option<StoredPreset>, StoreError> {
+        let db = self.db.clone();
+        Ok(blocking(async move { db.preset_row(&id, include_deleted).await })?.map(Into::into))
+    }
+
+    /// Whether another preset row, a tombstone included, holds `name`.
+    pub fn preset_name_taken(&self, name: String, except_id: String) -> Result<bool, StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.preset_name_taken(&name, &except_id).await })
+    }
+
+    /// Insert or update a preset by id (a tombstoned one comes back); a
+    /// default preset clears the other defaults.
+    pub fn put_preset(&self, preset: StoredPreset) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.put_preset_row(&preset.into()).await })
+    }
+
+    pub fn set_default_preset(&self, id: String) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.set_default_preset_row(&id).await })
+    }
+
+    /// Tombstone a preset; the caller checks the editor's rules first.
+    pub fn delete_preset(&self, id: String) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.delete_preset_row(&id).await })
+    }
+
+    /// Live assistants on a preset, by name.
+    pub fn assistants_using_preset(&self, preset_id: String) -> Result<Vec<String>, StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.assistants_using_preset(&preset_id).await })
+    }
+
+    /// Live conversations whose parameters come from the preset, most
+    /// recently updated first.
+    pub fn conversations_using_preset(&self, preset_id: String) -> Result<Vec<String>, StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.list_conversation_ids_by_preset(&preset_id, -1).await })
     }
 
     // ---- Compaction ----
