@@ -96,7 +96,9 @@ impl Database {
         blocks: &[ProcessSegment],
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let mut tx = self.pool.begin().await?;
+        // Reads before it writes: take the write lock first (see
+        // `ensure_participant`).
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let live: bool = sqlx::query_scalar(&format!("SELECT {LIVE_MESSAGE}"))
             .bind(message_id)
             .fetch_one(&mut *tx)

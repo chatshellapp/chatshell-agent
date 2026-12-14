@@ -105,7 +105,10 @@ impl Database {
         display_name: &str,
     ) -> Result<ParticipantRow> {
         let now = Utc::now().to_rfc3339();
-        let mut tx = self.pool.begin().await?;
+        // It reads before it writes: take the write lock first, so a
+        // concurrent writer makes it wait (busy timeout) instead of failing
+        // the upgrade with SQLITE_BUSY.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let existing: Option<ParticipantRow> = sqlx::query_as(&format!(
             "SELECT {COLUMNS} FROM conversation_participants \
              WHERE conversation_id = ? AND participant_type = ? AND participant_id = ?"
@@ -307,5 +310,29 @@ mod tests {
             "a deleted persona falls back to the snapshot"
         );
         assert_eq!(amy.display_name.as_deref(), Some("Amy"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_joins_and_model_syncs_wait_instead_of_failing() {
+        let (db, _dir) = db().await;
+        let mut tasks = Vec::new();
+        for i in 0..24 {
+            let db = db.clone();
+            tasks.push(tokio::spawn(async move {
+                if i % 2 == 0 {
+                    db.ensure_participant("c1", "model", &format!("m-{i}"), "M")
+                        .await
+                        .map(|_| ())
+                } else {
+                    db.sync_provider_models("pv", &[format!("x-{i}")]).await
+                }
+            }));
+        }
+        for task in tasks {
+            task.await
+                .unwrap()
+                .expect("a busy write waits for the lock");
+        }
+        assert_eq!(db.participant_rows("c1", false).await.unwrap().len(), 12);
     }
 }

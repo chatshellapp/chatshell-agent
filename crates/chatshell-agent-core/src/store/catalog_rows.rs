@@ -247,7 +247,10 @@ impl Database {
         let mut seen = HashSet::new();
         let wanted: Vec<&String> = model_ids.iter().filter(|m| seen.insert(*m)).collect();
         let now = Utc::now().to_rfc3339();
-        let mut tx = self.pool.begin().await?;
+        // It reads before it writes: take the write lock first, so a
+        // concurrent writer makes it wait (busy timeout) instead of failing
+        // the upgrade with SQLITE_BUSY.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let live: Vec<ModelRow> = sqlx::query_as(&format!(
             "SELECT {MODEL_COLUMNS} FROM models WHERE provider_id = ? AND deleted_at IS NULL \

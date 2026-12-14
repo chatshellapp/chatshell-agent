@@ -127,7 +127,9 @@ impl Database {
         files: &[NewMessageFile],
     ) -> Result<Vec<MessageFile>> {
         let now = Utc::now().to_rfc3339();
-        let mut tx = self.pool.begin().await?;
+        // Reads before it writes: take the write lock first (see
+        // `ensure_participant`).
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let live: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ? AND deleted_at IS NULL)",
         )

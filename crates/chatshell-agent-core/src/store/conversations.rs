@@ -213,7 +213,9 @@ impl Database {
     /// write failed halfway), without leaving a tombstone. Refused once the
     /// conversation has messages: those go through [`Self::delete_conversation`].
     pub async fn discard_conversation(&self, id: &str) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        // Reads before it writes: take the write lock first (see
+        // `ensure_participant`).
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let messages: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE conversation_id = ?")
                 .bind(id)
