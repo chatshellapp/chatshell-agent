@@ -153,9 +153,18 @@ pub trait MessagesListener: Send + Sync {
     fn on_messages(&self, conversation_id: String, messages: Vec<StoredMessage>);
 }
 
+/// Receives every active model and assistant participant with its avatar
+/// sources after every change to participants, assistants or models.
+#[uniffi::export(with_foreign)]
+pub trait AgentAvatarsListener: Send + Sync {
+    fn on_agent_avatars(&self, avatars: Vec<StoredAgentAvatar>);
+}
+
 /// What a change touched, for the subscriptions that care.
 #[derive(Debug, Clone)]
 enum Change {
+    /// Participants, assistants or models (the conversation avatars).
+    Agents,
     /// The conversation list (titles, order, previews).
     Conversations,
     /// One conversation's messages (and so the list's previews).
@@ -166,6 +175,7 @@ enum Change {
 
 enum Listener {
     Conversations(Arc<dyn ConversationsListener>),
+    AgentAvatars(Arc<dyn AgentAvatarsListener>),
     Messages(String, Arc<dyn MessagesListener>),
 }
 
@@ -194,6 +204,8 @@ impl Hub {
             .values()
             .filter(|listener| match (change, listener.as_ref()) {
                 (Change::Everything, _) => true,
+                (Change::Agents, Listener::AgentAvatars(_)) => true,
+                (Change::Agents, _) | (_, Listener::AgentAvatars(_)) => false,
                 // Message writes move previews and order in the list too.
                 (_, Listener::Conversations(_)) => true,
                 (Change::Messages(changed), Listener::Messages(watched, _)) => changed == watched,
@@ -209,6 +221,10 @@ async fn deliver(db: &Database, listener: &Listener) {
         Listener::Conversations(listener) => match db.list_conversations().await {
             Ok(rows) => listener.on_conversations(rows.into_iter().map(Into::into).collect()),
             Err(error) => tracing::warn!("📚 [store] Conversation list refresh failed: {error:#}"),
+        },
+        Listener::AgentAvatars(listener) => match db.agent_avatar_rows().await {
+            Ok(rows) => listener.on_agent_avatars(rows.into_iter().map(Into::into).collect()),
+            Err(error) => tracing::warn!("📚 [store] Agent avatar refresh failed: {error:#}"),
         },
         Listener::Messages(conversation_id, listener) => {
             match db
@@ -869,6 +885,84 @@ impl From<StoredAssistant> for chatshell_agent_core::store::assistant_rows::Assi
     }
 }
 
+/// A `conversation_participants` row, column for column.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StoredParticipant {
+    pub id: String,
+    pub conversation_id: String,
+    pub participant_type: String,
+    pub participant_id: Option<String>,
+    pub display_name: Option<String>,
+    pub role: Option<String>,
+    pub status: Option<String>,
+    pub joined_at: String,
+    pub left_at: Option<String>,
+    pub last_read_at: Option<String>,
+    pub metadata: Option<String>,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+}
+
+impl From<chatshell_agent_core::store::participant_rows::ParticipantRow> for StoredParticipant {
+    fn from(r: chatshell_agent_core::store::participant_rows::ParticipantRow) -> Self {
+        Self {
+            id: r.id,
+            conversation_id: r.conversation_id,
+            participant_type: r.participant_type,
+            participant_id: r.participant_id,
+            display_name: r.display_name,
+            role: r.role,
+            status: r.status,
+            joined_at: r.joined_at,
+            left_at: r.left_at,
+            last_read_at: r.last_read_at,
+            metadata: r.metadata,
+            updated_at: r.updated_at,
+            deleted_at: r.deleted_at,
+        }
+    }
+}
+
+/// An active model or assistant participant with its avatar sources: the live assistant persona, or the model row (a deleted model keeps its name).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StoredAgentAvatar {
+    pub conversation_id: String,
+    pub participant_type: String,
+    pub participant_id: Option<String>,
+    pub display_name: Option<String>,
+    pub metadata: Option<String>,
+    pub assistant_name: Option<String>,
+    pub assistant_avatar_type: Option<String>,
+    pub assistant_avatar_bg: Option<String>,
+    pub assistant_avatar_text: Option<String>,
+    pub assistant_avatar_image_path: Option<String>,
+    pub assistant_avatar_image_url: Option<String>,
+    pub model_id: Option<String>,
+    pub model_name: Option<String>,
+    pub model_live: bool,
+}
+
+impl From<chatshell_agent_core::store::participant_rows::AgentAvatarRow> for StoredAgentAvatar {
+    fn from(r: chatshell_agent_core::store::participant_rows::AgentAvatarRow) -> Self {
+        Self {
+            conversation_id: r.conversation_id,
+            participant_type: r.participant_type,
+            participant_id: r.participant_id,
+            display_name: r.display_name,
+            metadata: r.metadata,
+            assistant_name: r.assistant_name,
+            assistant_avatar_type: r.assistant_avatar_type,
+            assistant_avatar_bg: r.assistant_avatar_bg,
+            assistant_avatar_text: r.assistant_avatar_text,
+            assistant_avatar_image_path: r.assistant_avatar_image_path,
+            assistant_avatar_image_url: r.assistant_avatar_image_url,
+            model_id: r.model_id,
+            model_name: r.model_name,
+            model_live: r.model_live,
+        }
+    }
+}
+
 /// What a recording left in the store.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RecordedReplyInfo {
@@ -1030,6 +1124,16 @@ impl ChatShellStore {
         listener: Arc<dyn MessagesListener>,
     ) -> Arc<StoreSubscription> {
         self.subscribe(Listener::Messages(conversation_id, listener))
+    }
+
+    /// Every active model and assistant participant with its avatar
+    /// sources, now and after every change to participants, assistants or
+    /// models.
+    pub fn observe_agent_avatars(
+        &self,
+        listener: Arc<dyn AgentAvatarsListener>,
+    ) -> Arc<StoreSubscription> {
+        self.subscribe(Listener::AgentAvatars(listener))
     }
 
     /// Something outside this store changed the file (a sync merge):
@@ -1432,7 +1536,9 @@ impl ChatShellStore {
     /// Tombstone a provider and its models.
     pub fn delete_provider(&self, id: String) -> Result<(), StoreError> {
         let db = self.db.clone();
-        blocking(async move { db.delete_provider_row(&id).await })
+        blocking(async move { db.delete_provider_row(&id).await })?;
+        self.changed(Change::Agents);
+        Ok(())
     }
 
     /// Every model row; `include_deleted` adds tombstones.
@@ -1463,7 +1569,9 @@ impl ChatShellStore {
 
     pub fn put_model(&self, model: StoredModel) -> Result<(), StoreError> {
         let db = self.db.clone();
-        blocking(async move { db.put_model_row(&model.into()).await })
+        blocking(async move { db.put_model_row(&model.into()).await })?;
+        self.changed(Change::Agents);
+        Ok(())
     }
 
     pub fn set_model_starred(&self, id: String, starred: bool) -> Result<(), StoreError> {
@@ -1479,7 +1587,9 @@ impl ChatShellStore {
         model_ids: Vec<String>,
     ) -> Result<(), StoreError> {
         let db = self.db.clone();
-        blocking(async move { db.sync_provider_models(&provider_id, &model_ids).await })
+        blocking(async move { db.sync_provider_models(&provider_id, &model_ids).await })?;
+        self.changed(Change::Agents);
+        Ok(())
     }
 
     /// Live conversations a model takes part in, most recently updated first.
@@ -1622,7 +1732,9 @@ impl ChatShellStore {
         blocking(async move {
             db.save_assistant_row(&assistant.into(), &tool_ids, &skill_ids)
                 .await
-        })
+        })?;
+        self.changed(Change::Agents);
+        Ok(())
     }
 
     /// Make `tool_ids` an assistant's tool links, in order.
@@ -1638,7 +1750,9 @@ impl ChatShellStore {
     /// Tombstone an assistant and its links.
     pub fn delete_assistant(&self, id: String) -> Result<(), StoreError> {
         let db = self.db.clone();
-        blocking(async move { db.delete_assistant_row(&id).await })
+        blocking(async move { db.delete_assistant_row(&id).await })?;
+        self.changed(Change::Agents);
+        Ok(())
     }
 
     pub fn set_assistant_starred(&self, id: String, starred: bool) -> Result<(), StoreError> {
@@ -1671,6 +1785,61 @@ impl ChatShellStore {
     pub fn assistant_group_names(&self) -> Result<Vec<String>, StoreError> {
         let db = self.db.clone();
         blocking(async move { db.assistant_group_names().await })
+    }
+
+    // ---- Participants ----
+
+    /// A conversation's participants in join order; `include_deleted` adds
+    /// tombstones.
+    pub fn participants(
+        &self,
+        conversation_id: String,
+        include_deleted: bool,
+    ) -> Result<Vec<StoredParticipant>, StoreError> {
+        let db = self.db.clone();
+        let rows =
+            blocking(async move { db.participant_rows(&conversation_id, include_deleted).await })?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// A conversation's active model and assistant participants, in join order.
+    pub fn agent_participants(
+        &self,
+        conversation_id: String,
+    ) -> Result<Vec<StoredParticipant>, StoreError> {
+        let db = self.db.clone();
+        let rows = blocking(async move { db.agent_participant_rows(&conversation_id).await })?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// Make a participant active in a conversation: a live row stays, a
+    /// tombstone of the same natural key comes back, else a row is added.
+    pub fn ensure_participant(
+        &self,
+        conversation_id: String,
+        participant_type: String,
+        participant_id: String,
+        display_name: String,
+    ) -> Result<StoredParticipant, StoreError> {
+        let db = self.db.clone();
+        let row = blocking(async move {
+            db.ensure_participant(
+                &conversation_id,
+                &participant_type,
+                &participant_id,
+                &display_name,
+            )
+            .await
+        })?;
+        self.changed(Change::Agents);
+        Ok(row.into())
+    }
+
+    /// Every active model and assistant participant with its avatar sources.
+    pub fn agent_avatars(&self) -> Result<Vec<StoredAgentAvatar>, StoreError> {
+        let db = self.db.clone();
+        let rows = blocking(async move { db.agent_avatar_rows().await })?;
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 
     // ---- Compaction ----
@@ -2012,6 +2181,13 @@ mod tests {
     struct Seen {
         conversations: Mutex<Vec<Vec<StoredConversation>>>,
         messages: Mutex<Vec<Vec<StoredMessage>>>,
+        avatars: Mutex<Vec<Vec<StoredAgentAvatar>>>,
+    }
+
+    impl AgentAvatarsListener for Seen {
+        fn on_agent_avatars(&self, avatars: Vec<StoredAgentAvatar>) {
+            self.avatars.lock().unwrap().push(avatars);
+        }
     }
 
     impl ConversationsListener for Seen {
@@ -2051,6 +2227,111 @@ mod tests {
             content: content.into(),
             tokens: None,
         }
+    }
+
+    #[test]
+    fn agent_avatars_follow_participant_assistant_and_model_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let conversation = store.create_conversation(None, "t".into()).unwrap();
+        let now = "2026-01-01T00:00:00Z".to_string();
+        store
+            .put_provider(StoredProvider {
+                id: "pv".into(),
+                name: "P".into(),
+                provider_type: "openai".into(),
+                api_key: None,
+                base_url: None,
+                api_style: None,
+                description: None,
+                is_enabled: Some(true),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .sync_provider_models("pv".into(), vec!["gpt-x".into()])
+            .unwrap();
+        let model = store.provider_models("pv".into()).unwrap().remove(0);
+
+        let seen = Arc::new(Seen::default());
+        let _sub = store.observe_agent_avatars(seen.clone());
+        wait_for("the first avatars", || {
+            !seen.avatars.lock().unwrap().is_empty()
+        });
+        assert!(seen.avatars.lock().unwrap()[0].is_empty());
+
+        store
+            .ensure_participant(
+                conversation.id.clone(),
+                "model".into(),
+                model.id.clone(),
+                "GPT".into(),
+            )
+            .unwrap();
+        wait_for("the model avatar", || {
+            seen.avatars
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|rows| rows.len() == 1)
+        });
+
+        store
+            .save_assistant(
+                StoredAssistant {
+                    id: "a1".into(),
+                    name: "Amy".into(),
+                    role: None,
+                    description: None,
+                    system_prompt: "s".into(),
+                    user_prompt: None,
+                    model_id: model.id.clone(),
+                    model_parameter_preset_id: None,
+                    avatar_type: Some("text".into()),
+                    avatar_bg: None,
+                    avatar_text: Some("A".into()),
+                    avatar_image_path: None,
+                    avatar_image_url: None,
+                    group_name: None,
+                    is_starred: Some(false),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                },
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        store
+            .ensure_participant(
+                conversation.id.clone(),
+                "assistant".into(),
+                "a1".into(),
+                "Amy".into(),
+            )
+            .unwrap();
+        wait_for("the persona avatar", || {
+            seen.avatars.lock().unwrap().last().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r.assistant_avatar_text.as_deref() == Some("A"))
+            })
+        });
+
+        store.delete_provider("pv".into()).unwrap();
+        wait_for("the deleted model", || {
+            seen.avatars.lock().unwrap().last().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r.participant_type == "model" && !r.model_live)
+            })
+        });
+
+        // Message writes leave the avatars alone.
+        let before = seen.avatars.lock().unwrap().len();
+        store
+            .create_message(user_message(&conversation.id, "hi"))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(seen.avatars.lock().unwrap().len(), before);
     }
 
     #[test]

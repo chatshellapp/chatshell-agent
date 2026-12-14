@@ -20,6 +20,7 @@ mod messages;
 mod model_parameter_presets;
 mod model_rows;
 pub mod models;
+pub mod participant_rows;
 mod prompt_history;
 mod prompts;
 mod providers;
