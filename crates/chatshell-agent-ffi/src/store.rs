@@ -294,24 +294,68 @@ fn refresh(db: &Database, hub: &Hub, change: Change) {
 /// `ChatShellSession.start_turn`. One per turn.
 #[derive(uniffi::Object)]
 pub struct ReplyRecording {
-    db: Database,
-    hub: Arc<Hub>,
-    message_id: String,
+    recorder: Mutex<Option<chatshell_agent_core::conversation::recorder::TurnRecorder>>,
+}
+
+/// What a recording left in the store.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RecordedReplyInfo {
+    /// The turn produced nothing and the placeholder is gone.
+    pub discarded: bool,
+    pub tokens: Option<i64>,
 }
 
 impl ReplyRecording {
-    /// The core recorder for this reply; its writes refresh the store's
-    /// subscriptions.
-    pub(crate) fn recorder(&self) -> chatshell_agent_core::conversation::recorder::TurnRecorder {
-        let db = self.db.clone();
-        let hub = self.hub.clone();
-        chatshell_agent_core::conversation::recorder::TurnRecorder::new(
-            self.db.clone(),
-            self.message_id.clone(),
-        )
-        .on_change(Arc::new(move |conversation_id: &str| {
-            refresh(&db, &hub, Change::Messages(conversation_id.to_string()))
-        }))
+    /// The core recorder, for the session to drive. `None` once taken.
+    pub(crate) fn take(
+        &self,
+    ) -> Option<chatshell_agent_core::conversation::recorder::TurnRecorder> {
+        self.recorder.lock().unwrap().take()
+    }
+}
+
+#[uniffi::export]
+impl ReplyRecording {
+    /// Save one event of a turn that runs outside the session (a test's
+    /// stand-in loop). Blocks while it writes. Ignored once the recording
+    /// went to a session or finished.
+    pub fn record(&self, event: crate::session::TurnEvent) {
+        let Some(event) = event.request_event() else {
+            return;
+        };
+        let Some(mut recorder) = self.take() else {
+            return;
+        };
+        let recorder = blocking(async move {
+            recorder.record(&event).await;
+            Ok(recorder)
+        });
+        if let Ok(recorder) = recorder {
+            *self.recorder.lock().unwrap() = Some(recorder);
+        }
+    }
+
+    /// End a turn that ran outside the session with its terminal event
+    /// (`Finished` or `Failed`). Blocks while it writes.
+    pub fn finish(&self, terminal: crate::session::TurnEvent) -> RecordedReplyInfo {
+        let Some(recorder) = self.take() else {
+            return RecordedReplyInfo {
+                discarded: false,
+                tokens: None,
+            };
+        };
+        let result = terminal.turn_result();
+        let recorded = blocking(async move { Ok(recorder.finish(result.as_ref()).await) });
+        match recorded {
+            Ok(recorded) => RecordedReplyInfo {
+                discarded: recorded.discarded,
+                tokens: recorded.tokens,
+            },
+            Err(_) => RecordedReplyInfo {
+                discarded: false,
+                tokens: None,
+            },
+        }
     }
 }
 
@@ -369,10 +413,17 @@ impl ChatShellStore {
     /// calls and text between them as it runs, restamps the reply when it
     /// ends, and removes the placeholder when it produced nothing.
     pub fn record_reply(&self, message_id: String) -> Arc<ReplyRecording> {
-        Arc::new(ReplyRecording {
-            db: self.db.clone(),
-            hub: self.hub.clone(),
+        let db = self.db.clone();
+        let hub = self.hub.clone();
+        let recorder = chatshell_agent_core::conversation::recorder::TurnRecorder::new(
+            self.db.clone(),
             message_id,
+        )
+        .on_change(Arc::new(move |conversation_id: &str| {
+            refresh(&db, &hub, Change::Messages(conversation_id.to_string()))
+        }));
+        Arc::new(ReplyRecording {
+            recorder: Mutex::new(Some(recorder)),
         })
     }
 
@@ -824,6 +875,75 @@ mod tests {
 
         store.delete_conversation(conversation.id.clone()).unwrap();
         assert!(store.conversations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_recording_driven_by_the_host_saves_the_reply() {
+        use crate::session::TurnEvent;
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let conversation = store.create_conversation(None, "c".into()).unwrap();
+        let user = store
+            .create_message(user_message(&conversation.id, "hi"))
+            .unwrap();
+        let reply = store
+            .create_message(NewMessage {
+                id: None,
+                conversation_id: conversation.id.clone(),
+                parent_id: Some(user.id),
+                sender_type: "model".into(),
+                sender_id: None,
+                content: String::new(),
+                tokens: None,
+            })
+            .unwrap();
+        let recording = store.record_reply(reply.id.clone());
+
+        recording.record(TurnEvent::TextDelta {
+            text: "Hello".into(),
+        });
+        let saved = recording.finish(TurnEvent::Finished {
+            content: "Hello".into(),
+            reasoning: None,
+            input_tokens: 3,
+            output_tokens: 4,
+            cancelled: false,
+            output_limited: false,
+            interrupted: None,
+        });
+
+        assert!(!saved.discarded);
+        assert_eq!(saved.tokens, Some(7));
+        let message = store.find_message(reply.id.clone()).unwrap().unwrap();
+        assert_eq!(message.content, "Hello");
+        assert_eq!(message.tokens, Some(7));
+
+        // A second finish has nothing left to write.
+        let again = recording.finish(TurnEvent::Failed {
+            kind: crate::session::TurnFailureKind::Provider,
+            message: "x".into(),
+        });
+        assert!(!again.discarded);
+
+        let empty = store
+            .create_message(NewMessage {
+                id: None,
+                conversation_id: conversation.id.clone(),
+                parent_id: Some(reply.id.clone()),
+                sender_type: "model".into(),
+                sender_id: None,
+                content: String::new(),
+                tokens: None,
+            })
+            .unwrap();
+        let failed = store
+            .record_reply(empty.id.clone())
+            .finish(TurnEvent::Failed {
+                kind: crate::session::TurnFailureKind::Provider,
+                message: "down".into(),
+            });
+        assert!(failed.discarded);
+        assert!(store.find_message(empty.id).unwrap().is_none());
     }
 
     #[test]

@@ -374,6 +374,63 @@ fn auto_mode(resolution: AutoModeResolution) -> TurnEvent {
 }
 
 impl TurnEvent {
+    /// The core stream event this is, for a recorder; `None` for gate,
+    /// terminal and recording events.
+    pub(crate) fn request_event(&self) -> Option<RequestEvent> {
+        Some(match self.clone() {
+            Self::TextDelta { text } => RequestEvent::Turn(CoreTurnEvent::TextDelta { text }),
+            Self::ReasoningDelta { text } => {
+                RequestEvent::Turn(CoreTurnEvent::ReasoningDelta { text })
+            }
+            Self::ToolCallQueued {
+                id,
+                call_id,
+                name,
+                arguments_json,
+            } => RequestEvent::Turn(CoreTurnEvent::ToolCallQueued {
+                id,
+                call_id,
+                name,
+                arguments_json,
+            }),
+            Self::ToolCallRunning { id } => RequestEvent::ToolCallRunning { id },
+            Self::ToolCallFinished { id, duration_ms } => {
+                RequestEvent::ToolCallFinished { id, duration_ms }
+            }
+            Self::ToolCallCompleted { id, output } => {
+                RequestEvent::Turn(CoreTurnEvent::ToolCallCompleted { id, output })
+            }
+            Self::Image { data_url } => RequestEvent::Turn(CoreTurnEvent::Image { data_url }),
+            _ => return None,
+        })
+    }
+
+    /// The settled turn a `Finished` event reports; `None` otherwise.
+    pub(crate) fn turn_result(&self) -> Option<chatshell_agent_core::conversation::TurnResult> {
+        match self.clone() {
+            Self::Finished {
+                content,
+                reasoning,
+                input_tokens,
+                output_tokens,
+                cancelled,
+                output_limited,
+                interrupted,
+            } => Some(chatshell_agent_core::conversation::TurnResult {
+                content,
+                reasoning,
+                usage: chatshell_agent_core::conversation::TurnUsage {
+                    input_tokens,
+                    output_tokens,
+                },
+                cancelled,
+                output_limited,
+                interrupted,
+            }),
+            _ => None,
+        }
+    }
+
     /// A session event for the host; `None` for gate events it does not use.
     fn from_session(event: SessionEvent) -> Option<Self> {
         Some(match event {
@@ -487,7 +544,7 @@ impl ChatShellSession {
             request.into(),
             permission,
             Some(Arc::new(ForeignExecutor(platform_tools))),
-            reply.map(|reply| reply.recorder()),
+            reply.and_then(|reply| reply.take()),
             Arc::new(move |event: SessionEvent| {
                 if let Some(event) = TurnEvent::from_session(event) {
                     listener.on_event(event);
