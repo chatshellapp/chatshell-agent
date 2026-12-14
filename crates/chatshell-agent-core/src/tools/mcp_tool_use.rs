@@ -194,6 +194,12 @@ impl Tool for McpToolUseTool {
     type Args = McpToolUseArgs;
     type Output = String;
 
+    /// The model sees why the call failed (rig shows a generic "the tool
+    /// failed" for errors a tool does not map): the text says what to do.
+    fn map_error(&self, error: Self::Error) -> rig::agent::tool::ToolExecutionError {
+        rig::agent::tool::ToolExecutionError::other(error.to_string())
+    }
+
     fn description(&self) -> String {
         "Call an MCP tool by server and name. \
                           Always read the schema with mcp_schema first to understand \

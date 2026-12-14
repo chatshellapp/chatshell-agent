@@ -655,12 +655,8 @@ impl McpConnectionManager {
             McpAuthType::Oauth => {
                 let encrypted = match &tool.auth_token {
                     Some(t) => t,
-                    None => {
-                        anyhow::bail!(
-                            "OAuth token not found for MCP server. Please re-authorize in Settings (MCP server: {}).",
-                            tool.name
-                        );
-                    }
+                    // Never signed in (or signed out): the user signs in.
+                    None => return Err(Self::needs_auth_error(tool, "no OAuth token is stored")),
                 };
                 let json_str = self
                     .cipher()
@@ -1657,7 +1653,10 @@ mod tests {
         let err = McpConnectionManager::new()
             .get_http_auth_header(&tool)
             .unwrap_err();
-        assert!(err.to_string().contains("re-authorize"), "got: {err}");
+        assert!(
+            crate::mcp::auth_error::is_auth_error(&err),
+            "a server never signed in to needs a sign-in, got: {err}"
+        );
     }
 
     #[test]

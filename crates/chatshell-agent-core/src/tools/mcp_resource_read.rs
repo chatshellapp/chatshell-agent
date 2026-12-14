@@ -74,6 +74,12 @@ impl Tool for McpResourceReadTool {
     type Args = McpResourceReadArgs;
     type Output = String;
 
+    /// The model sees why the call failed (rig shows a generic "the tool
+    /// failed" for errors a tool does not map): the text says what to do.
+    fn map_error(&self, error: Self::Error) -> rig::agent::tool::ToolExecutionError {
+        rig::agent::tool::ToolExecutionError::other(error.to_string())
+    }
+
     fn description(&self) -> String {
         "Read an MCP resource by server name and URI. Resources (and URI templates \
          to fill in) are listed per server in the mcp_schema catalog."

@@ -135,6 +135,12 @@ impl Tool for McpSchemaTool {
     type Args = McpSchemaArgs;
     type Output = String;
 
+    /// The model sees why the call failed (rig shows a generic "the tool
+    /// failed" for errors a tool does not map): the text says what to do.
+    fn map_error(&self, error: Self::Error) -> rig::agent::tool::ToolExecutionError {
+        rig::agent::tool::ToolExecutionError::other(error.to_string())
+    }
+
     fn description(&self) -> String {
         // Names-only catalog: the schema (with full descriptions and JSON
         // parameters) is what this tool returns when called, so embedding
