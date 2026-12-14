@@ -540,12 +540,31 @@ impl ChatShellSession {
         listener: Arc<dyn TurnListener>,
     ) -> Arc<TurnHandle> {
         let permission = request.permission.clone().map(Into::into);
+        let recorder = reply.as_ref().and_then(|reply| reply.take());
         let handle = self.inner.start_recorded_turn(
             request.into(),
             permission,
             Some(Arc::new(ForeignExecutor(platform_tools))),
-            reply.and_then(|reply| reply.take()),
+            recorder,
             Arc::new(move |event: SessionEvent| {
+                if let Some(reply) = &reply {
+                    match &event {
+                        SessionEvent::Recorded(recorded) => {
+                            reply.mark_saved(crate::store::RecordedReplyInfo {
+                                discarded: recorded.discarded,
+                                tokens: recorded.tokens,
+                            })
+                        }
+                        // Ended unrecorded (the recorder stopped): nothing to wait for.
+                        SessionEvent::Finished(_) | SessionEvent::Failed(_) => {
+                            reply.mark_saved(crate::store::RecordedReplyInfo {
+                                discarded: false,
+                                tokens: None,
+                            })
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(event) = TurnEvent::from_session(event) {
                     listener.on_event(event);
                 }

@@ -167,6 +167,32 @@ async fn thinking_text_and_tool_calls_share_one_order() {
 }
 
 #[tokio::test]
+async fn provider_call_ids_get_their_own_row_ids() {
+    let f = fixture().await;
+    let g = fixture().await;
+    let v7 = Uuid::now_v7().to_string();
+    run(
+        &f,
+        &[queued("t1"), queued(&v7), completed("t1", "ok")],
+        Some(&result("x")),
+    )
+    .await;
+    // The same provider id in another reply is another row.
+    run(&g, &[queued("t1")], Some(&result("y"))).await;
+
+    let calls = f.db.reply_tool_calls(&f.reply_id).await.unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0].id, "t1");
+    assert_eq!(Uuid::parse_str(&calls[0].id).unwrap().get_version_num(), 7);
+    assert_eq!(
+        calls[0].status, "success",
+        "completion finds the row by the event id"
+    );
+    assert_eq!(calls[1].id, v7, "a UUID v7 event id is the row id");
+    assert_eq!(g.db.reply_tool_calls(&g.reply_id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn steps_are_saved_while_the_turn_runs() {
     let f = fixture().await;
     let mut recorder = TurnRecorder::new(f.db.clone(), &f.reply_id);

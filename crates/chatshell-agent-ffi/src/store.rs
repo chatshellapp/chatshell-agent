@@ -295,10 +295,12 @@ fn refresh(db: &Database, hub: &Hub, change: Change) {
 #[derive(uniffi::Object)]
 pub struct ReplyRecording {
     recorder: Mutex<Option<chatshell_agent_core::conversation::recorder::TurnRecorder>>,
+    /// Set once the reply's last write is done.
+    saved: tokio::sync::watch::Sender<Option<RecordedReplyInfo>>,
 }
 
 /// What a recording left in the store.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RecordedReplyInfo {
     /// The turn produced nothing and the placeholder is gone.
     pub discarded: bool,
@@ -311,6 +313,17 @@ impl ReplyRecording {
         &self,
     ) -> Option<chatshell_agent_core::conversation::recorder::TurnRecorder> {
         self.recorder.lock().unwrap().take()
+    }
+
+    /// The reply's last write is done (the first report wins).
+    pub(crate) fn mark_saved(&self, info: RecordedReplyInfo) {
+        self.saved.send_if_modified(|slot| {
+            if slot.is_some() {
+                return false;
+            }
+            *slot = Some(info);
+            true
+        });
     }
 }
 
@@ -346,7 +359,7 @@ impl ReplyRecording {
         };
         let result = terminal.turn_result();
         let recorded = blocking(async move { Ok(recorder.finish(result.as_ref()).await) });
-        match recorded {
+        let info = match recorded {
             Ok(recorded) => RecordedReplyInfo {
                 discarded: recorded.discarded,
                 tokens: recorded.tokens,
@@ -355,7 +368,35 @@ impl ReplyRecording {
                 discarded: false,
                 tokens: None,
             },
-        }
+        };
+        self.mark_saved(info.clone());
+        info
+    }
+
+    /// Wait until the reply's last write is done, at most `timeout_ms`;
+    /// `None` on timeout. A stopped turn's events end before the core
+    /// saved it: a host showing the saved reply waits here first.
+    pub async fn saved(&self, timeout_ms: u64) -> Option<RecordedReplyInfo> {
+        let mut rx = self.saved.subscribe();
+        let (tx, done) = tokio::sync::oneshot::channel();
+        RUNTIME.spawn(async move {
+            let wait = async {
+                loop {
+                    if let Some(info) = rx.borrow_and_update().clone() {
+                        return Some(info);
+                    }
+                    if rx.changed().await.is_err() {
+                        return None;
+                    }
+                }
+            };
+            let info = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), wait)
+                .await
+                .ok()
+                .flatten();
+            let _ = tx.send(info);
+        });
+        done.await.ok().flatten()
     }
 }
 
@@ -424,6 +465,7 @@ impl ChatShellStore {
         }));
         Arc::new(ReplyRecording {
             recorder: Mutex::new(Some(recorder)),
+            saved: tokio::sync::watch::channel(None).0,
         })
     }
 
@@ -914,6 +956,10 @@ mod tests {
 
         assert!(!saved.discarded);
         assert_eq!(saved.tokens, Some(7));
+        assert_eq!(
+            futures::executor::block_on(recording.saved(1_000)),
+            Some(saved.clone())
+        );
         let message = store.find_message(reply.id.clone()).unwrap().unwrap();
         assert_eq!(message.content, "Hello");
         assert_eq!(message.tokens, Some(7));

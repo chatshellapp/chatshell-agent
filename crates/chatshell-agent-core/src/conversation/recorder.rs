@@ -172,6 +172,9 @@ pub struct TurnRecorder {
     changed: Option<ReplyChanged>,
     order: ProcessOrder,
     tools: Vec<ReplyToolCall>,
+    /// Row id per event id: a provider's call id (`call_1`) is not a
+    /// UUID v7 and repeats across replies, so such rows get their own.
+    row_ids: HashMap<String, String>,
     durations: HashMap<String, i64>,
     text: String,
     reasoning: String,
@@ -190,6 +193,7 @@ impl TurnRecorder {
             changed: None,
             order: ProcessOrder::default(),
             tools: Vec::new(),
+            row_ids: HashMap::new(),
             durations: HashMap::new(),
             text: String::new(),
             reasoning: String::new(),
@@ -236,8 +240,10 @@ impl TurnRecorder {
                 arguments_json,
             }) => {
                 let display_order = self.order.on_tool_call();
+                let row_id = row_id_for(id);
+                self.row_ids.insert(id.clone(), row_id.clone());
                 let call = ReplyToolCall {
-                    id: id.clone(),
+                    id: row_id,
                     call_id: call_id.clone(),
                     tool_name: name.clone(),
                     tool_input: Some(arguments_json.clone()),
@@ -357,8 +363,10 @@ impl TurnRecorder {
         }
     }
 
+    /// The row of the call the turn reports as `id`.
     fn tool_mut(&mut self, id: &str) -> Option<&mut ReplyToolCall> {
-        self.tools.iter_mut().find(|call| call.id == id)
+        let row_id = self.row_ids.get(id)?.clone();
+        self.tools.iter_mut().find(|call| call.id == row_id)
     }
 
     async fn conversation_id(&mut self) -> Option<String> {
@@ -472,6 +480,14 @@ impl TurnRecorder {
                 )
             }
         }
+    }
+}
+
+/// A tool call's row id: the turn's id when it is a UUID v7, else a new one.
+fn row_id_for(id: &str) -> String {
+    match Uuid::parse_str(id) {
+        Ok(uuid) if uuid.get_version_num() == 7 => id.to_string(),
+        _ => Uuid::now_v7().to_string(),
     }
 }
 
