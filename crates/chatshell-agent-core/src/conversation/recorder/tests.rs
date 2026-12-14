@@ -1,0 +1,361 @@
+use std::sync::Mutex;
+
+use super::*;
+use crate::conversation::TurnUsage;
+use crate::store::models::{CreateConversationRequest, CreateMessageRequest};
+
+struct Fixture {
+    db: Database,
+    _dir: tempfile::TempDir,
+    conversation_id: String,
+    reply_id: String,
+}
+
+async fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::new(dir.path().join("t.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let conversation = db
+        .create_conversation(CreateConversationRequest {
+            id: None,
+            title: "c".into(),
+        })
+        .await
+        .unwrap();
+    let user = db
+        .create_message(CreateMessageRequest {
+            conversation_id: Some(conversation.id.clone()),
+            parent_id: None,
+            sender_type: "user".into(),
+            sender_id: None,
+            content: "hi".into(),
+            tokens: None,
+        })
+        .await
+        .unwrap();
+    let reply = db
+        .create_message(CreateMessageRequest {
+            conversation_id: Some(conversation.id.clone()),
+            parent_id: Some(user.id),
+            sender_type: "model".into(),
+            sender_id: None,
+            content: String::new(),
+            tokens: None,
+        })
+        .await
+        .unwrap();
+    Fixture {
+        db,
+        _dir: dir,
+        conversation_id: conversation.id,
+        reply_id: reply.id,
+    }
+}
+
+fn text(t: &str) -> RequestEvent {
+    RequestEvent::Turn(TurnEvent::TextDelta { text: t.into() })
+}
+
+fn reasoning(t: &str) -> RequestEvent {
+    RequestEvent::Turn(TurnEvent::ReasoningDelta { text: t.into() })
+}
+
+fn queued(id: &str) -> RequestEvent {
+    RequestEvent::Turn(TurnEvent::ToolCallQueued {
+        id: id.into(),
+        call_id: Some(format!("call_{id}")),
+        name: "web_search".into(),
+        arguments_json: r#"{"query":"x"}"#.into(),
+    })
+}
+
+fn completed(id: &str, output: &str) -> RequestEvent {
+    RequestEvent::Turn(TurnEvent::ToolCallCompleted {
+        id: id.into(),
+        output: output.into(),
+    })
+}
+
+fn result(content: &str) -> TurnResult {
+    TurnResult {
+        content: content.into(),
+        usage: TurnUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+        },
+        ..Default::default()
+    }
+}
+
+async fn run(f: &Fixture, events: &[RequestEvent], result: Option<&TurnResult>) -> RecordedReply {
+    let mut recorder = TurnRecorder::new(f.db.clone(), &f.reply_id);
+    for event in events {
+        recorder.record(event).await;
+    }
+    recorder.finish(result).await
+}
+
+#[tokio::test]
+async fn a_text_reply_saves_content_and_tokens_only() {
+    let f = fixture().await;
+    let before = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    let recorded = run(
+        &f,
+        &[text("Hello "), text("world")],
+        Some(&result("Hello world")),
+    )
+    .await;
+
+    assert!(!recorded.discarded);
+    assert_eq!(recorded.tokens, Some(15));
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    assert_eq!(message.content, "Hello world");
+    assert_eq!(message.tokens, Some(15));
+    assert!(
+        message.created_at > before.created_at,
+        "restamped at the end"
+    );
+    let (thinking, blocks) = f.db.reply_process_text(&f.reply_id).await.unwrap();
+    assert!(thinking.is_empty());
+    assert!(
+        blocks.is_empty(),
+        "no tool calls: the content is the whole reply"
+    );
+}
+
+#[tokio::test]
+async fn thinking_text_and_tool_calls_share_one_order() {
+    let f = fixture().await;
+    let events = [
+        reasoning("plan"),
+        text("Let me look."),
+        queued("t1"),
+        RequestEvent::ToolCallRunning { id: "t1".into() },
+        RequestEvent::ToolCallFinished {
+            id: "t1".into(),
+            duration_ms: Some(42),
+        },
+        completed("t1", "found it"),
+        reasoning("check"),
+        text("Here it is."),
+    ];
+
+    run(&f, &events, Some(&result("Let me look.Here it is."))).await;
+
+    let (thinking, blocks) = f.db.reply_process_text(&f.reply_id).await.unwrap();
+    let thinking: Vec<_> = thinking
+        .iter()
+        .map(|s| (s.content.as_str(), s.display_order))
+        .collect();
+    let blocks: Vec<_> = blocks
+        .iter()
+        .map(|s| (s.content.as_str(), s.display_order))
+        .collect();
+    assert_eq!(thinking, vec![("plan", 0), ("check", 3)]);
+    assert_eq!(blocks, vec![("Let me look.", 1), ("Here it is.", 4)]);
+    let calls = f.db.reply_tool_calls(&f.reply_id).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].display_order, 2);
+    assert_eq!(calls[0].status, "success");
+    assert_eq!(calls[0].tool_output.as_deref(), Some("found it"));
+    assert_eq!(calls[0].duration_ms, Some(42));
+    assert_eq!(calls[0].call_id.as_deref(), Some("call_t1"));
+    assert!(calls[0].completed_at.is_some());
+}
+
+#[tokio::test]
+async fn steps_are_saved_while_the_turn_runs() {
+    let f = fixture().await;
+    let mut recorder = TurnRecorder::new(f.db.clone(), &f.reply_id);
+    recorder.record(&reasoning("plan")).await;
+    recorder.record(&queued("t1")).await;
+
+    let calls = f.db.reply_tool_calls(&f.reply_id).await.unwrap();
+    assert_eq!(calls[0].status, "pending");
+    let (thinking, _) = f.db.reply_process_text(&f.reply_id).await.unwrap();
+    assert_eq!(thinking[0].content, "plan");
+
+    recorder
+        .record(&RequestEvent::ToolCallRunning { id: "t1".into() })
+        .await;
+    assert_eq!(
+        f.db.reply_tool_calls(&f.reply_id).await.unwrap()[0].status,
+        "running"
+    );
+
+    let long = "x".repeat(SAVE_EVERY_CHARS);
+    recorder.record(&text(&long)).await;
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    assert_eq!(message.content, long, "long text is saved before the end");
+}
+
+#[tokio::test]
+async fn an_error_output_marks_the_call_failed() {
+    let f = fixture().await;
+    run(
+        &f,
+        &[queued("t1"), completed("t1", "Error: no network")],
+        Some(&result("Sorry.")),
+    )
+    .await;
+
+    let call = &f.db.reply_tool_calls(&f.reply_id).await.unwrap()[0];
+    assert_eq!(call.status, "error");
+    assert_eq!(call.error.as_deref(), Some("Error: no network"));
+}
+
+#[tokio::test]
+async fn unfinished_calls_end_cancelled_after_a_stop_and_failed_otherwise() {
+    let f = fixture().await;
+    let stopped = TurnResult {
+        cancelled: true,
+        ..result("")
+    };
+    run(
+        &f,
+        &[
+            queued("t1"),
+            RequestEvent::ToolCallRunning { id: "t1".into() },
+        ],
+        Some(&stopped),
+    )
+    .await;
+    assert_eq!(
+        f.db.reply_tool_calls(&f.reply_id).await.unwrap()[0].status,
+        "cancelled"
+    );
+
+    let g = fixture().await;
+    let interrupted = TurnResult {
+        interrupted: Some("overloaded".into()),
+        ..result("")
+    };
+    run(&g, &[queued("t1")], Some(&interrupted)).await;
+    assert_eq!(
+        g.db.reply_tool_calls(&g.reply_id).await.unwrap()[0].status,
+        "error"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_with_nothing_discards_the_placeholder() {
+    let f = fixture().await;
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let seen = changes.clone();
+    let recorder = TurnRecorder::new(f.db.clone(), &f.reply_id).on_change(Arc::new(
+        move |conversation: &str| seen.lock().unwrap().push(conversation.to_string()),
+    ));
+
+    let recorded = recorder.finish(None).await;
+
+    assert!(recorded.discarded);
+    assert!(f.db.get_message(&f.reply_id).await.unwrap().is_none());
+    assert_eq!(*changes.lock().unwrap(), vec![f.conversation_id.clone()]);
+}
+
+#[tokio::test]
+async fn a_cancelled_turn_keeps_what_it_streamed() {
+    let f = fixture().await;
+    let stopped = TurnResult {
+        cancelled: true,
+        ..Default::default()
+    };
+
+    let recorded = run(&f, &[text("partial")], Some(&stopped)).await;
+
+    assert!(!recorded.discarded);
+    assert_eq!(recorded.tokens, None);
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    assert_eq!(message.content, "partial");
+}
+
+#[tokio::test]
+async fn think_tags_in_blocks_become_thinking_at_the_blocks_place() {
+    let f = fixture().await;
+    run(
+        &f,
+        &[
+            text("<think>hmm</think>Searching."),
+            queued("t1"),
+            completed("t1", "ok"),
+            text("Done."),
+        ],
+        Some(&result("Searching.Done.")),
+    )
+    .await;
+
+    let (thinking, blocks) = f.db.reply_process_text(&f.reply_id).await.unwrap();
+    assert_eq!(
+        thinking
+            .iter()
+            .map(|s| (s.content.as_str(), s.display_order))
+            .collect::<Vec<_>>(),
+        vec![("hmm", 0)]
+    );
+    assert_eq!(
+        blocks
+            .iter()
+            .map(|s| (s.content.as_str(), s.display_order))
+            .collect::<Vec<_>>(),
+        vec![("Searching.", 0), ("Done.", 2)]
+    );
+}
+
+#[tokio::test]
+async fn reasoning_that_came_only_with_the_result_is_one_segment() {
+    let f = fixture().await;
+    let with_reasoning = TurnResult {
+        reasoning: Some("all at once".into()),
+        ..result("answer")
+    };
+
+    run(&f, &[text("answer")], Some(&with_reasoning)).await;
+
+    let (thinking, _) = f.db.reply_process_text(&f.reply_id).await.unwrap();
+    assert_eq!(thinking.len(), 1);
+    assert_eq!(thinking[0].content, "all at once");
+    assert_eq!(thinking[0].display_order, 0);
+}
+
+#[tokio::test]
+async fn images_are_returned_once_each() {
+    let f = fixture().await;
+    let image = |url: &str| {
+        RequestEvent::Turn(TurnEvent::Image {
+            data_url: url.into(),
+        })
+    };
+    let recorded = run(
+        &f,
+        &[
+            image("data:image/png;base64,AAAA"),
+            image("data:image/png;base64,AAAA"),
+        ],
+        Some(&result("")),
+    )
+    .await;
+
+    assert!(!recorded.discarded, "an image alone is a reply");
+    assert_eq!(
+        recorded.images,
+        vec!["data:image/png;base64,AAAA".to_string()]
+    );
+}
+
+#[test]
+fn duplicate_images_match_exact_and_near_size_copies() {
+    let a = "x".repeat(1000);
+    assert!(is_duplicate_image(
+        std::slice::from_ref(&a),
+        &"x".repeat(995)
+    ));
+    assert!(!is_duplicate_image(
+        std::slice::from_ref(&a),
+        &"x".repeat(980)
+    ));
+    assert!(!is_duplicate_image(&[], "img"));
+    assert!(!is_duplicate_image(&[String::new()], "img"));
+}

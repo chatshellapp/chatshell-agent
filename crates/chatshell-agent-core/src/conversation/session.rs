@@ -1,7 +1,8 @@
 //! A host's long-lived entry point: runs turns on a runtime and hands back
 //! cancellable handles. Hosts observe every turn through one callback that
 //! ends with exactly one terminal event ([`SessionEvent::Finished`] or
-//! [`SessionEvent::Failed`]).
+//! [`SessionEvent::Failed`]). A recorded turn saves its reply as it runs
+//! ([`TurnRecorder`]); its terminal event follows the last write.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::TurnResult;
 use super::permission::{AutoModeResolution, GateEvent, SessionGate, TurnPermission};
 use super::platform::PlatformToolExecutor;
+use super::recorder::{RecordedReply, TurnRecorder};
 use super::request::{RequestEvent, RequestObserver, TurnRequest, run_request_gated};
 use crate::types::AgentError;
 
@@ -25,6 +27,9 @@ pub enum SessionEvent {
     AutoMode(AutoModeResolution),
     /// A prompt, a closed prompt, or an auto-review card from the gate.
     Gate(GateEvent),
+    /// A recorded turn's reply is saved (or its empty placeholder removed);
+    /// the terminal event follows.
+    Recorded(RecordedReply),
     /// The turn settled (including cancelled and interrupted turns).
     Finished(TurnResult),
     /// The turn failed before producing output.
@@ -68,6 +73,19 @@ impl Session {
         executor: Option<Arc<dyn PlatformToolExecutor>>,
         observer: SessionObserver,
     ) -> TurnHandle {
+        self.start_recorded_turn(request, permission, executor, None, observer)
+    }
+
+    /// [`Session::start_turn`], saving the reply through `recorder` while
+    /// the turn runs. The terminal event is sent once the reply is saved.
+    pub fn start_recorded_turn(
+        &self,
+        request: TurnRequest,
+        permission: Option<TurnPermission>,
+        executor: Option<Arc<dyn PlatformToolExecutor>>,
+        recorder: Option<TurnRecorder>,
+        observer: SessionObserver,
+    ) -> TurnHandle {
         let cancellation = CancellationToken::new();
         let finished = Arc::new(AtomicBool::new(false));
         let handle = TurnHandle {
@@ -76,9 +94,31 @@ impl Session {
         };
         let session_gate = self.gate.clone();
         self.runtime.spawn(async move {
+            // The recorder writes on its own task, in event order, so a slow
+            // write never holds up the stream.
+            let (record_tx, recording) = match recorder {
+                Some(mut recorder) => {
+                    let (tx, mut rx) =
+                        tokio::sync::mpsc::unbounded_channel::<Option<RequestEvent>>();
+                    let task = tokio::spawn(async move {
+                        while let Some(Some(event)) = rx.recv().await {
+                            recorder.record(&event).await;
+                        }
+                        recorder
+                    });
+                    (Some(tx), Some(task))
+                }
+                None => (None, None),
+            };
             let request_observer: RequestObserver = {
                 let observer = observer.clone();
-                Arc::new(move |event| observer(SessionEvent::Request(event)))
+                let record_tx = record_tx.clone();
+                Arc::new(move |event: RequestEvent| {
+                    if let Some(tx) = &record_tx {
+                        let _ = tx.send(Some(event.clone()));
+                    }
+                    observer(SessionEvent::Request(event))
+                })
             };
             let emit_gate: Arc<dyn Fn(GateEvent) + Send + Sync> = {
                 let observer = observer.clone();
@@ -110,6 +150,16 @@ impl Session {
             };
             if let Some(conversation_id) = conversation_id {
                 session_gate.finish(&conversation_id, &|event| emit_gate(event));
+            }
+            if let (Some(tx), Some(task)) = (record_tx, recording) {
+                let _ = tx.send(None);
+                match task.await {
+                    Ok(recorder) => {
+                        let recorded = recorder.finish(result.as_ref().ok()).await;
+                        observer(SessionEvent::Recorded(recorded));
+                    }
+                    Err(error) => tracing::error!("turn recorder stopped: {error}"),
+                }
             }
             finished.store(true, Ordering::SeqCst);
             observer(match result {
@@ -213,5 +263,87 @@ mod tests {
             events[0],
             SessionEvent::Failed(AgentError::MissingApiKey(_))
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recorded_turn_that_fails_removes_its_placeholder_before_ending() {
+        use crate::store::Database;
+        use crate::store::models::{CreateConversationRequest, CreateMessageRequest};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(dir.path().join("t.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let conversation = db
+            .create_conversation(CreateConversationRequest {
+                id: None,
+                title: "c".into(),
+            })
+            .await
+            .unwrap();
+        let reply = db
+            .create_message(CreateMessageRequest {
+                conversation_id: Some(conversation.id.clone()),
+                parent_id: None,
+                sender_type: "model".into(),
+                sender_id: None,
+                content: String::new(),
+                tokens: None,
+            })
+            .await
+            .unwrap();
+
+        let session = Session::new(tokio::runtime::Handle::current());
+        let events: Arc<Mutex<Vec<SessionEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done_tx = Mutex::new(Some(done_tx));
+        let recorded = events.clone();
+        session.start_recorded_turn(
+            TurnRequest {
+                provider: ProviderConfig {
+                    kind: ProviderKind::OpenRouter,
+                    api_key: None,
+                    base_url: None,
+                    api_style: None,
+                },
+                model: "m".into(),
+                messages: vec![ChatMessage {
+                    role: MessageRole::User,
+                    content: "hi".into(),
+                    reasoning_content: None,
+                    images: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                    tool_result_call_id: None,
+                }],
+                parameters: Default::default(),
+                platform_tools: vec![],
+                max_turns: 8,
+                stream_errors: crate::conversation::StreamErrors::Log,
+            },
+            None,
+            None,
+            Some(TurnRecorder::new(db.clone(), reply.id.clone())),
+            Arc::new(move |event| {
+                let terminal = matches!(event, SessionEvent::Finished(_) | SessionEvent::Failed(_));
+                recorded.lock().unwrap().push(event);
+                if terminal && let Some(tx) = done_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }),
+        );
+        done_rx.await.unwrap();
+
+        let events = events.lock().unwrap().clone();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            SessionEvent::Recorded(RecordedReply {
+                discarded: true,
+                ..
+            })
+        ));
+        assert!(matches!(events[1], SessionEvent::Failed(_)));
+        assert!(db.get_message(&reply.id).await.unwrap().is_none());
     }
 }

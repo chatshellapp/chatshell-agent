@@ -331,6 +331,12 @@ pub enum TurnEvent {
         kind: TurnFailureKind,
         message: String,
     },
+    /// A recorded turn saved its reply; the terminal event follows.
+    /// `discarded`: the turn produced nothing and the placeholder is gone.
+    ReplyRecorded {
+        discarded: bool,
+        tokens: Option<i64>,
+    },
 }
 
 /// Receives a turn's events on a runtime thread; hop to the UI thread as
@@ -418,6 +424,10 @@ impl From<SessionEvent> for TurnEvent {
                 interrupted: result.interrupted,
             },
             SessionEvent::Failed(error) => failure(error),
+            SessionEvent::Recorded(recorded) => Self::ReplyRecorded {
+                discarded: recorded.discarded,
+                tokens: recorded.tokens,
+            },
         }
     }
 }
@@ -462,18 +472,22 @@ impl ChatShellSession {
     }
 
     /// Start a turn; `platform_tools` runs the request's platform tools and
-    /// events arrive on `listener`. Returns immediately.
+    /// events arrive on `listener`. With `reply`, the turn saves its reply
+    /// as it runs and reports `ReplyRecorded` before its terminal event.
+    /// Returns immediately.
     pub fn start_turn(
         &self,
         request: TurnRequest,
         platform_tools: Arc<dyn PlatformTools>,
+        reply: Option<Arc<crate::store::ReplyRecording>>,
         listener: Arc<dyn TurnListener>,
     ) -> Arc<TurnHandle> {
         let permission = request.permission.clone().map(Into::into);
-        let handle = self.inner.start_turn(
+        let handle = self.inner.start_recorded_turn(
             request.into(),
             permission,
             Some(Arc::new(ForeignExecutor(platform_tools))),
+            reply.map(|reply| reply.recorder()),
             Arc::new(move |event: SessionEvent| {
                 if let Some(event) = TurnEvent::from_session(event) {
                     listener.on_event(event);
@@ -719,6 +733,7 @@ mod tests {
                 permission: None,
             },
             Arc::new(Upper),
+            None,
             listener.clone(),
         );
         wait_finished(&handle, &listener);
@@ -741,6 +756,7 @@ mod tests {
                 TurnEvent::AutoReviewDecided { .. } => "auto-review",
                 TurnEvent::Finished { .. } => "finished",
                 TurnEvent::Failed { .. } => "failed",
+                TurnEvent::ReplyRecorded { .. } => "recorded",
             })
             .collect();
         assert_eq!(
@@ -767,6 +783,135 @@ mod tests {
         // The follow-up request replays the tool result to the model.
         assert_eq!(requests.len(), 2);
         assert!(requests[1].contains("call_1=HI"), "{}", requests[1]);
+    }
+
+    #[test]
+    fn a_recorded_turn_saves_its_reply_before_it_ends() {
+        let (url, server) = mock_chat_server(vec![
+            sse(&[
+                chunk(
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": "Checking.",
+                        "tool_calls": [{
+                            "index": 0, "id": "call_1", "type": "function",
+                            "function": { "name": "upper", "arguments": "{\"text\":\"hi\"}" }
+                        }]
+                    }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("tool_calls")),
+            ]),
+            sse(&[
+                chunk(
+                    serde_json::json!({ "role": "assistant", "content": "Result: HI" }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("stop")),
+            ]),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::open_chat_shell_store(
+            dir.path().join("t.db").to_string_lossy().into_owned(),
+            false,
+        )
+        .unwrap();
+        let conversation = store.create_conversation(None, "c".into()).unwrap();
+        let user = store
+            .create_message(crate::store::NewMessage {
+                id: None,
+                conversation_id: conversation.id.clone(),
+                parent_id: None,
+                sender_type: "user".into(),
+                sender_id: None,
+                content: "shout hi".into(),
+                tokens: None,
+            })
+            .unwrap();
+        let reply = store
+            .create_message(crate::store::NewMessage {
+                id: None,
+                conversation_id: conversation.id.clone(),
+                parent_id: Some(user.id.clone()),
+                sender_type: "model".into(),
+                sender_id: None,
+                content: String::new(),
+                tokens: None,
+            })
+            .unwrap();
+
+        let session = ChatShellSession::new();
+        let listener = Arc::new(Collect(Mutex::new(Vec::new())));
+        let handle = session.start_turn(
+            TurnRequest {
+                provider: ProviderConfig {
+                    kind: ProviderKind::CustomOpenAi,
+                    api_key: Some("test-key".into()),
+                    base_url: Some(url),
+                    api_style: Some("chat_completions".into()),
+                },
+                model: "m".into(),
+                messages: vec![ChatMessage {
+                    role: MessageRole::User,
+                    content: "shout hi".into(),
+                    reasoning_content: None,
+                    images: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                    tool_result_call_id: None,
+                }],
+                parameters: SamplingParameters::default(),
+                platform_tools: vec![ClientToolDefinition {
+                    name: "upper".into(),
+                    description: "Uppercase text".into(),
+                    parameters_json: serde_json::json!({
+                        "type": "object",
+                        "properties": { "text": { "type": "string" } },
+                        "required": ["text"]
+                    })
+                    .to_string(),
+                }],
+                max_turns: 8,
+                permission: None,
+            },
+            Arc::new(Upper),
+            Some(store.record_reply(reply.id.clone())),
+            listener.clone(),
+        );
+        wait_finished(&handle, &listener);
+        server.join().unwrap();
+
+        let events = listener.0.lock().unwrap();
+        let n = events.len();
+        assert!(
+            matches!(
+                events[n - 2],
+                TurnEvent::ReplyRecorded {
+                    discarded: false,
+                    ..
+                }
+            ),
+            "{events:?}"
+        );
+        assert!(matches!(events[n - 1], TurnEvent::Finished { .. }));
+        // The terminal event follows the last write: the reply reads back whole.
+        let saved = store.find_message(reply.id.clone()).unwrap().unwrap();
+        assert_eq!(saved.content, "Checking.Result: HI");
+        let db = store.database();
+        let calls = crate::RUNTIME
+            .block_on(db.reply_tool_calls(&reply.id))
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].status, "success");
+        assert_eq!(calls[0].tool_output.as_deref(), Some("call_1=HI"));
+        let (_, blocks) = crate::RUNTIME
+            .block_on(db.reply_process_text(&reply.id))
+            .unwrap();
+        let blocks: Vec<_> = blocks
+            .iter()
+            .map(|b| (b.content.as_str(), b.display_order))
+            .collect();
+        assert_eq!(blocks, vec![("Checking.", 0), ("Result: HI", 2)]);
     }
 
     #[test]
@@ -801,6 +946,7 @@ mod tests {
                 permission: None,
             },
             Arc::new(NoTools),
+            None,
             listener.clone(),
         );
         for _ in 0..200 {
@@ -921,6 +1067,7 @@ mod tests {
                 }),
             },
             tools.clone(),
+            None,
             listener.clone(),
         );
         for _ in 0..1000 {

@@ -1,0 +1,495 @@
+//! Core persists turns (ADR 12 decision 4): the recorder writes a reply as
+//! its turn runs, into a placeholder message the host created under the
+//! user's message.
+//!
+//! What it writes is desktop's saved shape:
+//! - the message's content (text with XML thinking tags removed) and its
+//!   token count (input plus output, summed over the turn);
+//! - `thinking_steps`: API reasoning, one segment per stretch between tool
+//!   calls, plus `<think>` text found in content blocks at the block's place;
+//! - `content_blocks`: the text written between tool calls, only for a reply
+//!   with tool calls (otherwise the content is the whole story);
+//! - `tool_calls`: one row per call, pending → running → success or error,
+//!   with its measured duration; a call the turn did not finish ends
+//!   `cancelled` after a stop and `error` otherwise.
+//!
+//! Thinking, text and tool calls share one `display_order` sequence, so the
+//! saved reply replays the way it streamed. The stream between two tool
+//! calls is a gap; within a gap thinking is placed before the text written
+//! in it, so a thought joins the step line before it.
+//!
+//! When the turn ends the message is restamped to the end time (a later
+//! session derives the run's duration from it). A turn that produced
+//! nothing at all discards the placeholder.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use uuid::Uuid;
+
+use super::TurnEvent;
+use super::TurnResult;
+use super::request::RequestEvent;
+use crate::store::Database;
+use crate::store::reply::{ProcessSegment, ReplyToolCall};
+
+/// Text grown by this much since the last save is saved again.
+const SAVE_EVERY_CHARS: usize = 256;
+
+/// The prefix of a tool output that reports a failed call (how every tool
+/// reports an in-band failure).
+const TOOL_ERROR_PREFIX: &str = "Error:";
+
+/// Called after a write that changed the reply's message row (content,
+/// timestamps, or its removal), with the conversation id.
+pub type ReplyChanged = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// What the recorder left in the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedReply {
+    /// The placeholder was removed: the turn produced nothing to keep.
+    pub discarded: bool,
+    /// The token count written on the message.
+    pub tokens: Option<i64>,
+    /// Generated images (data URLs), deduplicated, for the host to store as
+    /// attachments of the reply.
+    pub images: Vec<String>,
+}
+
+/// Stream order of thinking, text and tool calls.
+#[derive(Debug, Default)]
+struct ProcessOrder {
+    next: i32,
+    thinking: Vec<ProcessSegment>,
+    blocks: Vec<ProcessSegment>,
+    gap_thinking: Option<ProcessSegment>,
+    gap_text: Option<ProcessSegment>,
+    has_tool_calls: bool,
+}
+
+impl ProcessOrder {
+    fn on_text(&mut self, delta: &str) {
+        append(&mut self.gap_text, delta);
+    }
+
+    fn on_reasoning(&mut self, delta: &str) {
+        append(&mut self.gap_thinking, delta);
+    }
+
+    /// A tool call was announced: it closes the gap and takes the next place.
+    fn on_tool_call(&mut self) -> i32 {
+        self.close_gap();
+        self.has_tool_calls = true;
+        let order = self.next;
+        self.next += 1;
+        order
+    }
+
+    /// Thinking so far, the open segment included at its provisional place.
+    fn thinking(&self) -> Vec<ProcessSegment> {
+        let mut out = self.thinking.clone();
+        if let Some(open) = self
+            .gap_thinking
+            .as_ref()
+            .filter(|s| !s.content.trim().is_empty())
+        {
+            out.push(ProcessSegment {
+                display_order: self.next,
+                ..open.clone()
+            });
+        }
+        out
+    }
+
+    /// Text so far, the open segment included, after the gap's thinking.
+    fn blocks(&self) -> Vec<ProcessSegment> {
+        let mut out = self.blocks.clone();
+        if let Some(open) = self
+            .gap_text
+            .as_ref()
+            .filter(|s| !s.content.trim().is_empty())
+        {
+            out.push(ProcessSegment {
+                display_order: self.next + 1,
+                ..open.clone()
+            });
+        }
+        out
+    }
+
+    fn finish(&mut self) {
+        self.close_gap();
+    }
+
+    fn close_gap(&mut self) {
+        if let Some(segment) = self
+            .gap_thinking
+            .take()
+            .filter(|s| !s.content.trim().is_empty())
+        {
+            self.thinking.push(ProcessSegment {
+                display_order: self.next,
+                ..segment
+            });
+            self.next += 1;
+        }
+        if let Some(segment) = self
+            .gap_text
+            .take()
+            .filter(|s| !s.content.trim().is_empty())
+        {
+            self.blocks.push(ProcessSegment {
+                display_order: self.next,
+                ..segment
+            });
+            self.next += 1;
+        }
+    }
+}
+
+fn append(slot: &mut Option<ProcessSegment>, delta: &str) {
+    if delta.is_empty() {
+        return;
+    }
+    match slot {
+        Some(segment) => segment.content.push_str(delta),
+        None => {
+            *slot = Some(ProcessSegment {
+                id: Uuid::now_v7().to_string(),
+                content: delta.to_string(),
+                display_order: 0,
+            })
+        }
+    }
+}
+
+/// Writes one reply while its turn runs. Feed it every event of the turn in
+/// order, then [`TurnRecorder::finish`] with how the turn ended.
+pub struct TurnRecorder {
+    db: Database,
+    message_id: String,
+    conversation_id: Option<String>,
+    changed: Option<ReplyChanged>,
+    order: ProcessOrder,
+    tools: Vec<ReplyToolCall>,
+    durations: HashMap<String, i64>,
+    text: String,
+    reasoning: String,
+    saved_text: usize,
+    saved_reasoning: usize,
+    images: Vec<String>,
+}
+
+impl TurnRecorder {
+    /// Record into `message_id`, a placeholder the host created.
+    pub fn new(db: Database, message_id: impl Into<String>) -> Self {
+        Self {
+            db,
+            message_id: message_id.into(),
+            conversation_id: None,
+            changed: None,
+            order: ProcessOrder::default(),
+            tools: Vec::new(),
+            durations: HashMap::new(),
+            text: String::new(),
+            reasoning: String::new(),
+            saved_text: 0,
+            saved_reasoning: 0,
+            images: Vec::new(),
+        }
+    }
+
+    /// Report message-row writes (a host refreshing its views).
+    pub fn on_change(mut self, changed: ReplyChanged) -> Self {
+        self.changed = Some(changed);
+        self
+    }
+
+    pub fn message_id(&self) -> &str {
+        &self.message_id
+    }
+
+    /// Save what `event` changed. Write failures are logged, never fatal:
+    /// the turn goes on and the final write repeats everything.
+    pub async fn record(&mut self, event: &RequestEvent) {
+        match event {
+            RequestEvent::Turn(TurnEvent::TextDelta { text }) => {
+                self.text.push_str(text);
+                self.order.on_text(text);
+                if self.text.len() - self.saved_text >= SAVE_EVERY_CHARS {
+                    self.saved_text = self.text.len();
+                    self.save_content(&self.text.clone(), None).await;
+                }
+            }
+            RequestEvent::Turn(TurnEvent::ReasoningDelta { text }) => {
+                self.reasoning.push_str(text);
+                self.order.on_reasoning(text);
+                if self.reasoning.len() - self.saved_reasoning >= SAVE_EVERY_CHARS {
+                    self.saved_reasoning = self.reasoning.len();
+                    self.save_process_text(false).await;
+                }
+            }
+            RequestEvent::Turn(TurnEvent::ToolCallQueued {
+                id,
+                call_id,
+                name,
+                arguments_json,
+            }) => {
+                let display_order = self.order.on_tool_call();
+                let call = ReplyToolCall {
+                    id: id.clone(),
+                    call_id: call_id.clone(),
+                    tool_name: name.clone(),
+                    tool_input: Some(arguments_json.clone()),
+                    tool_output: None,
+                    status: "pending".into(),
+                    error: None,
+                    duration_ms: None,
+                    display_order,
+                    completed_at: None,
+                };
+                self.save_tool(&call).await;
+                self.tools.push(call);
+                self.save_process_text(false).await;
+            }
+            RequestEvent::ToolCallRunning { id } => {
+                if let Some(call) = self.tool_mut(id) {
+                    call.status = "running".into();
+                    let call = call.clone();
+                    self.save_tool(&call).await;
+                }
+            }
+            RequestEvent::ToolCallFinished { id, duration_ms } => {
+                if let Some(ms) = duration_ms {
+                    self.durations
+                        .insert(id.clone(), i64::try_from(*ms).unwrap_or(i64::MAX));
+                }
+            }
+            RequestEvent::Turn(TurnEvent::ToolCallCompleted { id, output }) => {
+                let duration = self.durations.remove(id);
+                if let Some(call) = self.tool_mut(id) {
+                    let failed = output.starts_with(TOOL_ERROR_PREFIX);
+                    call.tool_output = Some(output.clone());
+                    call.status = if failed { "error" } else { "success" }.into();
+                    call.error = failed.then(|| output.clone());
+                    call.duration_ms = duration.or(call.duration_ms);
+                    call.completed_at = Some(chrono::Utc::now().to_rfc3339());
+                    let call = call.clone();
+                    self.save_tool(&call).await;
+                }
+            }
+            RequestEvent::Turn(TurnEvent::Image { data_url }) => {
+                if !is_duplicate_image(&self.images, data_url) {
+                    self.images.push(data_url.clone());
+                }
+            }
+        }
+    }
+
+    /// Write the reply's final state; `result` is `None` for a turn that
+    /// failed before producing output.
+    pub async fn finish(mut self, result: Option<&TurnResult>) -> RecordedReply {
+        let parsed = crate::thinking::parse_thinking_content(&self.text);
+        let content = result
+            .map(|r| r.content.clone())
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or(parsed.content);
+        let reasoning = result
+            .and_then(|r| r.reasoning.clone())
+            .or_else(|| (!self.reasoning.trim().is_empty()).then(|| self.reasoning.clone()))
+            .or(parsed.thinking_content);
+        // Reasoning that came only with the result is one thinking segment,
+        // unless it is the `<think>` text the blocks give up at the end.
+        let thinking_in_blocks = self.order.has_tool_calls
+            && self.order.blocks().iter().any(|block| {
+                crate::thinking::parse_thinking_content(&block.content)
+                    .thinking_content
+                    .is_some()
+            });
+        if self.reasoning.trim().is_empty()
+            && !thinking_in_blocks
+            && let Some(reasoning) = reasoning.as_deref().filter(|r| !r.trim().is_empty())
+        {
+            self.order.on_reasoning(reasoning);
+        }
+        self.order.finish();
+
+        let has_output = !content.trim().is_empty()
+            || reasoning.as_deref().is_some_and(|r| !r.trim().is_empty())
+            || !self.tools.is_empty()
+            || !self.images.is_empty();
+        if !has_output {
+            self.discard().await;
+            return RecordedReply {
+                discarded: true,
+                tokens: None,
+                images: Vec::new(),
+            };
+        }
+
+        let cancelled = result.is_none_or(|r| r.cancelled);
+        for call in &mut self.tools {
+            if call.status == "pending" || call.status == "running" {
+                call.status = if cancelled { "cancelled" } else { "error" }.into();
+            }
+        }
+        for call in self.tools.clone() {
+            self.save_tool(&call).await;
+        }
+
+        let tokens = result
+            .map(|r| r.usage.input_tokens + r.usage.output_tokens)
+            .filter(|t| *t > 0)
+            .map(|t| i64::try_from(t).unwrap_or(i64::MAX));
+        self.save_content(&content, tokens).await;
+        self.save_process_text(true).await;
+        if let Err(error) = self.db.restamp_message(&self.message_id, None).await {
+            tracing::warn!(
+                "📝 [recorder] Restamping {} failed: {error:#}",
+                self.message_id
+            );
+        }
+        self.notify().await;
+        RecordedReply {
+            discarded: false,
+            tokens,
+            images: std::mem::take(&mut self.images),
+        }
+    }
+
+    fn tool_mut(&mut self, id: &str) -> Option<&mut ReplyToolCall> {
+        self.tools.iter_mut().find(|call| call.id == id)
+    }
+
+    async fn conversation_id(&mut self) -> Option<String> {
+        if self.conversation_id.is_none() {
+            self.conversation_id = self
+                .db
+                .get_message(&self.message_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|message| message.conversation_id);
+        }
+        self.conversation_id.clone()
+    }
+
+    async fn notify(&mut self) {
+        if self.changed.is_none() {
+            return;
+        }
+        if let Some(conversation_id) = self.conversation_id().await
+            && let Some(changed) = &self.changed
+        {
+            changed(&conversation_id);
+        }
+    }
+
+    async fn save_content(&mut self, content: &str, tokens: Option<i64>) {
+        match self
+            .db
+            .update_message_content(&self.message_id, content, tokens)
+            .await
+        {
+            Ok(()) => self.notify().await,
+            Err(error) => {
+                tracing::warn!("📝 [recorder] Saving {} failed: {error:#}", self.message_id)
+            }
+        }
+    }
+
+    async fn save_tool(&self, call: &ReplyToolCall) {
+        if let Err(error) = self.db.put_reply_tool_call(&self.message_id, call).await {
+            tracing::warn!(
+                "📝 [recorder] Saving tool call {} failed: {error:#}",
+                call.id
+            );
+        }
+    }
+
+    /// Thinking, and for a reply with tool calls the text between them. At
+    /// the end, `<think>` text inside a block becomes its own thinking
+    /// segment at the block's place.
+    async fn save_process_text(&self, last: bool) {
+        let mut thinking = self.order.thinking();
+        let blocks = if self.order.has_tool_calls {
+            let mut blocks = Vec::new();
+            for block in self.order.blocks() {
+                if !last {
+                    blocks.push(block);
+                    continue;
+                }
+                let parsed = crate::thinking::parse_thinking_content(&block.content);
+                if let Some(extracted) = parsed.thinking_content.filter(|t| !t.trim().is_empty()) {
+                    thinking.push(ProcessSegment {
+                        id: Uuid::now_v7().to_string(),
+                        content: extracted,
+                        display_order: block.display_order,
+                    });
+                }
+                if !parsed.content.trim().is_empty() {
+                    blocks.push(ProcessSegment {
+                        content: parsed.content,
+                        ..block
+                    });
+                }
+            }
+            blocks
+        } else {
+            Vec::new()
+        };
+        thinking.sort_by_key(|segment| segment.display_order);
+        if let Err(error) = self
+            .db
+            .replace_reply_process_text(&self.message_id, &thinking, &blocks)
+            .await
+        {
+            tracing::warn!(
+                "📝 [recorder] Saving the process of {} failed: {error:#}",
+                self.message_id
+            );
+        }
+    }
+
+    async fn discard(&mut self) {
+        let Some(conversation_id) = self.conversation_id().await else {
+            return;
+        };
+        match self
+            .db
+            .delete_messages_from(&conversation_id, &self.message_id)
+            .await
+        {
+            Ok(()) => {
+                if let Some(changed) = &self.changed {
+                    changed(&conversation_id);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "📝 [recorder] Discarding {} failed: {error:#}",
+                    self.message_id
+                )
+            }
+        }
+    }
+}
+
+/// Heuristic duplicate detection for streamed images. The API may re-send
+/// the same image with slightly different encoding (OpenRouter Gemini
+/// streams the image once, then echoes a re-encoded copy with the finish
+/// chunk): an exact match, or a length within 2%.
+pub fn is_duplicate_image(images: &[String], data_url: &str) -> bool {
+    let new_len = data_url.len();
+    images.iter().any(|existing| {
+        if existing == data_url {
+            return true;
+        }
+        let existing_len = existing.len();
+        let diff = new_len.abs_diff(existing_len);
+        diff * 100 < existing_len.max(1) * 2
+    })
+}
+
+#[cfg(test)]
+mod tests;

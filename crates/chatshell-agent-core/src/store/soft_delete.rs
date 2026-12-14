@@ -138,7 +138,7 @@ const MESSAGE_CHILD_TABLES: &[&str] = &[
 
 /// `sql` with each anonymous `?` numbered, from `first` on; numbered
 /// placeholders (`?2`) are left as they are.
-fn number_placeholders(sql: &str, first: usize) -> String {
+pub(crate) fn number_placeholders(sql: &str, first: usize) -> String {
     let mut out = String::with_capacity(sql.len() + 8);
     let mut next = first;
     let mut chars = sql.chars().peekable();

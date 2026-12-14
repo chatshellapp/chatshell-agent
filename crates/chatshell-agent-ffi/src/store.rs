@@ -276,19 +276,53 @@ pub fn open_chat_shell_store(
     }))
 }
 
-impl ChatShellStore {
-    /// Refresh the subscriptions a change touched.
-    fn changed(&self, change: Change) {
-        let listeners = self.hub.affected(&change);
-        if listeners.is_empty() {
-            return;
+/// Refresh the subscriptions a change touched.
+fn refresh(db: &Database, hub: &Hub, change: Change) {
+    let listeners = hub.affected(&change);
+    if listeners.is_empty() {
+        return;
+    }
+    let db = db.clone();
+    RUNTIME.spawn(async move {
+        for listener in listeners {
+            deliver(&db, &listener).await;
         }
+    });
+}
+
+/// A reply for a turn to save as it runs (ADR 12 decision 4): pass it to
+/// `ChatShellSession.start_turn`. One per turn.
+#[derive(uniffi::Object)]
+pub struct ReplyRecording {
+    db: Database,
+    hub: Arc<Hub>,
+    message_id: String,
+}
+
+impl ReplyRecording {
+    /// The core recorder for this reply; its writes refresh the store's
+    /// subscriptions.
+    pub(crate) fn recorder(&self) -> chatshell_agent_core::conversation::recorder::TurnRecorder {
         let db = self.db.clone();
-        RUNTIME.spawn(async move {
-            for listener in listeners {
-                deliver(&db, &listener).await;
-            }
-        });
+        let hub = self.hub.clone();
+        chatshell_agent_core::conversation::recorder::TurnRecorder::new(
+            self.db.clone(),
+            self.message_id.clone(),
+        )
+        .on_change(Arc::new(move |conversation_id: &str| {
+            refresh(&db, &hub, Change::Messages(conversation_id.to_string()))
+        }))
+    }
+}
+
+impl ChatShellStore {
+    #[cfg(test)]
+    pub(crate) fn database(&self) -> Database {
+        self.db.clone()
+    }
+
+    fn changed(&self, change: Change) {
+        refresh(&self.db, &self.hub, change);
     }
 
     fn subscribe(&self, listener: Listener) -> Arc<StoreSubscription> {
@@ -328,6 +362,18 @@ impl ChatShellStore {
     /// refresh every subscription.
     pub fn notify_external_change(&self) {
         self.changed(Change::Everything);
+    }
+
+    /// Have a turn save its reply into `message_id`, a placeholder created
+    /// under the user's message. The turn writes the text, thinking, tool
+    /// calls and text between them as it runs, restamps the reply when it
+    /// ends, and removes the placeholder when it produced nothing.
+    pub fn record_reply(&self, message_id: String) -> Arc<ReplyRecording> {
+        Arc::new(ReplyRecording {
+            db: self.db.clone(),
+            hub: self.hub.clone(),
+            message_id,
+        })
     }
 
     // ---- Conversations ----

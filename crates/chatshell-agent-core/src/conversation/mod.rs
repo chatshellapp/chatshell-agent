@@ -24,6 +24,7 @@ pub mod limit;
 pub mod permission;
 pub mod platform;
 pub mod progress;
+pub mod recorder;
 pub mod request;
 pub mod session;
 

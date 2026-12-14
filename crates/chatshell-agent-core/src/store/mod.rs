@@ -18,6 +18,7 @@ pub mod models;
 mod prompt_history;
 mod prompts;
 mod providers;
+pub mod reply;
 mod schema;
 pub mod search_provider;
 mod search_results;
