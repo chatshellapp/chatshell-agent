@@ -55,7 +55,8 @@ impl Database {
                  status = excluded.status, error = excluded.error, \
                  duration_ms = excluded.duration_ms, display_order = excluded.display_order, \
                  completed_at = excluded.completed_at, updated_at = excluded.updated_at, \
-                 deleted_at = NULL"
+                 deleted_at = NULL \
+             WHERE tool_calls.message_id = excluded.message_id"
         ))
         .bind(&call.id)
         .bind(&call.call_id)

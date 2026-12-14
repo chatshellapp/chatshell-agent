@@ -385,3 +385,67 @@ fn duplicate_images_match_exact_and_near_size_copies() {
     assert!(!is_duplicate_image(&[], "img"));
     assert!(!is_duplicate_image(&[String::new()], "img"));
 }
+
+#[test]
+fn provider_ids_stay_row_ids_unless_too_plain() {
+    for kept in [
+        "call_8f2a9c1d7b",
+        "toolu_01A09q90qw90lq917835lq9",
+        "fc_68af3e2b",
+        "D681PevKs",
+    ] {
+        assert_eq!(row_id_for(kept), kept);
+    }
+    for plain in ["call_0", "0", "c1", "tool_12345678", "call-42424242"] {
+        let row_id = row_id_for(plain);
+        assert_eq!(
+            Uuid::parse_str(&row_id).unwrap().get_version_num(),
+            7,
+            "{plain}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_provider_id_never_takes_another_replys_row() {
+    let f = fixture().await;
+    let other =
+        f.db.create_message(CreateMessageRequest {
+            conversation_id: Some(f.conversation_id.clone()),
+            parent_id: Some(f.reply_id.clone()),
+            sender_type: "model".into(),
+            sender_id: None,
+            content: String::new(),
+            tokens: None,
+        })
+        .await
+        .unwrap();
+    let row = ReplyToolCall {
+        id: "call_8f2a9c1d7b".into(),
+        call_id: None,
+        tool_name: "web_search".into(),
+        tool_input: None,
+        tool_output: None,
+        status: "success".into(),
+        error: None,
+        duration_ms: None,
+        display_order: 0,
+        completed_at: None,
+    };
+    f.db.put_reply_tool_call(&f.reply_id, &row).await.unwrap();
+    f.db.put_reply_tool_call(
+        &other.id,
+        &ReplyToolCall {
+            status: "pending".into(),
+            ..row.clone()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        f.db.reply_tool_calls(&f.reply_id).await.unwrap()[0].status,
+        "success"
+    );
+    assert!(f.db.reply_tool_calls(&other.id).await.unwrap().is_empty());
+}

@@ -494,11 +494,14 @@ impl TurnRecorder {
     }
 }
 
-/// Row id per tool call id. A provider's call id (`call_1`) is not a UUID
-/// v7 and repeats across replies, so such a call gets its own row id. A
-/// recorded turn reports its calls under their row ids everywhere (stream
-/// events, gate cards, the host's tool calls), so what a host shows live is
-/// what it reads back.
+/// Row id per tool call id. The saved id is also the id the next turn
+/// replays to the provider, so a provider's own id stays the row id
+/// (Responses API `fc_` items and Mistral's nine-character ids are
+/// validated on replay). Ids too plain to key a row (`call_0`, `0`, from
+/// local servers, which accept any id) get a UUID v7. A recorded turn
+/// reports its calls under their row ids everywhere (stream events, gate
+/// cards, the host's tool calls), so what a host shows live is what it
+/// reads back.
 #[derive(Clone, Default)]
 pub struct RowIds(Arc<Mutex<HashMap<String, String>>>);
 
@@ -595,10 +598,18 @@ impl PlatformToolExecutor for RowIdExecutor {
 
 /// A tool call's row id: the turn's id when it is a UUID v7, else a new one.
 fn row_id_for(id: &str) -> String {
-    match Uuid::parse_str(id) {
-        Ok(uuid) if uuid.get_version_num() == 7 => id.to_string(),
-        _ => Uuid::now_v7().to_string(),
+    if is_distinctive(id) {
+        id.to_string()
+    } else {
+        Uuid::now_v7().to_string()
     }
+}
+
+/// An id unlikely to repeat in another reply: at least nine characters and
+/// not a counter (a prefix followed by digits only).
+fn is_distinctive(id: &str) -> bool {
+    let tail = id.rsplit(['_', '-', ':']).next().unwrap_or(id);
+    id.len() >= 9 && !tail.is_empty() && !tail.chars().all(|c| c.is_ascii_digit())
 }
 
 /// Heuristic duplicate detection for streamed images. The API may re-send
