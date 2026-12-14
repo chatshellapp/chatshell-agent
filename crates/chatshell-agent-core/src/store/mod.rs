@@ -32,6 +32,7 @@ pub mod snippet;
 pub mod soft_delete;
 mod steps;
 pub mod system_ids;
+pub mod tool_rows;
 pub mod tools;
 mod translation_history;
 mod users;
@@ -146,7 +147,7 @@ impl Database {
 
         // A file another library managed (the iOS app's) becomes the
         // store's own first, keeping its data.
-        adopt::adopt_foreign_file(&db.pool, schema::CURRENT_SCHEMA_VERSION).await?;
+        adopt::adopt_foreign_file(db.pool.as_ref().clone(), schema::CURRENT_SCHEMA_VERSION).await?;
         schema::init_schema(&db.pool).await?;
         schema::init_local_schema(&db.local_pool).await?;
 

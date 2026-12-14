@@ -542,6 +542,57 @@ pub struct StoredCompaction {
     pub created_at: String,
 }
 
+/// A `tools` row (an MCP server, or a builtin tool), column for column.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StoredTool {
+    pub id: String,
+    pub name: String,
+    pub tool_type: String,
+    pub endpoint: Option<String>,
+    /// JSON object: transport settings, `oauth_metadata`, ...
+    pub config: Option<String>,
+    pub description: Option<String>,
+    pub is_enabled: Option<bool>,
+    /// The token sealed under the device master key.
+    pub auth_token: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl From<chatshell_agent_core::store::tool_rows::ToolRow> for StoredTool {
+    fn from(r: chatshell_agent_core::store::tool_rows::ToolRow) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            tool_type: r.tool_type,
+            endpoint: r.endpoint,
+            config: r.config,
+            description: r.description,
+            is_enabled: r.is_enabled,
+            auth_token: r.auth_token,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+impl From<StoredTool> for chatshell_agent_core::store::tool_rows::ToolRow {
+    fn from(r: StoredTool) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            tool_type: r.tool_type,
+            endpoint: r.endpoint,
+            config: r.config,
+            description: r.description,
+            is_enabled: r.is_enabled,
+            auth_token: r.auth_token,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
 /// What a recording left in the store.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RecordedReplyInfo {
@@ -1017,6 +1068,59 @@ impl ChatShellStore {
             archive_json: c.archive_json,
             created_at: c.created_at,
         }))
+    }
+
+    // ---- App settings ----
+
+    /// A synced app setting (`settings`); `None` when unset or deleted.
+    pub fn setting(&self, key: String) -> Result<Option<String>, StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.get_setting(&key).await })
+    }
+
+    pub fn set_setting(&self, key: String, value: String) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.set_setting(&key, &value).await })
+    }
+
+    // ---- Tools (MCP servers) ----
+
+    /// Live MCP servers, by name (case ignored).
+    pub fn mcp_tools(&self) -> Result<Vec<StoredTool>, StoreError> {
+        let db = self.db.clone();
+        let rows = blocking(async move { db.mcp_tool_rows().await })?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// A live tool of any type.
+    pub fn tool(&self, id: String) -> Result<Option<StoredTool>, StoreError> {
+        let db = self.db.clone();
+        Ok(blocking(async move { db.tool_row(&id).await })?.map(Into::into))
+    }
+
+    /// Live tools among `ids`, in `ids` order.
+    pub fn tools(&self, ids: Vec<String>) -> Result<Vec<StoredTool>, StoreError> {
+        let db = self.db.clone();
+        let rows = blocking(async move { db.tool_rows(&ids).await })?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// Insert or update an MCP server by id (a tombstoned one comes back);
+    /// the row keeps its creation time.
+    pub fn put_mcp_tool(&self, tool: StoredTool) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.put_mcp_tool_row(&tool.into()).await })
+    }
+
+    pub fn set_tool_enabled(&self, id: String, enabled: bool) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.set_tool_row_enabled(&id, enabled).await })
+    }
+
+    /// Tombstone a tool with the payload wipe, and its assistant links.
+    pub fn delete_tool(&self, id: String) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.delete_tool_row(&id).await })
     }
 
     // ---- Compaction ----
@@ -1776,6 +1880,41 @@ mod tests {
         assert_eq!(settings.enabled_mcp_server_ids.as_deref(), Some("[\"s\"]"));
 
         assert!(store.latest_compaction(conversation.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn settings_and_mcp_servers_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        assert_eq!(store.setting("mode".into()).unwrap(), None);
+        store.set_setting("mode".into(), "auto".into()).unwrap();
+        assert_eq!(
+            store.setting("mode".into()).unwrap().as_deref(),
+            Some("auto")
+        );
+
+        let server = StoredTool {
+            id: "s1".into(),
+            name: "Linear".into(),
+            tool_type: "mcp".into(),
+            endpoint: Some("https://mcp.linear.app/mcp".into()),
+            config: Some("{}".into()),
+            description: None,
+            is_enabled: Some(true),
+            auth_token: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        };
+        store.put_mcp_tool(server.clone()).unwrap();
+        assert_eq!(store.mcp_tools().unwrap(), vec![server.clone()]);
+        store.set_tool_enabled("s1".into(), false).unwrap();
+        assert_eq!(
+            store.tool("s1".into()).unwrap().unwrap().is_enabled,
+            Some(false)
+        );
+        assert_eq!(store.tools(vec!["s1".into()]).unwrap().len(), 1);
+        store.delete_tool("s1".into()).unwrap();
+        assert!(store.tool("s1".into()).unwrap().is_none());
     }
 
     #[test]

@@ -8,10 +8,11 @@ use crate::store::search_provider::SearchProvider;
 
 impl Database {
     pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        let row: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = ?")
-            .bind(key)
-            .fetch_optional(self.pool.as_ref())
-            .await?;
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM settings WHERE key = ? AND deleted_at IS NULL")
+                .bind(key)
+                .fetch_optional(self.pool.as_ref())
+                .await?;
 
         Ok(row.map(|(value,)| value))
     }

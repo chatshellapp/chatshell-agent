@@ -19,72 +19,61 @@ const FOREIGN_MIGRATION_LOGS: &[&str] = &["schema_migrations", "grdb_migrations"
 
 /// Adopt the file behind `pool` when another library managed it. Returns
 /// whether it did.
-pub(crate) async fn adopt_foreign_file(pool: &SqlitePool, version: i32) -> Result<bool> {
+pub(crate) async fn adopt_foreign_file(pool: SqlitePool, version: i32) -> Result<bool> {
     let (user_version,): (i32,) = sqlx::query_as("PRAGMA user_version")
-        .fetch_one(pool)
+        .fetch_one(&pool)
         .await?;
     if user_version != 0 {
         return Ok(false);
     }
-    let mut logs = Vec::new();
+    let mut logs: Vec<String> = Vec::new();
     for table in FOREIGN_MIGRATION_LOGS {
-        if table_exists(pool, table).await? {
-            logs.push(*table);
+        if table_exists(pool.clone(), table.to_string()).await? {
+            logs.push(table.to_string());
         }
     }
-    if logs.is_empty() || !table_exists(pool, "messages").await? {
+    if logs.is_empty() || !table_exists(pool.clone(), "messages".to_string()).await? {
         return Ok(false);
     }
 
-    let mut conn = pool.acquire().await?;
-    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-    let adopted = async {
-        sqlx::raw_sql(crate::sync_schema::SYNC_SCHEMA_SQL)
-            .execute(&mut *conn)
-            .await?;
-        for statement in [
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_message_attachments_uniq \
-             ON message_attachments(message_id, attachment_id)",
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_message_contexts_uniq \
-             ON message_contexts(message_id, context_type, context_id)",
-            "CREATE INDEX IF NOT EXISTS idx_messages_conversation_created \
-             ON messages(conversation_id, created_at DESC)",
-        ] {
-            sqlx::query(statement).execute(&mut *conn).await?;
-        }
-        for log in &logs {
-            sqlx::query(&format!("DROP TABLE {log}"))
-                .execute(&mut *conn)
-                .await?;
-        }
-        sqlx::query(&format!("PRAGMA user_version = {version}"))
-            .execute(&mut *conn)
-            .await?;
-        anyhow::Ok(())
+    // The canonical schema first: idempotent DDL (IF NOT EXISTS), so a
+    // failure after it leaves a file the next open adopts again.
+    sqlx::raw_sql(crate::sync_schema::SYNC_SCHEMA_SQL)
+        .execute(&pool)
+        .await?;
+    let mut tx = pool.begin().await?;
+    for statement in [
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_message_attachments_uniq \
+         ON message_attachments(message_id, attachment_id)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_message_contexts_uniq \
+         ON message_contexts(message_id, context_type, context_id)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_conversation_created \
+         ON messages(conversation_id, created_at DESC)",
+    ] {
+        sqlx::query(statement).execute(&mut *tx).await?;
     }
-    .await;
-    match adopted {
-        Ok(()) => {
-            sqlx::query("COMMIT").execute(&mut *conn).await?;
-            tracing::info!(
-                "📦 [store] adopted a {} database at version {version}",
-                logs.join("/")
-            );
-            Ok(true)
-        }
-        Err(error) => {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-            Err(error)
-        }
+    for log in &logs {
+        sqlx::query(&format!("DROP TABLE {log}"))
+            .execute(&mut *tx)
+            .await?;
     }
+    sqlx::query(&format!("PRAGMA user_version = {version}"))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    tracing::info!(
+        "📦 [store] adopted a {} database at version {version}",
+        logs.join("/")
+    );
+    Ok(true)
 }
 
-async fn table_exists(pool: &SqlitePool, name: &str) -> Result<bool> {
+async fn table_exists(pool: SqlitePool, name: String) -> Result<bool> {
     Ok(sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
     )
     .bind(name)
-    .fetch_one(pool)
+    .fetch_one(&pool)
     .await?
         > 0)
 }
@@ -121,7 +110,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, crate::store::schema::CURRENT_SCHEMA_VERSION);
-        assert!(!table_exists(db.pool(), "schema_migrations").await.unwrap());
+        assert!(
+            !table_exists(db.pool().clone(), "schema_migrations".into())
+                .await
+                .unwrap()
+        );
 
         let conversation = db
             .list_conversations()
@@ -177,7 +170,7 @@ mod tests {
         // Opening again is an ordinary open: nothing more to adopt.
         drop(db);
         let again = Database::new(&path).await.unwrap();
-        assert!(!adopt_foreign_file(again.pool(), 13).await.unwrap());
+        assert!(!adopt_foreign_file(again.pool().clone(), 13).await.unwrap());
         assert_eq!(again.list_conversations().await.unwrap().len(), 1);
     }
 
@@ -186,6 +179,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.db");
         let db = Database::new(path.to_str().unwrap()).await.unwrap();
-        assert!(!adopt_foreign_file(db.pool(), 13).await.unwrap());
+        assert!(!adopt_foreign_file(db.pool().clone(), 13).await.unwrap());
     }
 }
