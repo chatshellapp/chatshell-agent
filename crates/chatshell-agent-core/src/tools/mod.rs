@@ -15,9 +15,13 @@ pub mod glob;
 pub mod grep;
 pub mod image_question;
 pub mod kill_shell;
+pub mod mcp_resource_read;
+pub mod mcp_schema;
+pub mod mcp_tool_use;
 pub mod powershell_driver;
 pub mod read;
 pub mod reference;
+pub mod skill;
 pub mod write;
 
 pub use ask_user::{
@@ -32,8 +36,14 @@ pub use glob::{GlobArgs, GlobError, GlobTool};
 pub use grep::{GrepArgs, GrepError, GrepTool};
 pub use image_question::{ImageInput, ImageQuestionResponder};
 pub use kill_shell::{KillShellArgs, KillShellError, KillShellTool};
+pub use mcp_resource_read::McpResourceReadTool;
+pub use mcp_schema::{McpSchemaTool, McpServerCatalog};
+pub use mcp_tool_use::{
+    McpAuthFailureNotifier, McpClientEntry, McpProgressNotifier, McpToolUseTool,
+};
 pub use read::{ReadArgs, ReadError, ReadTool, UrlByteFetcher, UrlBytes};
 pub use reference::ReferenceResolver;
+pub use skill::{SkillCatalogEntry, SkillTool};
 pub use write::{WriteArgs, WriteError, WriteTool};
 
 /// Classify a tool's IO-facing error into a rig execution error whose
