@@ -31,6 +31,7 @@ mod search_results;
 mod settings;
 pub mod settings_rows;
 pub mod skill_file;
+pub mod skill_rows;
 pub mod skills;
 pub mod snippet;
 pub mod soft_delete;

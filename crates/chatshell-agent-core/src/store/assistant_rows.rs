@@ -284,7 +284,7 @@ async fn clear_links(
 
 /// Tombstone an assistant's live links in `table`, then link `ids` in
 /// order; a pair that had a row (live or not) revives it.
-async fn replace_links(
+pub(crate) async fn replace_links(
     tx: &mut Transaction<'static, Sqlite>,
     (table, column): (&str, &str),
     assistant_id: &str,

@@ -963,6 +963,83 @@ impl From<chatshell_agent_core::store::participant_rows::AgentAvatarRow> for Sto
     }
 }
 
+/// A `skills` row, column for column (required tools and the files
+/// manifest as JSON text).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StoredSkill {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub source: String,
+    pub path: String,
+    pub icon: Option<String>,
+    pub required_tool_ids: Option<String>,
+    pub allow_model_invocation: Option<bool>,
+    pub allow_user_invocation: Option<bool>,
+    pub content_hash: Option<String>,
+    pub cached_instructions: Option<String>,
+    pub is_enabled: Option<bool>,
+    pub files_manifest: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+}
+
+impl From<chatshell_agent_core::store::skill_rows::SkillRow> for StoredSkill {
+    fn from(r: chatshell_agent_core::store::skill_rows::SkillRow) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            description: r.description,
+            source: r.source,
+            path: r.path,
+            icon: r.icon,
+            required_tool_ids: r.required_tool_ids,
+            allow_model_invocation: r.allow_model_invocation,
+            allow_user_invocation: r.allow_user_invocation,
+            content_hash: r.content_hash,
+            cached_instructions: r.cached_instructions,
+            is_enabled: r.is_enabled,
+            files_manifest: r.files_manifest,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            deleted_at: r.deleted_at,
+        }
+    }
+}
+
+impl From<StoredSkill> for chatshell_agent_core::store::skill_rows::SkillRow {
+    fn from(r: StoredSkill) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            description: r.description,
+            source: r.source,
+            path: r.path,
+            icon: r.icon,
+            required_tool_ids: r.required_tool_ids,
+            allow_model_invocation: r.allow_model_invocation,
+            allow_user_invocation: r.allow_user_invocation,
+            content_hash: r.content_hash,
+            cached_instructions: r.cached_instructions,
+            is_enabled: r.is_enabled,
+            files_manifest: r.files_manifest,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            deleted_at: r.deleted_at,
+        }
+    }
+}
+
+/// What a conversation without its own selections starts from.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct GlobalSelections {
+    /// Enabled MCP servers, by name.
+    pub mcp_server_ids: Vec<String>,
+    /// Enabled skills, by name.
+    pub skill_ids: Vec<String>,
+}
+
 /// What a recording left in the store.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RecordedReplyInfo {
@@ -1840,6 +1917,83 @@ impl ChatShellStore {
         let db = self.db.clone();
         let rows = blocking(async move { db.agent_avatar_rows().await })?;
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    // ---- Skills ----
+
+    /// Live skills by name, then source.
+    pub fn skills(&self) -> Result<Vec<StoredSkill>, StoreError> {
+        let db = self.db.clone();
+        let rows = blocking(async move { db.skill_rows().await })?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// Live skills among `ids`, in `ids` order.
+    pub fn skills_by_ids(&self, ids: Vec<String>) -> Result<Vec<StoredSkill>, StoreError> {
+        let db = self.db.clone();
+        let rows = blocking(async move { db.skill_rows_by_ids(&ids).await })?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub fn skill(&self, id: String) -> Result<Option<StoredSkill>, StoreError> {
+        let db = self.db.clone();
+        Ok(blocking(async move { db.skill_row(&id).await })?.map(Into::into))
+    }
+
+    /// The row holding a skill's name and source, live or a tombstone.
+    pub fn skill_by_name(
+        &self,
+        name: String,
+        source: String,
+    ) -> Result<Option<StoredSkill>, StoreError> {
+        let db = self.db.clone();
+        Ok(blocking(async move { db.skill_row_by_name(&name, &source).await })?.map(Into::into))
+    }
+
+    /// Whether a live user skill already lives in folder `path`.
+    pub fn skill_folder_taken(&self, path: String) -> Result<bool, StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.skill_folder_taken(&path).await })
+    }
+
+    /// Insert or update a skill by id (a tombstoned one comes back); the row
+    /// keeps its creation time.
+    pub fn put_skill(&self, skill: StoredSkill) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.put_skill_row(&skill.into()).await })
+    }
+
+    /// Turn live skills on or off; one already in that state is untouched.
+    pub fn set_skills_enabled(&self, ids: Vec<String>, enabled: bool) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.set_skill_rows_enabled(&ids, enabled).await })
+    }
+
+    /// Tombstone a skill (keeping its folder) and its assistant links.
+    pub fn delete_skill(&self, id: String) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.delete_skill_row(&id).await })
+    }
+
+    /// Make `skill_ids` an assistant's skill links, in order.
+    pub fn set_assistant_skills(
+        &self,
+        assistant_id: String,
+        skill_ids: Vec<String>,
+    ) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.set_assistant_skill_ids(&assistant_id, &skill_ids).await })
+    }
+
+    /// The enabled MCP servers and skills a conversation without its own
+    /// selections starts from.
+    pub fn global_selections(&self) -> Result<GlobalSelections, StoreError> {
+        let db = self.db.clone();
+        let (mcp_server_ids, skill_ids) = blocking(async move { db.global_selection_ids().await })?;
+        Ok(GlobalSelections {
+            mcp_server_ids,
+            skill_ids,
+        })
     }
 
     // ---- Compaction ----
