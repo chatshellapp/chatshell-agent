@@ -6,6 +6,7 @@
 mod adopt;
 mod assistants;
 mod attachments;
+pub mod catalog_rows;
 pub mod compactions;
 mod contexts;
 mod conversation_settings;

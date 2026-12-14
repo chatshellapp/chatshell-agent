@@ -593,6 +593,105 @@ impl From<StoredTool> for chatshell_agent_core::store::tool_rows::ToolRow {
     }
 }
 
+/// A `providers` row, column for column.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StoredProvider {
+    pub id: String,
+    pub name: String,
+    pub provider_type: String,
+    /// The key sealed under the synced master key.
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    pub api_style: Option<String>,
+    pub description: Option<String>,
+    pub is_enabled: Option<bool>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl From<chatshell_agent_core::store::catalog_rows::ProviderRow> for StoredProvider {
+    fn from(r: chatshell_agent_core::store::catalog_rows::ProviderRow) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            provider_type: r.provider_type,
+            api_key: r.api_key,
+            base_url: r.base_url,
+            api_style: r.api_style,
+            description: r.description,
+            is_enabled: r.is_enabled,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+impl From<StoredProvider> for chatshell_agent_core::store::catalog_rows::ProviderRow {
+    fn from(r: StoredProvider) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            provider_type: r.provider_type,
+            api_key: r.api_key,
+            base_url: r.base_url,
+            api_style: r.api_style,
+            description: r.description,
+            is_enabled: r.is_enabled,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+/// A `models` row, column for column.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StoredModel {
+    pub id: String,
+    pub name: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub description: Option<String>,
+    pub is_starred: Option<bool>,
+    pub is_deleted: Option<bool>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+}
+
+impl From<chatshell_agent_core::store::catalog_rows::ModelRow> for StoredModel {
+    fn from(r: chatshell_agent_core::store::catalog_rows::ModelRow) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            provider_id: r.provider_id,
+            model_id: r.model_id,
+            description: r.description,
+            is_starred: r.is_starred,
+            is_deleted: r.is_deleted,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            deleted_at: r.deleted_at,
+        }
+    }
+}
+
+impl From<StoredModel> for chatshell_agent_core::store::catalog_rows::ModelRow {
+    fn from(r: StoredModel) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            provider_id: r.provider_id,
+            model_id: r.model_id,
+            description: r.description,
+            is_starred: r.is_starred,
+            is_deleted: r.is_deleted,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            deleted_at: r.deleted_at,
+        }
+    }
+}
+
 /// What a recording left in the store.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RecordedReplyInfo {
@@ -1121,6 +1220,95 @@ impl ChatShellStore {
     pub fn delete_tool(&self, id: String) -> Result<(), StoreError> {
         let db = self.db.clone();
         blocking(async move { db.delete_tool_row(&id).await })
+    }
+
+    // ---- Providers and models ----
+
+    /// Live providers, oldest first.
+    pub fn providers(&self) -> Result<Vec<StoredProvider>, StoreError> {
+        let db = self.db.clone();
+        let rows = blocking(async move { db.provider_rows().await })?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub fn provider(&self, id: String) -> Result<Option<StoredProvider>, StoreError> {
+        let db = self.db.clone();
+        Ok(blocking(async move { db.provider_row(&id).await })?.map(Into::into))
+    }
+
+    /// The oldest live provider of a type.
+    pub fn provider_by_type(
+        &self,
+        provider_type: String,
+    ) -> Result<Option<StoredProvider>, StoreError> {
+        let db = self.db.clone();
+        Ok(blocking(async move { db.provider_row_by_type(&provider_type).await })?.map(Into::into))
+    }
+
+    /// Insert or update a provider by id (a tombstoned one comes back); the
+    /// row keeps its creation time.
+    pub fn put_provider(&self, provider: StoredProvider) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.put_provider_row(&provider.into()).await })
+    }
+
+    /// Tombstone a provider and its models.
+    pub fn delete_provider(&self, id: String) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.delete_provider_row(&id).await })
+    }
+
+    /// Every model row; `include_deleted` adds tombstones.
+    pub fn models(&self, include_deleted: bool) -> Result<Vec<StoredModel>, StoreError> {
+        let db = self.db.clone();
+        let rows = blocking(async move { db.model_rows(include_deleted).await })?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// A model row by id, live or not.
+    pub fn model(&self, id: String) -> Result<Option<StoredModel>, StoreError> {
+        let db = self.db.clone();
+        Ok(blocking(async move { db.model_row(&id).await })?.map(Into::into))
+    }
+
+    /// A provider's live models, starred first then by name, one per model id.
+    pub fn provider_models(&self, provider_id: String) -> Result<Vec<StoredModel>, StoreError> {
+        let db = self.db.clone();
+        let rows = blocking(async move { db.provider_model_rows(&provider_id).await })?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// Live model count per provider id.
+    pub fn model_counts(&self) -> Result<HashMap<String, i64>, StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.model_counts().await })
+    }
+
+    pub fn put_model(&self, model: StoredModel) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.put_model_row(&model.into()).await })
+    }
+
+    pub fn set_model_starred(&self, id: String, starred: bool) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.set_model_starred(&id, starred).await })
+    }
+
+    /// Reconcile a provider's live models to exactly `model_ids` (removed
+    /// ones become tombstones; a re-added one revives its old row).
+    pub fn sync_provider_models(
+        &self,
+        provider_id: String,
+        model_ids: Vec<String>,
+    ) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.sync_provider_models(&provider_id, &model_ids).await })
+    }
+
+    /// Live conversations a model takes part in, most recently updated first.
+    pub fn conversations_with_model(&self, model_id: String) -> Result<Vec<String>, StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.conversations_with_model(&model_id).await })
     }
 
     // ---- Compaction ----
