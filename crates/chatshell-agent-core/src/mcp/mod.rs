@@ -1,10 +1,9 @@
-//! MCP (Model Context Protocol) client layer shared across desktop and iOS.
+//! MCP (Model Context Protocol) client layer shared by all three apps.
 //!
-//! Only the HTTP (Streamable HTTP) transport is constructed here; STDIO stays
-//! desktop-only (iOS cannot spawn child processes) but reuses the handler,
-//! listing, call, and result helpers. OAuth flow stays platform-specific
-//! (desktop uses system browser + callback server, iOS uses
-//! ASWebAuthenticationSession).
+//! [`McpConnectionManager`] pools the connections to the configured servers
+//! (Streamable HTTP everywhere; STDIO where the app can spawn processes),
+//! keeps OAuth grants fresh and reacts to tool-list changes. The browser
+//! step of an OAuth sign-in stays with the app.
 //!
 //! Shared pieces:
 //! - [`ChatShellClientHandler`]: client identity + server notifications
@@ -17,15 +16,18 @@
 //! Auth token (bearer) is passed in via `McpHttpConfig`; the caller is
 //! responsible for obtaining it (plaintext, keychain, OAuth, etc.).
 
+pub mod auth_error;
 mod call;
 mod connection;
 mod elicitation;
 mod handler;
 mod listing;
+mod manager;
 pub mod oauth;
 mod prompt;
 mod resource;
 mod result;
+mod shell_path;
 mod types;
 
 pub use call::{
@@ -47,6 +49,11 @@ pub use listing::{
     list_all_resource_templates_bounded, list_all_resources_bounded, list_all_tools_bounded,
     paginate, supports_resources,
 };
+pub use manager::{
+    ConnectFailure, ConnectMultipleResult, McpConnectionManager, McpServerConnection,
+    McpTokenCipher, McpTokenStore, McpToolsChanged, McpToolsChangedHook, StoreKeysCipher,
+    TokenUpdate, sync_tool_definitions,
+};
 pub use prompt::{
     MAX_PROMPT_CHARS, McpPromptArgument, McpPromptInfo, get_prompt_text, list_all_prompts_bounded,
     render_prompt, scan_prompt_arguments, supports_prompts,
@@ -56,4 +63,5 @@ pub use resource::{
     scan_resource_uri,
 };
 pub use result::{MAX_STRUCTURED_CHARS, RenderedToolResult, render_call_tool_result};
+pub use shell_path::resolve_shell_path;
 pub use types::{McpResourceInfo, McpResourceTemplateInfo, McpToolInfo, McpToolResult};

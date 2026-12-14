@@ -11,6 +11,8 @@ rustls = ["reqwest/rustls", "rig/rustls"]
 ts = ["dep:ts-rs"]
 
 [dependencies]
+async-trait = "0.1"
+shell-words = "1"
 dirs = "5"
 # CJK segmentation for the shared local-FTS tokenizer; pinned to the same
 # 0.7 line desktop's tokenizer has always used so both platforms segment
@@ -52,7 +54,7 @@ image.workspace = true
 base64.workspace = true
 reqwest.workspace = true
 htmd.workspace = true
-rmcp.workspace = true
+rmcp = { workspace = true, features = ["transport-child-process"] }
 readability.workspace = true
 rig.workspace = true
 serde.workspace = true
@@ -91,7 +93,7 @@ windows-sys = { version = "0.59", features = [
 [dev-dependencies]
 tempfile = "3"
 # In-memory duplex transport for the MCP wire tests (tests/mcp_wire.rs).
-rmcp = { workspace = true, features = ["transport-async-rw"] }
+rmcp = { workspace = true, features = ["transport-async-rw", "server"] }
 eventsource-stream = "0.2"
 bytes = "1"
 flate2 = "1"
