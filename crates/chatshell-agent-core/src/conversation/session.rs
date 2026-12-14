@@ -176,7 +176,10 @@ impl Session {
                                 permission,
                                 &cancellation,
                                 emit_gate.clone(),
-                                |mode| observer(SessionEvent::AutoMode(mode)),
+                                {
+                                    let observer = observer.clone();
+                                    move |mode| observer(SessionEvent::AutoMode(mode))
+                                },
                                 row_ids.clone(),
                             )
                             .await,

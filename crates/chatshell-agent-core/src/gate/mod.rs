@@ -10,13 +10,17 @@
 //! command (or a timeout, or stream-end cancellation). Classify goes to
 //! the turn's auto-mode judge ([`JudgeSession`]: zero prompts, a marker
 //! per judgment); `auto` without an eligible judge runs as `ask`, which
-//! carries the jail wherever a backend exists (ADR 08). In jailed `ask`, a
+//! carries the jail wherever a backend exists (ADR 08). A turn's judge is
+//! probed lazily, at the first tool call whose outcome depends on it
+//! ([`JudgeSession::deferred`]), so turns without such a call never send
+//! the capability check. In jailed `ask`, a
 //! bash prompt for an escape authorizes the same per-execution delta an
 //! `auto` allow would. Denials become `ToolCallAction::Skip`, so the model
 //! receives the reason as the tool result and can adapt.
 
 use crate::judgment::engine::{
-    self as review_engine, JudgeModel, JudgeParams, Review, ReviewFailure, ReviewOutcome,
+    self as review_engine, Eligibility, JudgeModel, JudgeParams, Review, ReviewFailure,
+    ReviewOutcome,
 };
 use crate::judgment::log::{DecisionLog, DecisionRecord};
 use crate::judgment::ruleset::Posture;
@@ -36,6 +40,7 @@ use crate::tools::bash_sandbox::{
     EscalationDecision, EscalationKind, EscalationRequest, ExecutionDelta, ExecutionDeltas,
     SandboxEscalator,
 };
+use futures::future::BoxFuture;
 use rig::agent::{
     AgentHook, HookContext, ModelTurnAction, ModelTurnFinished, ToolCall, ToolCallAction,
     ToolResultAction, ToolResultEvent,
@@ -101,9 +106,19 @@ pub fn effective_mode(
     }
 }
 
+/// The capability probe of a turn's judge, run at most once: the model's
+/// eligibility (and the parameters that worked) for this turn.
+pub type JudgeProbe = Box<dyn FnOnce(CancellationToken) -> BoxFuture<'static, Eligibility> + Send>;
+
 /// One turn's auto-mode judge (classifier `auto`).
 pub struct JudgeSession {
     model: Arc<dyn JudgeModel>,
+    /// Whether the model judges this turn: known up front for a judge
+    /// built from a finished probe, else set by `probe` when the gate
+    /// first needs it.
+    eligible: tokio::sync::OnceCell<bool>,
+    /// The pending capability probe of a deferred judge.
+    probe: Mutex<Option<JudgeProbe>>,
     /// Raised in place when a review needed a larger output bound.
     params: Mutex<JudgeParams>,
     /// The model's eligibility-cache key: a raised bound is kept there for
@@ -151,6 +166,8 @@ impl Drop for JudgeSession {
 }
 
 impl JudgeSession {
+    /// A judge already known to be eligible with `params`.
+    #[cfg(test)]
     pub fn new(
         model: Arc<dyn JudgeModel>,
         params: JudgeParams,
@@ -159,8 +176,57 @@ impl JudgeSession {
         log: Option<DecisionLog>,
         cancel: CancellationToken,
     ) -> Arc<Self> {
+        Self::build(
+            model,
+            params,
+            Some(true),
+            None,
+            posture,
+            history,
+            log,
+            cancel,
+        )
+    }
+
+    /// A judge whose eligibility is not known yet: `probe` runs once, at
+    /// the first tool call whose outcome depends on it (see
+    /// [`PermissionGate::settle`]). Until then nothing is sent to the
+    /// model, so a turn without such a call never loads it for review.
+    pub fn deferred(
+        model: Arc<dyn JudgeModel>,
+        probe: JudgeProbe,
+        posture: Posture,
+        history: Vec<TranscriptEntry>,
+        log: Option<DecisionLog>,
+        cancel: CancellationToken,
+    ) -> Arc<Self> {
+        Self::build(
+            model,
+            JudgeParams::default(),
+            None,
+            Some(probe),
+            posture,
+            history,
+            log,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        model: Arc<dyn JudgeModel>,
+        params: JudgeParams,
+        eligible: Option<bool>,
+        probe: Option<JudgeProbe>,
+        posture: Posture,
+        history: Vec<TranscriptEntry>,
+        log: Option<DecisionLog>,
+        cancel: CancellationToken,
+    ) -> Arc<Self> {
         Arc::new(Self {
             model,
+            eligible: tokio::sync::OnceCell::new_with(eligible),
+            probe: Mutex::new(probe),
             params: Mutex::new(params),
             budget_key: Mutex::new(None),
             posture: Mutex::new(posture),
@@ -172,6 +238,33 @@ impl JudgeSession {
             bash_calls: Mutex::new(HashMap::new()),
             prefetched: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Whether the model judges this turn, probing it on first call.
+    /// Concurrent callers share one probe. An eligible probe's parameters
+    /// become the session's.
+    async fn resolve(&self) -> bool {
+        *self
+            .eligible
+            .get_or_init(|| async {
+                let probe = self.probe.lock().unwrap().take();
+                let Some(probe) = probe else {
+                    return false;
+                };
+                match probe(self.cancel.clone()).await {
+                    Eligibility::Eligible(params) => {
+                        *self.params.lock().unwrap() = params;
+                        true
+                    }
+                    Eligibility::Ineligible { .. } => false,
+                }
+            })
+            .await
+    }
+
+    /// Whether the model judges this turn, if already known.
+    fn resolved(&self) -> Option<bool> {
+        self.eligible.get().copied()
     }
 
     /// Name the model's eligibility-cache entry, so a raised output bound
@@ -291,7 +384,9 @@ pub struct GateEnvironment {
     pub network_flag: Option<Arc<AtomicBool>>,
     /// The conversation scratch directory (a jail writable root).
     pub scratch_dir: Option<PathBuf>,
-    /// The auto-mode judge, when `auto` resolved to judged.
+    /// The auto-mode judge of an `auto` turn. A deferred judge is probed
+    /// at the first tool call that needs it; `auto` without a judge, or
+    /// with one that turns out ineligible, runs as `ask`.
     pub judge: Option<Arc<JudgeSession>>,
     /// Per-execution jail deltas, shared with the bash tool: authorized by
     /// a judge's allow, a run-anyway, or (jailed `ask`) an approved escape
@@ -437,8 +532,9 @@ pub enum CheckOutcome {
     Deny(String),
 }
 
-/// One turn's gate: fixed mode, conversation-scoped grants, and the
-/// shared registry + emitter.
+/// One turn's gate: the requested mode (`auto` settles to judged `auto`
+/// or `ask` once per turn), conversation-scoped grants, and the shared
+/// registry + emitter.
 pub struct PermissionGate {
     conversation_id: String,
     mode: PermissionMode,
@@ -591,6 +687,83 @@ impl PermissionGate {
         );
     }
 
+    /// The mode this turn runs in and its judge, probing a deferred judge
+    /// first: judged `auto` when the judge is eligible, else `ask`
+    /// (`auto` never runs unjudged). Other modes have no judge.
+    async fn settle(&self) -> (PermissionMode, Option<Arc<JudgeSession>>) {
+        if self.mode != PermissionMode::Auto {
+            return (self.mode, None);
+        }
+        let judge = match &self.environment.judge {
+            Some(judge) if judge.resolve().await => Some(judge.clone()),
+            _ => None,
+        };
+        self.settled_as(judge)
+    }
+
+    /// [`Self::settle`] without probing: `None` while a deferred judge has
+    /// not been probed.
+    fn settled(&self) -> Option<(PermissionMode, Option<Arc<JudgeSession>>)> {
+        if self.mode != PermissionMode::Auto {
+            return Some((self.mode, None));
+        }
+        let judge = match &self.environment.judge {
+            Some(judge) => judge.resolved()?.then(|| judge.clone()),
+            None => None,
+        };
+        Some(self.settled_as(judge))
+    }
+
+    fn settled_as(
+        &self,
+        judge: Option<Arc<JudgeSession>>,
+    ) -> (PermissionMode, Option<Arc<JudgeSession>>) {
+        let resolution = match judge {
+            Some(_) => review_engine::AutoResolution::Judged,
+            None => review_engine::AutoResolution::Ask,
+        };
+        (effective_mode(self.mode, resolution), judge)
+    }
+
+    /// Whether gating this call needs the turn's mode settled: anything
+    /// `ask` and `auto` might decide differently, and every bash command
+    /// (run-anyway overrides and sandbox denials go through the judge).
+    /// Calls both modes allow (read-only tools, the question dialog) run
+    /// without probing the judge.
+    fn needs_settled_mode(
+        &self,
+        ctx: &GateContext,
+        grants: &SessionGrants,
+        tool_name: &str,
+        args: &Value,
+    ) -> bool {
+        if tool_name == "bash" && args.get("command").and_then(Value::as_str).is_some() {
+            return true;
+        }
+        let allowed_in = |mode| {
+            matches!(
+                resolve_in(mode, ctx, tool_name, args, grants),
+                GateDecision::Allow
+            )
+        };
+        !(allowed_in(PermissionMode::Ask) && allowed_in(PermissionMode::Auto))
+    }
+
+    /// Settle the turn's mode if any of `calls` needs it.
+    pub async fn settle_for(&self, calls: &[(String, Value)]) {
+        if self.settled().is_some() {
+            return;
+        }
+        let ctx = self.context();
+        let grants = self.grants_snapshot();
+        if calls
+            .iter()
+            .any(|(tool_name, args)| self.needs_settled_mode(&ctx, &grants, tool_name, args))
+        {
+            self.settle().await;
+        }
+    }
+
     /// Gate one tool call; Prompt decisions round-trip through the UI.
     #[cfg(test)]
     pub async fn check(&self, tool_name: &str, args: &Value) -> CheckOutcome {
@@ -622,12 +795,14 @@ impl PermissionGate {
         tool_name: &str,
         args: &Value,
     ) -> (CheckOutcome, String) {
-        let judge = self.environment.judge.clone();
+        // The session keeps this turn's tool inputs whether or not it
+        // judges; only a settled, eligible judge decides.
+        let session = self.environment.judge.clone();
         let command = (tool_name == "bash")
             .then(|| args.get("command").and_then(Value::as_str))
             .flatten();
-        if let (Some(judge), Some(command)) = (&judge, command) {
-            judge.bash_calls.lock().unwrap().insert(
+        if let (Some(session), Some(command)) = (&session, command) {
+            session.bash_calls.lock().unwrap().insert(
                 command.to_string(),
                 BashCall {
                     tool_call_id: tool_call_id.map(str::to_string),
@@ -636,10 +811,17 @@ impl PermissionGate {
             );
         }
         let ctx = self.context();
-        let decision = resolve_in(self.mode, &ctx, tool_name, args, &self.grants_snapshot());
+        let grants = self.grants_snapshot();
+        let (mode, judge) = match self.settled() {
+            Some(settled) => settled,
+            None if self.needs_settled_mode(&ctx, &grants, tool_name, args) => self.settle().await,
+            // Both modes allow this call: no need to probe the judge yet.
+            None => (PermissionMode::Ask, None),
+        };
+        let decision = resolve_in(mode, &ctx, tool_name, args, &grants);
         let (outcome, source) = match decision {
             GateDecision::Allow => {
-                let mut source = allow_source(self.mode, &ctx, tool_name, args).to_string();
+                let mut source = allow_source(mode, &ctx, tool_name, args).to_string();
                 // Run-anyway on a sandbox denial: the command runs once
                 // outside the sandbox.
                 if let (Some(_), Some(command)) = (&judge, command)
@@ -695,8 +877,8 @@ impl PermissionGate {
                     .await
             }
         };
-        if let Some(judge) = &judge {
-            judge.push_turn_input(tool_name, args);
+        if let Some(session) = &session {
+            session.push_turn_input(tool_name, args);
         }
         (outcome, source)
     }
@@ -711,9 +893,10 @@ impl PermissionGate {
     /// finishes. Each is started now; the call's gate uses it only if its
     /// inputs are unchanged when the call is decided
     /// ([`JudgeSession::take_prefetched`]). Markers, the decision log, and
-    /// deltas still happen at decision time, in call order.
+    /// deltas still happen at decision time, in call order. Nothing is
+    /// started before the turn's mode is settled ([`Self::settle_for`]).
     pub fn prefetch_reviews(&self, calls: &[(String, Value)]) {
-        let Some(judge) = self.environment.judge.clone() else {
+        let Some((mode, Some(judge))) = self.settled() else {
             return;
         };
         let ctx = self.context();
@@ -724,7 +907,7 @@ impl PermissionGate {
         let mut started = Vec::new();
         for (tool_name, args) in calls {
             if let GateDecision::Classify(request) =
-                resolve_in(self.mode, &ctx, tool_name, args, &grants)
+                resolve_in(mode, &ctx, tool_name, args, &grants)
             {
                 let transcript = judge.transcript_with(&ahead);
                 let task = tokio::spawn(timed_review(
@@ -1264,7 +1447,7 @@ impl PermissionGate {
         // Judged auto never shows the FR-18 card: the denial becomes a
         // tool-result annotation plus a `jail-denied` marker whose
         // run-anyway retries once outside the sandbox.
-        if let Some(judge) = self.environment.judge.clone() {
+        if let (_, Some(judge)) = self.settle().await {
             self.report_jail_denial(&judge, &request);
             return EscalationDecision::Reported;
         }
@@ -1534,7 +1717,8 @@ impl PermissionHook {
 
 impl AgentHook for PermissionHook {
     /// The model's turn is complete and its tool calls are about to run
-    /// one by one: start their reviews together.
+    /// one by one: settle the turn's mode if they need it (the deferred
+    /// judge's probe), then start their reviews together.
     fn on_model_turn_finished(
         &self,
         _ctx: &HookContext,
@@ -1550,10 +1734,14 @@ impl AgentHook for PermissionHook {
                 _ => None,
             })
             .collect();
-        if !calls.is_empty() {
-            self.gate.prefetch_reviews(&calls);
+        let gate = self.gate.clone();
+        async move {
+            if !calls.is_empty() {
+                gate.settle_for(&calls).await;
+                gate.prefetch_reviews(&calls);
+            }
+            ModelTurnAction::Continue
         }
-        async { ModelTurnAction::Continue }
     }
 
     fn on_tool_call(

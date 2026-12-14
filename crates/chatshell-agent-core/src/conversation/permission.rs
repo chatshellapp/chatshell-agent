@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::gate::{
-    ApprovalAnswer, ApprovalRegistry, GateEnvironment, GrantStore, JudgeSession,
+    ApprovalAnswer, ApprovalRegistry, GateEnvironment, GrantStore, JudgeProbe, JudgeSession,
     PERMISSION_RESOLVED_EVENT, PermissionEmitter, PermissionGate, effective_mode,
 };
 use crate::judgment::engine::{Eligibility, JudgeParams, probe_with};
@@ -115,28 +115,20 @@ impl SessionGate {
         recheck: bool,
         cancel: &CancellationToken,
     ) -> Eligibility {
-        let key = judge.cache_key();
-        if recheck {
-            self.review.eligibility_cache().invalidate(&key);
-        }
-        self.review
-            .eligibility()
-            .get_or_probe(&key, cancel, || async {
-                let candidates = judge.thinking_candidates();
-                probe_with(judge, JudgeParams::default(), &candidates, cancel).await
-            })
-            .await
+        eligibility_of(&self.review, judge, recheck, cancel).await
     }
 
-    /// Build a turn's gate. `auto` first resolves the judge (reported
-    /// through `on_auto_mode`); without an eligible judge the turn runs as
-    /// `ask`. Gate events go to `emit`.
+    /// Build a turn's gate. In `auto` the judge is probed lazily, at the
+    /// turn's first tool call whose outcome depends on it (a turn without
+    /// one never sends the capability check); how it resolved is reported
+    /// through `on_auto_mode` then. Without an eligible judge the turn runs
+    /// as `ask`. Gate events go to `emit`.
     pub async fn prepare(
         &self,
         permission: TurnPermission,
         cancel: &CancellationToken,
         emit: Arc<dyn Fn(GateEvent) + Send + Sync>,
-        on_auto_mode: impl FnOnce(AutoModeResolution),
+        on_auto_mode: impl FnOnce(AutoModeResolution) + Send + 'static,
     ) -> Arc<PermissionGate> {
         self.prepare_recorded(permission, cancel, emit, on_auto_mode, None)
             .await
@@ -149,56 +141,51 @@ impl SessionGate {
         permission: TurnPermission,
         cancel: &CancellationToken,
         emit: Arc<dyn Fn(GateEvent) + Send + Sync>,
-        on_auto_mode: impl FnOnce(AutoModeResolution),
+        on_auto_mode: impl FnOnce(AutoModeResolution) + Send + 'static,
         call_ids: Option<crate::conversation::recorder::RowIds>,
     ) -> Arc<PermissionGate> {
         let mut judge_session = None;
         let mut mode = permission.mode;
         if mode == PermissionMode::Auto {
-            let resolution = match &permission.judge {
-                Some(judge) => match self.eligibility(judge, false, cancel).await {
-                    Eligibility::Eligible(params) => {
-                        let posture = Posture {
-                            os: std::env::consts::OS.to_string(),
-                            workspace: None,
-                            jail: JailProfile::Absent,
-                            mcp_servers: permission.mcp_servers.clone(),
-                        };
-                        let session = JudgeSession::new(
-                            Arc::new(judge.clone()),
-                            params,
-                            posture,
-                            permission.history.clone(),
-                            None,
-                            cancel.clone(),
-                        );
-                        session.set_budget_key(judge.cache_key());
-                        judge_session = Some(session);
-                        AutoModeResolution {
-                            eligible: true,
-                            cause: None,
-                            reason: None,
-                            judge: crate::judgment::engine::JudgeModel::label(judge),
-                        }
-                    }
-                    Eligibility::Ineligible { reason, cause } => AutoModeResolution {
+            match &permission.judge {
+                Some(judge) => {
+                    let posture = Posture {
+                        os: std::env::consts::OS.to_string(),
+                        workspace: None,
+                        jail: JailProfile::Absent,
+                        mcp_servers: permission.mcp_servers.clone(),
+                    };
+                    let review = self.review.clone();
+                    let probed = judge.clone();
+                    let probe: JudgeProbe = Box::new(move |cancel| {
+                        Box::pin(async move {
+                            let eligibility =
+                                eligibility_of(&review, &probed, false, &cancel).await;
+                            on_auto_mode(resolution_of(&probed, &eligibility));
+                            eligibility
+                        })
+                    });
+                    let session = JudgeSession::deferred(
+                        Arc::new(judge.clone()),
+                        probe,
+                        posture,
+                        permission.history.clone(),
+                        None,
+                        cancel.clone(),
+                    );
+                    session.set_budget_key(judge.cache_key());
+                    judge_session = Some(session);
+                }
+                None => {
+                    mode = effective_mode(mode, crate::judgment::engine::AutoResolution::Ask);
+                    on_auto_mode(AutoModeResolution {
                         eligible: false,
-                        cause: Some(cause.as_str().to_string()),
-                        reason: Some(reason),
-                        judge: crate::judgment::engine::JudgeModel::label(judge),
-                    },
-                },
-                None => AutoModeResolution {
-                    eligible: false,
-                    cause: None,
-                    reason: Some("No judge model.".to_string()),
-                    judge: String::new(),
-                },
-            };
-            if judge_session.is_none() {
-                mode = effective_mode(mode, crate::judgment::engine::AutoResolution::Ask);
+                        cause: None,
+                        reason: Some("No judge model.".to_string()),
+                        judge: String::new(),
+                    });
+                }
             }
-            on_auto_mode(resolution);
         }
         let emitter: PermissionEmitter = Arc::new(move |event: &str, payload: Value| {
             emit(GateEvent {
@@ -254,6 +241,46 @@ impl SessionGate {
             });
         }
         self.review.clear_overrides(conversation_id);
+    }
+}
+
+/// `judge`'s eligibility through `review`'s cache, probing on a miss
+/// (concurrent callers share the probe).
+async fn eligibility_of(
+    review: &ReviewState,
+    judge: &GenerationJudge,
+    recheck: bool,
+    cancel: &CancellationToken,
+) -> Eligibility {
+    let key = judge.cache_key();
+    if recheck {
+        review.eligibility_cache().invalidate(&key);
+    }
+    review
+        .eligibility()
+        .get_or_probe(&key, cancel, || async {
+            let candidates = judge.thinking_candidates();
+            probe_with(judge, JudgeParams::default(), &candidates, cancel).await
+        })
+        .await
+}
+
+/// How `auto` resolved for `judge`, as the host reports it.
+fn resolution_of(judge: &GenerationJudge, eligibility: &Eligibility) -> AutoModeResolution {
+    let label = crate::judgment::engine::JudgeModel::label(judge);
+    match eligibility {
+        Eligibility::Eligible(_) => AutoModeResolution {
+            eligible: true,
+            cause: None,
+            reason: None,
+            judge: label,
+        },
+        Eligibility::Ineligible { reason, cause } => AutoModeResolution {
+            eligible: false,
+            cause: Some(cause.as_str().to_string()),
+            reason: Some(reason.clone()),
+            judge: label,
+        },
     }
 }
 
@@ -456,16 +483,21 @@ mod tests {
     async fn auto_without_a_judge_runs_as_ask() {
         let gate = SessionGate::new();
         let (events, emit) = recorder();
-        let mut resolved = None;
+        let resolved = Arc::new(Mutex::new(None));
+        let slot = resolved.clone();
         let turn = gate
             .prepare(
                 permission("conv-auto", PermissionMode::Auto),
                 &CancellationToken::new(),
                 emit,
-                |mode| resolved = Some(mode),
+                move |mode| *slot.lock().unwrap() = Some(mode),
             )
             .await;
-        let resolved = resolved.expect("auto reports how it resolved");
+        let resolved = resolved
+            .lock()
+            .unwrap()
+            .take()
+            .expect("auto reports how it resolved");
         assert!(!resolved.eligible);
         let check = tokio::spawn(async move {
             turn.check_call(Some("c1"), "mcp_tool_use", &mcp_call())

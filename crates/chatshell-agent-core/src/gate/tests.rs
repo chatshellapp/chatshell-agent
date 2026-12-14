@@ -1664,3 +1664,161 @@ async fn a_recorded_turn_gates_calls_under_their_row_ids() {
     assert_ne!(row_id, "call_1");
     assert_eq!(uuid::Uuid::parse_str(&row_id).unwrap().get_version_num(), 7);
 }
+
+/// An `auto` gate whose judge is deferred: `probes` counts capability
+/// probes, each of which returns `eligibility`.
+struct DeferredFixture {
+    gate: Arc<PermissionGate>,
+    judge: Arc<ScriptedJudge>,
+    probes: Arc<std::sync::atomic::AtomicUsize>,
+    registry: Arc<ApprovalRegistry>,
+    captured: Capture,
+    _workspace: tempfile::TempDir,
+}
+
+fn deferred_fixture(
+    judge: Arc<ScriptedJudge>,
+    eligibility: review_engine::Eligibility,
+) -> DeferredFixture {
+    let workspace = tempfile::tempdir().unwrap();
+    let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = probes.clone();
+    let probe: JudgeProbe = Box::new(move |_cancel| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { eligibility })
+    });
+    let session = JudgeSession::deferred(
+        judge.clone(),
+        probe,
+        Posture {
+            os: "macos".into(),
+            workspace: Some(workspace.path().display().to_string()),
+            jail: crate::judgment::JailProfile::Absent,
+            mcp_servers: Vec::new(),
+        },
+        vec![TranscriptEntry::User {
+            text: "tidy the notes".into(),
+        }],
+        None,
+        CancellationToken::new(),
+    );
+    let registry = ApprovalRegistry::new();
+    let (emitter, captured) = test_emitter();
+    let gate = PermissionGate::with_environment(
+        "conv-deferred".to_string(),
+        PermissionMode::Auto,
+        Arc::new(Mutex::new(HashMap::new())),
+        registry.clone(),
+        emitter,
+        GateEnvironment {
+            workspace: Some(workspace.path().to_path_buf()),
+            network_flag: Some(Arc::new(AtomicBool::new(false))),
+            judge: Some(session),
+            ..GateEnvironment::default()
+        },
+    );
+    DeferredFixture {
+        gate,
+        judge,
+        probes,
+        registry,
+        captured,
+        _workspace: workspace,
+    }
+}
+
+fn eligible() -> review_engine::Eligibility {
+    review_engine::Eligibility::Eligible(JudgeParams::default())
+}
+
+fn ineligible() -> review_engine::Eligibility {
+    review_engine::Eligibility::Ineligible {
+        reason: "The model did not return a structured verdict.".into(),
+        cause: review_engine::IneligibleCause::NoVerdict,
+    }
+}
+
+fn inside(f: &DeferredFixture, name: &str) -> String {
+    f._workspace.path().join(name).display().to_string()
+}
+
+#[tokio::test]
+async fn deferred_judge_is_not_probed_for_calls_both_modes_allow() {
+    let f = deferred_fixture(ScriptedJudge::new(vec![]), eligible());
+    let read = json!({ "path": inside(&f, "notes.md") });
+    assert_eq!(f.gate.check("read", &read).await, CheckOutcome::Allow);
+    f.gate
+        .settle_for(&[("read".to_string(), read.clone())])
+        .await;
+    f.gate.prefetch_reviews(&[("read".to_string(), read)]);
+    assert_eq!(f.probes.load(Ordering::SeqCst), 0);
+    assert_eq!(f.judge.calls(), 0);
+    assert!(no_prompts(&f.captured));
+}
+
+#[tokio::test]
+async fn deferred_judge_is_probed_once_at_the_first_call_that_needs_it() {
+    let f = deferred_fixture(
+        ScriptedJudge::new(vec![JUDGE_ALLOW, JUDGE_ALLOW]),
+        eligible(),
+    );
+    assert_eq!(
+        f.gate.check("bash", &bash("ls -la")).await,
+        CheckOutcome::Allow
+    );
+    assert_eq!(
+        f.gate.check("bash", &bash("git status")).await,
+        CheckOutcome::Allow
+    );
+    assert_eq!(f.probes.load(Ordering::SeqCst), 1);
+    assert_eq!(f.judge.calls(), 2, "an eligible judge decides");
+    assert!(no_prompts(&f.captured));
+}
+
+#[tokio::test]
+async fn model_turn_settles_the_mode_before_starting_reviews() {
+    let f = deferred_fixture(ScriptedJudge::new(vec![JUDGE_ALLOW]), eligible());
+    let calls = [("bash".to_string(), bash("ls -la"))];
+    f.gate.prefetch_reviews(&calls);
+    assert_eq!(
+        f.judge.calls(),
+        0,
+        "nothing starts before the mode is settled"
+    );
+    f.gate.settle_for(&calls).await;
+    f.gate.prefetch_reviews(&calls);
+    assert_eq!(f.probes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        f.gate.check("bash", &bash("ls -la")).await,
+        CheckOutcome::Allow
+    );
+    assert_eq!(f.judge.calls(), 1, "the call uses the prefetched review");
+}
+
+#[tokio::test]
+async fn ineligible_deferred_judge_runs_the_turn_as_ask() {
+    let f = deferred_fixture(ScriptedJudge::new(vec![JUDGE_ALLOW]), ineligible());
+    // `auto` would allow a workspace edit outright; `ask` confirms it.
+    let gate = f.gate.clone();
+    let args = json!({ "path": inside(&f, "notes.md"), "content": "x" });
+    let task = tokio::spawn(async move { gate.check("write", &args).await });
+    answer_when_prompted(&f.registry, &f.captured, ApprovalDecision::AllowOnce, 0).await;
+    assert_eq!(task.await.unwrap(), CheckOutcome::Allow);
+    // A command the judge would review is confirmed instead.
+    let gate = f.gate.clone();
+    let task = tokio::spawn(async move { gate.check("bash", &bash("ls -la")).await });
+    answer_when_prompted(&f.registry, &f.captured, ApprovalDecision::Deny, 1).await;
+    assert!(matches!(task.await.unwrap(), CheckOutcome::Deny(_)));
+    assert_eq!(f.probes.load(Ordering::SeqCst), 1);
+    assert_eq!(f.judge.calls(), 0);
+}
+
+#[tokio::test]
+async fn eligible_deferred_judge_keeps_auto_semantics() {
+    let f = deferred_fixture(ScriptedJudge::new(vec![]), eligible());
+    let args = json!({ "path": inside(&f, "notes.md"), "content": "x" });
+    assert_eq!(f.gate.check("write", &args).await, CheckOutcome::Allow);
+    assert_eq!(f.probes.load(Ordering::SeqCst), 1);
+    assert_eq!(f.judge.calls(), 0, "workspace edits need no review");
+    assert!(no_prompts(&f.captured));
+}
