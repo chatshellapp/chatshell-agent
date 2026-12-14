@@ -42,6 +42,11 @@ impl std::fmt::Debug for TurnMcp {
 /// What a turn's MCP servers report to the host.
 #[derive(Debug, Clone, PartialEq)]
 pub enum McpTurnEvent {
+    /// The turn waits for these servers (no fresh connection to reuse);
+    /// each is reported again by `Settled` as it connects or fails.
+    Waiting { server_names: Vec<String> },
+    /// A server the turn waited for connected or failed.
+    Settled { server_name: String },
     /// Servers the turn could not use: rejected credentials (after any
     /// silent refresh; `(id, name)`, the user signs in again) and any other
     /// failure (names). Reported once, before the model runs.
@@ -89,7 +94,30 @@ pub(crate) async fn prepare(
             .map(|s| s.name.clone())
             .collect(),
     };
-    let Some(loaded) = load_mcp_tools(&mcp.manager, &mcp.servers, &|_| {}).await else {
+    let mut waiting = Vec::new();
+    for server in mcp
+        .servers
+        .iter()
+        .filter(|s| s.r#type == "mcp" && s.is_enabled)
+    {
+        if !mcp.manager.has_fresh_connection(&server.id).await {
+            waiting.push(server.name.clone());
+        }
+    }
+    if !waiting.is_empty() {
+        emit(McpTurnEvent::Waiting {
+            server_names: waiting.clone(),
+        });
+    }
+    let settled_emit = emit.clone();
+    let on_ready = move |server: &Tool| {
+        if waiting.contains(&server.name) {
+            settled_emit(McpTurnEvent::Settled {
+                server_name: server.name.clone(),
+            });
+        }
+    };
+    let Some(loaded) = load_mcp_tools(&mcp.manager, &mcp.servers, &on_ready).await else {
         return prepared;
     };
     if !loaded.needs_auth.is_empty() || !loaded.unreachable.is_empty() {

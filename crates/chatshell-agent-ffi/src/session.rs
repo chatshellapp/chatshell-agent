@@ -341,6 +341,14 @@ pub enum TurnEvent {
         discarded: bool,
         tokens: Option<i64>,
     },
+    /// The turn waits for these MCP servers to connect (by name).
+    McpServersWaiting {
+        server_names: Vec<String>,
+    },
+    /// A server the turn waited for connected or failed.
+    McpServerSettled {
+        server_name: String,
+    },
     /// MCP servers the turn could not use, before the model runs:
     /// rejected credentials (the user signs in again) and other failures.
     McpServersUnavailable {
@@ -528,6 +536,8 @@ impl From<SessionEvent> for TurnEvent {
 fn mcp_event(event: chatshell_agent_core::conversation::mcp::McpTurnEvent) -> TurnEvent {
     use chatshell_agent_core::conversation::mcp::McpTurnEvent;
     match event {
+        McpTurnEvent::Waiting { server_names } => TurnEvent::McpServersWaiting { server_names },
+        McpTurnEvent::Settled { server_name } => TurnEvent::McpServerSettled { server_name },
         McpTurnEvent::Unavailable {
             needs_auth,
             unreachable,
@@ -917,6 +927,8 @@ mod tests {
                 TurnEvent::Finished { .. } => "finished",
                 TurnEvent::Failed { .. } => "failed",
                 TurnEvent::ReplyRecorded { .. } => "recorded",
+                TurnEvent::McpServersWaiting { .. } => "mcp-waiting",
+                TurnEvent::McpServerSettled { .. } => "mcp-settled",
                 TurnEvent::McpServersUnavailable { .. } => "mcp-unavailable",
                 TurnEvent::McpServersConnected { .. } => "mcp-connected",
                 TurnEvent::McpAuthFailed { .. } => "mcp-auth-failed",
