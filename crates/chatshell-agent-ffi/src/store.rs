@@ -401,6 +401,22 @@ impl ReplyRecording {
 }
 
 impl ChatShellStore {
+    /// A recording whose writes refresh this store's subscriptions.
+    fn recording(
+        &self,
+        recorder: chatshell_agent_core::conversation::recorder::TurnRecorder,
+    ) -> Arc<ReplyRecording> {
+        let db = self.db.clone();
+        let hub = self.hub.clone();
+        let recorder = recorder.on_change(Arc::new(move |conversation_id: &str| {
+            refresh(&db, &hub, Change::Messages(conversation_id.to_string()))
+        }));
+        Arc::new(ReplyRecording {
+            recorder: Mutex::new(Some(recorder)),
+            saved: tokio::sync::watch::channel(None).0,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn database(&self) -> Database {
         self.db.clone()
@@ -454,19 +470,34 @@ impl ChatShellStore {
     /// calls and text between them as it runs, restamps the reply when it
     /// ends, and removes the placeholder when it produced nothing.
     pub fn record_reply(&self, message_id: String) -> Arc<ReplyRecording> {
-        let db = self.db.clone();
-        let hub = self.hub.clone();
-        let recorder = chatshell_agent_core::conversation::recorder::TurnRecorder::new(
-            self.db.clone(),
-            message_id,
+        self.recording(
+            chatshell_agent_core::conversation::recorder::TurnRecorder::new(
+                self.db.clone(),
+                message_id,
+            ),
         )
-        .on_change(Arc::new(move |conversation_id: &str| {
-            refresh(&db, &hub, Change::Messages(conversation_id.to_string()))
-        }));
-        Arc::new(ReplyRecording {
-            recorder: Mutex::new(Some(recorder)),
-            saved: tokio::sync::watch::channel(None).0,
-        })
+    }
+
+    /// [`ChatShellStore::record_reply`] for a reply that does not exist yet:
+    /// the turn writes `reply` (its id, the user message it answers as
+    /// `parent_id`, its sender) on its first output, so a turn that fails
+    /// before any output leaves no row at all.
+    pub fn record_new_reply(&self, reply: NewMessage) -> Result<Arc<ReplyRecording>, StoreError> {
+        let parent_id = reply.parent_id.ok_or_else(|| StoreError::Failed {
+            message: "a new reply needs the user message it answers".to_string(),
+        })?;
+        Ok(self.recording(
+            chatshell_agent_core::conversation::recorder::TurnRecorder::new_reply(
+                self.db.clone(),
+                chatshell_agent_core::conversation::recorder::NewReply {
+                    id: reply.id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
+                    conversation_id: reply.conversation_id,
+                    parent_id,
+                    sender_type: reply.sender_type,
+                    sender_id: reply.sender_id,
+                },
+            ),
+        ))
     }
 
     // ---- Conversations ----
@@ -990,6 +1021,40 @@ mod tests {
             });
         assert!(failed.discarded);
         assert!(store.find_message(empty.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_new_reply_that_fails_before_output_writes_nothing() {
+        use crate::session::TurnEvent;
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let conversation = store.create_conversation(None, "c".into()).unwrap();
+        let user = store
+            .create_message(user_message(&conversation.id, "hi"))
+            .unwrap();
+        let id = uuid::Uuid::now_v7().to_string();
+        let new_reply = |parent: Option<String>| NewMessage {
+            id: Some(id.clone()),
+            conversation_id: conversation.id.clone(),
+            parent_id: parent,
+            sender_type: "model".into(),
+            sender_id: None,
+            content: String::new(),
+            tokens: None,
+        };
+        assert!(store.record_new_reply(new_reply(None)).is_err());
+
+        let recording = store
+            .record_new_reply(new_reply(Some(user.id.clone())))
+            .unwrap();
+        let saved = recording.finish(TurnEvent::Failed {
+            kind: crate::session::TurnFailureKind::Provider,
+            message: "down".into(),
+        });
+
+        assert!(saved.discarded);
+        // No row was written (the core test checks for tombstones).
+        assert!(store.find_message(id.clone()).unwrap().is_none());
     }
 
     #[test]

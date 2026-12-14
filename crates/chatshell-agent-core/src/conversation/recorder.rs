@@ -18,9 +18,12 @@
 //! calls is a gap; within a gap thinking is placed before the text written
 //! in it, so a thought joins the step line before it.
 //!
-//! When the turn ends the message is restamped to the end time (a later
-//! session derives the run's duration from it). A turn that produced
-//! nothing at all discards the placeholder.
+//! The reply's row is either a placeholder the host created, or one the
+//! recorder writes itself on the turn's first output ([`NewReply`]): a turn
+//! that fails before any output then leaves no row behind, not even a
+//! tombstone riding the sync snapshots. When the turn ends the message is
+//! restamped to the end time (a later session derives the run's duration
+//! from it). A turn that produced nothing at all removes the placeholder.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -45,6 +48,17 @@ const TOOL_ERROR_PREFIX: &str = "Error:";
 /// Called after a write that changed the reply's message row (content,
 /// timestamps, or its removal), with the conversation id.
 pub type ReplyChanged = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// A reply row the recorder writes on the turn's first output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewReply {
+    pub id: String,
+    pub conversation_id: String,
+    /// The user message it answers.
+    pub parent_id: String,
+    pub sender_type: String,
+    pub sender_id: Option<String>,
+}
 
 /// What the recorder left in the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +184,8 @@ fn append(slot: &mut Option<ProcessSegment>, delta: &str) {
 pub struct TurnRecorder {
     db: Database,
     message_id: String,
+    /// The reply's row, still to be written on the first output.
+    pending: Option<NewReply>,
     conversation_id: Option<String>,
     changed: Option<ReplyChanged>,
     order: ProcessOrder,
@@ -189,6 +205,7 @@ impl TurnRecorder {
         Self {
             db,
             message_id: message_id.into(),
+            pending: None,
             conversation_id: None,
             changed: None,
             order: ProcessOrder::default(),
@@ -201,6 +218,14 @@ impl TurnRecorder {
             saved_reasoning: 0,
             images: Vec::new(),
         }
+    }
+
+    /// Record into a new reply, written on the turn's first output.
+    pub fn new_reply(db: Database, reply: NewReply) -> Self {
+        let mut recorder = Self::new(db, reply.id.clone());
+        recorder.conversation_id = Some(reply.conversation_id.clone());
+        recorder.pending = Some(reply);
+        recorder
     }
 
     /// Report message-row writes (a host refreshing its views).
@@ -228,6 +253,17 @@ impl TurnRecorder {
     /// Save what `event` changed. Write failures are logged, never fatal:
     /// the turn goes on and the final write repeats everything.
     pub async fn record(&mut self, event: &RequestEvent) {
+        if matches!(
+            event,
+            RequestEvent::Turn(
+                TurnEvent::TextDelta { .. }
+                    | TurnEvent::ReasoningDelta { .. }
+                    | TurnEvent::ToolCallQueued { .. }
+                    | TurnEvent::Image { .. }
+            )
+        ) {
+            self.ensure_row().await;
+        }
         match event {
             RequestEvent::Turn(TurnEvent::TextDelta { text }) => {
                 self.text.push_str(text);
@@ -344,6 +380,9 @@ impl TurnRecorder {
             };
         }
 
+        // Output that arrived only with the result (a provider that does
+        // not stream) writes the row now.
+        self.ensure_row().await;
         let cancelled = result.is_none_or(|r| r.cancelled);
         for call in &mut self.tools {
             if call.status == "pending" || call.status == "running" {
@@ -470,7 +509,42 @@ impl TurnRecorder {
         }
     }
 
+    /// Write the reply's row if it is still pending.
+    async fn ensure_row(&mut self) {
+        let Some(reply) = self.pending.take() else {
+            return;
+        };
+        let created = self
+            .db
+            .create_message_with_id(
+                reply.id.clone(),
+                crate::store::models::CreateMessageRequest {
+                    conversation_id: Some(reply.conversation_id.clone()),
+                    parent_id: Some(reply.parent_id.clone()),
+                    sender_type: reply.sender_type.clone(),
+                    sender_id: reply.sender_id.clone(),
+                    content: String::new(),
+                    tokens: None,
+                },
+            )
+            .await;
+        match created {
+            Ok(_) => {
+                if let Some(changed) = &self.changed {
+                    changed(&reply.conversation_id);
+                }
+            }
+            Err(error) => {
+                tracing::warn!("📝 [recorder] Writing reply {} failed: {error:#}", reply.id)
+            }
+        }
+    }
+
     async fn discard(&mut self) {
+        if self.pending.take().is_some() {
+            // Never written: nothing to remove.
+            return;
+        }
         let Some(conversation_id) = self.conversation_id().await else {
             return;
         };

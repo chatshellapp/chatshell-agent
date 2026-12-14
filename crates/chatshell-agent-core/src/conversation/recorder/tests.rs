@@ -449,3 +449,80 @@ async fn a_repeated_provider_id_never_takes_another_replys_row() {
     );
     assert!(f.db.reply_tool_calls(&other.id).await.unwrap().is_empty());
 }
+
+async fn new_reply(f: &Fixture) -> NewReply {
+    let user =
+        f.db.get_message(&f.reply_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .parent_id
+            .unwrap();
+    NewReply {
+        id: Uuid::now_v7().to_string(),
+        conversation_id: f.conversation_id.clone(),
+        parent_id: user,
+        sender_type: "model".into(),
+        sender_id: Some("m1".into()),
+    }
+}
+
+#[tokio::test]
+async fn a_new_reply_is_written_on_the_first_output() {
+    let f = fixture().await;
+    let reply = new_reply(&f).await;
+    let mut recorder = TurnRecorder::new_reply(f.db.clone(), reply.clone());
+
+    recorder
+        .record(&RequestEvent::ToolCallRunning { id: "x".into() })
+        .await;
+    assert!(
+        f.db.get_message(&reply.id).await.unwrap().is_none(),
+        "no output yet"
+    );
+
+    recorder.record(&text("Hi")).await;
+    let row = f.db.get_message(&reply.id).await.unwrap().unwrap();
+    assert_eq!(row.parent_id.as_deref(), Some(reply.parent_id.as_str()));
+    assert_eq!(row.sender_id.as_deref(), Some("m1"));
+
+    let recorded = recorder.finish(Some(&result("Hi"))).await;
+    assert!(!recorded.discarded);
+    assert_eq!(
+        f.db.get_message(&reply.id).await.unwrap().unwrap().content,
+        "Hi"
+    );
+}
+
+#[tokio::test]
+async fn a_new_reply_without_output_leaves_no_row_at_all() {
+    let f = fixture().await;
+    let reply = new_reply(&f).await;
+
+    let recorded = TurnRecorder::new_reply(f.db.clone(), reply.clone())
+        .finish(None)
+        .await;
+
+    assert!(recorded.discarded);
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE id = ?")
+        .bind(&reply.id)
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "not even a tombstone");
+}
+
+#[tokio::test]
+async fn a_new_reply_whose_output_came_only_with_the_result_is_written() {
+    let f = fixture().await;
+    let reply = new_reply(&f).await;
+
+    TurnRecorder::new_reply(f.db.clone(), reply.clone())
+        .finish(Some(&result("all at once")))
+        .await;
+
+    assert_eq!(
+        f.db.get_message(&reply.id).await.unwrap().unwrap().content,
+        "all at once"
+    );
+}
