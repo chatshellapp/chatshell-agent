@@ -375,28 +375,31 @@ impl ReplyRecording {
 
     /// Wait until the reply's last write is done, at most `timeout_ms`;
     /// `None` on timeout. A stopped turn's events end before the core
-    /// saved it: a host showing the saved reply waits here first.
-    pub async fn saved(&self, timeout_ms: u64) -> Option<RecordedReplyInfo> {
+    /// saved it: a host showing the saved reply waits here first. Blocks
+    /// the calling thread (call it off the UI thread); a plain call rather
+    /// than an async one, so no foreign continuation is involved.
+    pub fn saved(&self, timeout_ms: u64) -> Option<RecordedReplyInfo> {
         let mut rx = self.saved.subscribe();
-        let (tx, done) = tokio::sync::oneshot::channel();
-        RUNTIME.spawn(async move {
-            let wait = async {
-                loop {
-                    if let Some(info) = rx.borrow_and_update().clone() {
-                        return Some(info);
-                    }
-                    if rx.changed().await.is_err() {
-                        return None;
-                    }
+        let wait = async move {
+            loop {
+                if let Some(info) = rx.borrow_and_update().clone() {
+                    return Some(info);
                 }
-            };
-            let info = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), wait)
-                .await
-                .ok()
-                .flatten();
-            let _ = tx.send(info);
-        });
-        done.await.ok().flatten()
+                if rx.changed().await.is_err() {
+                    return None;
+                }
+            }
+        };
+        blocking(async move {
+            Ok(
+                tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), wait)
+                    .await
+                    .ok()
+                    .flatten(),
+            )
+        })
+        .ok()
+        .flatten()
     }
 }
 
@@ -987,10 +990,7 @@ mod tests {
 
         assert!(!saved.discarded);
         assert_eq!(saved.tokens, Some(7));
-        assert_eq!(
-            futures::executor::block_on(recording.saved(1_000)),
-            Some(saved.clone())
-        );
+        assert_eq!(recording.saved(1_000), Some(saved.clone()));
         let message = store.find_message(reply.id.clone()).unwrap().unwrap();
         assert_eq!(message.content, "Hello");
         assert_eq!(message.tokens, Some(7));
