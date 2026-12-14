@@ -23,12 +23,14 @@
 //! nothing at all discards the placeholder.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
 
 use super::TurnEvent;
 use super::TurnResult;
+use super::permission::GateEvent;
+use super::platform::{PlatformToolCall, PlatformToolExecutor, ToolCompletion};
 use super::request::RequestEvent;
 use crate::store::Database;
 use crate::store::reply::{ProcessSegment, ReplyToolCall};
@@ -172,9 +174,7 @@ pub struct TurnRecorder {
     changed: Option<ReplyChanged>,
     order: ProcessOrder,
     tools: Vec<ReplyToolCall>,
-    /// Row id per event id: a provider's call id (`call_1`) is not a
-    /// UUID v7 and repeats across replies, so such rows get their own.
-    row_ids: HashMap<String, String>,
+    row_ids: RowIds,
     durations: HashMap<String, i64>,
     text: String,
     reasoning: String,
@@ -193,7 +193,7 @@ impl TurnRecorder {
             changed: None,
             order: ProcessOrder::default(),
             tools: Vec::new(),
-            row_ids: HashMap::new(),
+            row_ids: RowIds::default(),
             durations: HashMap::new(),
             text: String::new(),
             reasoning: String::new(),
@@ -211,6 +211,11 @@ impl TurnRecorder {
 
     pub fn message_id(&self) -> &str {
         &self.message_id
+    }
+
+    /// The tool calls' row ids, shared with whoever reports the turn.
+    pub fn row_ids(&self) -> RowIds {
+        self.row_ids.clone()
     }
 
     /// Save what `event` changed. Write failures are logged, never fatal:
@@ -240,8 +245,7 @@ impl TurnRecorder {
                 arguments_json,
             }) => {
                 let display_order = self.order.on_tool_call();
-                let row_id = row_id_for(id);
-                self.row_ids.insert(id.clone(), row_id.clone());
+                let row_id = self.row_ids.assign(id);
                 let call = ReplyToolCall {
                     id: row_id,
                     call_id: call_id.clone(),
@@ -365,7 +369,7 @@ impl TurnRecorder {
 
     /// The row of the call the turn reports as `id`.
     fn tool_mut(&mut self, id: &str) -> Option<&mut ReplyToolCall> {
-        let row_id = self.row_ids.get(id)?.clone();
+        let row_id = self.row_ids.get(id)?;
         self.tools.iter_mut().find(|call| call.id == row_id)
     }
 
@@ -480,6 +484,105 @@ impl TurnRecorder {
                 )
             }
         }
+    }
+}
+
+/// Row id per tool call id. A provider's call id (`call_1`) is not a UUID
+/// v7 and repeats across replies, so such a call gets its own row id. A
+/// recorded turn reports its calls under their row ids everywhere (stream
+/// events, gate cards, the host's tool calls), so what a host shows live is
+/// what it reads back.
+#[derive(Clone, Default)]
+pub struct RowIds(Arc<Mutex<HashMap<String, String>>>);
+
+impl RowIds {
+    /// The row id for `id`, assigned on first sight.
+    pub fn assign(&self, id: &str) -> String {
+        let mut ids = self.0.lock().unwrap();
+        if let Some(row_id) = ids.get(id) {
+            return row_id.clone();
+        }
+        let row_id = row_id_for(id);
+        ids.insert(id.to_string(), row_id.clone());
+        if row_id != id {
+            // Events already carrying the row id map to it unchanged.
+            ids.insert(row_id.clone(), row_id.clone());
+        }
+        row_id
+    }
+
+    /// The row id assigned to `id`, if any.
+    pub fn get(&self, id: &str) -> Option<String> {
+        self.0.lock().unwrap().get(id).cloned()
+    }
+
+    /// `event` with its tool call id replaced by the row id.
+    pub fn map_event(&self, event: RequestEvent) -> RequestEvent {
+        match event {
+            RequestEvent::Turn(TurnEvent::ToolCallQueued {
+                id,
+                call_id,
+                name,
+                arguments_json,
+            }) => RequestEvent::Turn(TurnEvent::ToolCallQueued {
+                id: self.assign(&id),
+                call_id,
+                name,
+                arguments_json,
+            }),
+            RequestEvent::Turn(TurnEvent::ToolCallCompleted { id, output }) => {
+                RequestEvent::Turn(TurnEvent::ToolCallCompleted {
+                    id: self.assign(&id),
+                    output,
+                })
+            }
+            RequestEvent::ToolCallRunning { id } => RequestEvent::ToolCallRunning {
+                id: self.assign(&id),
+            },
+            RequestEvent::ToolCallFinished { id, duration_ms } => RequestEvent::ToolCallFinished {
+                id: self.assign(&id),
+                duration_ms,
+            },
+            other => other,
+        }
+    }
+
+    /// A gate event with the `tool_call_id` of its payload replaced.
+    pub fn map_gate(&self, mut event: GateEvent) -> GateEvent {
+        let id = event
+            .payload
+            .get("tool_call_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        if let Some(id) = id {
+            event.payload["tool_call_id"] = serde_json::Value::String(self.assign(&id));
+        }
+        event
+    }
+
+    /// `executor` receiving its calls under their row ids.
+    pub fn executor(
+        &self,
+        executor: Arc<dyn PlatformToolExecutor>,
+    ) -> Arc<dyn PlatformToolExecutor> {
+        Arc::new(RowIdExecutor {
+            ids: self.clone(),
+            inner: executor,
+        })
+    }
+}
+
+struct RowIdExecutor {
+    ids: RowIds,
+    inner: Arc<dyn PlatformToolExecutor>,
+}
+
+impl PlatformToolExecutor for RowIdExecutor {
+    fn execute(&self, mut call: PlatformToolCall, completion: Arc<ToolCompletion>) {
+        if !call.id.is_empty() {
+            call.id = self.ids.assign(&call.id);
+        }
+        self.inner.execute(call, completion);
     }
 }
 

@@ -979,7 +979,19 @@ mod tests {
             .unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].status, "success");
-        assert_eq!(calls[0].tool_output.as_deref(), Some("call_1=HI"));
+        // The provider's `call_1` is reported, run and saved under one row id.
+        let row_id = calls[0].id.clone();
+        assert_ne!(row_id, "call_1");
+        assert_eq!(calls[0].tool_output, Some(format!("{row_id}=HI")));
+        for event in events.iter() {
+            match event {
+                TurnEvent::ToolCallQueued { id, .. }
+                | TurnEvent::ToolCallRunning { id }
+                | TurnEvent::ToolCallFinished { id, .. }
+                | TurnEvent::ToolCallCompleted { id, .. } => assert_eq!(id, &row_id),
+                _ => {}
+            }
+        }
         let (_, blocks) = crate::RUNTIME
             .block_on(db.reply_process_text(&reply.id))
             .unwrap();

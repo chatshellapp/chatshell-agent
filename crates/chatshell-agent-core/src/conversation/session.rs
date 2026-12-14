@@ -93,6 +93,12 @@ impl Session {
             finished: finished.clone(),
         };
         let session_gate = self.gate.clone();
+        // A recorded turn reports its tool calls under their row ids.
+        let row_ids = recorder.as_ref().map(TurnRecorder::row_ids);
+        let executor = match (&row_ids, executor) {
+            (Some(ids), Some(executor)) => Some(ids.executor(executor)),
+            (_, executor) => executor,
+        };
         self.runtime.spawn(async move {
             // The recorder writes on its own task, in event order, so a slow
             // write never holds up the stream.
@@ -113,7 +119,12 @@ impl Session {
             let request_observer: RequestObserver = {
                 let observer = observer.clone();
                 let record_tx = record_tx.clone();
+                let row_ids = row_ids.clone();
                 Arc::new(move |event: RequestEvent| {
+                    let event = match &row_ids {
+                        Some(ids) => ids.map_event(event),
+                        None => event,
+                    };
                     if let Some(tx) = &record_tx {
                         let _ = tx.send(Some(event.clone()));
                     }
@@ -122,7 +133,13 @@ impl Session {
             };
             let emit_gate: Arc<dyn Fn(GateEvent) + Send + Sync> = {
                 let observer = observer.clone();
-                Arc::new(move |event| observer(SessionEvent::Gate(event)))
+                Arc::new(move |event| {
+                    let event = match &row_ids {
+                        Some(ids) => ids.map_gate(event),
+                        None => event,
+                    };
+                    observer(SessionEvent::Gate(event))
+                })
             };
             let conversation_id = permission.as_ref().map(|p| p.conversation_id.clone());
             // A panic inside the turn must still end it with one terminal
