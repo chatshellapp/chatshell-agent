@@ -40,6 +40,15 @@ pub struct ReplyToolCall {
 
 const LIVE_MESSAGE: &str = "EXISTS (SELECT 1 FROM messages WHERE id = ? AND deleted_at IS NULL)";
 
+/// One reply's saved process: its tool calls, thinking segments and the
+/// text it wrote between tool calls, each in display order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplySteps {
+    pub tool_calls: Vec<ReplyToolCall>,
+    pub thinking: Vec<ProcessSegment>,
+    pub content_blocks: Vec<ProcessSegment>,
+}
+
 impl Database {
     /// Insert or update one tool call of `message_id`. The row keeps its
     /// creation time across updates.
@@ -168,6 +177,97 @@ impl Database {
         let blocks = out.pop().unwrap_or_default();
         let thinking = out.pop().unwrap_or_default();
         Ok((thinking, blocks))
+    }
+
+    /// The saved process of every live message of a conversation that has
+    /// one, by message id. Blank segments are left out.
+    pub async fn conversation_steps(
+        &self,
+        conversation_id: &str,
+    ) -> Result<std::collections::HashMap<String, ReplySteps>> {
+        self.steps_where("m.conversation_id = ?", conversation_id)
+            .await
+    }
+
+    /// One message's saved process (empty when it has none).
+    pub async fn message_steps(&self, message_id: &str) -> Result<ReplySteps> {
+        Ok(self
+            .steps_where("m.id = ?", message_id)
+            .await?
+            .remove(message_id)
+            .unwrap_or_default())
+    }
+
+    async fn steps_where(
+        &self,
+        message_predicate: &str,
+        value: &str,
+    ) -> Result<std::collections::HashMap<String, ReplySteps>> {
+        let mut steps: std::collections::HashMap<String, ReplySteps> = Default::default();
+        let calls = sqlx::query(&format!(
+            "SELECT tc.message_id, tc.id, tc.call_id, tc.tool_name, tc.tool_input, tc.tool_output, \
+                    tc.status, tc.error, tc.duration_ms, tc.display_order, tc.completed_at \
+             FROM tool_calls AS tc JOIN messages AS m ON m.id = tc.message_id \
+             WHERE {message_predicate} AND m.deleted_at IS NULL AND tc.deleted_at IS NULL \
+             ORDER BY tc.message_id, tc.display_order, tc.created_at, tc.id"
+        ))
+        .bind(value)
+        .fetch_all(self.pool.as_ref())
+        .await?;
+        for row in calls {
+            use sqlx::Row;
+            let message_id: String = row.get("message_id");
+            steps
+                .entry(message_id)
+                .or_default()
+                .tool_calls
+                .push(ReplyToolCall {
+                    id: row.get("id"),
+                    call_id: row.get("call_id"),
+                    tool_name: row
+                        .get::<Option<String>, _>("tool_name")
+                        .unwrap_or_default(),
+                    tool_input: row.get("tool_input"),
+                    tool_output: row.get("tool_output"),
+                    status: row
+                        .get::<Option<String>, _>("status")
+                        .unwrap_or_else(|| "success".to_string()),
+                    error: row.get("error"),
+                    duration_ms: row.get("duration_ms"),
+                    display_order: row.get::<Option<i32>, _>("display_order").unwrap_or(0),
+                    completed_at: row.get("completed_at"),
+                });
+        }
+        for table in ["thinking_steps", "content_blocks"] {
+            let rows: Vec<(String, String, Option<String>, Option<i32>)> =
+                sqlx::query_as(&format!(
+                    "SELECT t.message_id, t.id, t.content, CAST(t.display_order AS INTEGER) \
+                 FROM {table} AS t JOIN messages AS m ON m.id = t.message_id \
+                 WHERE {message_predicate} AND m.deleted_at IS NULL AND t.deleted_at IS NULL \
+                 ORDER BY t.message_id, t.display_order, t.created_at, t.id"
+                ))
+                .bind(value)
+                .fetch_all(self.pool.as_ref())
+                .await?;
+            for (message_id, id, content, display_order) in rows {
+                let content = content.unwrap_or_default();
+                if content.trim().is_empty() {
+                    continue;
+                }
+                let segment = ProcessSegment {
+                    id,
+                    content,
+                    display_order: display_order.unwrap_or(0),
+                };
+                let entry = steps.entry(message_id).or_default();
+                if table == "thinking_steps" {
+                    entry.thinking.push(segment);
+                } else {
+                    entry.content_blocks.push(segment);
+                }
+            }
+        }
+        Ok(steps)
     }
 
     /// The live tool calls of a reply, in display order.
@@ -315,6 +415,41 @@ mod tests {
             .unwrap();
         let (thinking, blocks) = db.reply_process_text(&reply).await.unwrap();
         assert!(thinking.is_empty() && blocks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn steps_group_by_message_and_skip_dead_and_blank_rows() {
+        let (db, _dir, conversation, reply) = reply().await;
+        db.put_reply_tool_call(&reply, &call("t1", "success"))
+            .await
+            .unwrap();
+        db.replace_reply_process_text(
+            &reply,
+            &[segment("a", "think", 0), segment("b", "   ", 2)],
+            &[segment("c", "text", 1)],
+        )
+        .await
+        .unwrap();
+
+        let steps = db.conversation_steps(&conversation).await.unwrap();
+        assert_eq!(steps.len(), 1);
+        let one = &steps[&reply];
+        assert_eq!(one.tool_calls, vec![call("t1", "success")]);
+        assert_eq!(one.thinking, vec![segment("a", "think", 0)]);
+        assert_eq!(one.content_blocks, vec![segment("c", "text", 1)]);
+        assert_eq!(&db.message_steps(&reply).await.unwrap(), one);
+
+        db.delete_conversation(&conversation).await.unwrap();
+        assert!(
+            db.conversation_steps(&conversation)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.message_steps(&reply).await.unwrap(),
+            ReplySteps::default()
+        );
     }
 
     #[tokio::test]

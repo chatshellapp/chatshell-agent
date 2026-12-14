@@ -325,6 +325,102 @@ pub enum CompactionOutcome {
     Soft,
 }
 
+/// A saved tool call of a reply.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StoredToolCall {
+    pub id: String,
+    pub call_id: Option<String>,
+    pub tool_name: String,
+    pub tool_input: Option<String>,
+    pub tool_output: Option<String>,
+    /// `pending` | `running` | `success` | `error` | `cancelled`
+    pub status: String,
+    pub error: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub display_order: i32,
+    pub completed_at: Option<String>,
+}
+
+/// A thinking segment, or text a reply wrote between tool calls.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StoredProcessText {
+    pub id: String,
+    pub content: String,
+    pub display_order: i32,
+}
+
+/// One reply's saved process, each list in display order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct MessageSteps {
+    pub tool_calls: Vec<StoredToolCall>,
+    pub thinking: Vec<StoredProcessText>,
+    pub content_blocks: Vec<StoredProcessText>,
+}
+
+impl From<chatshell_agent_core::store::reply::ReplySteps> for MessageSteps {
+    fn from(value: chatshell_agent_core::store::reply::ReplySteps) -> Self {
+        Self {
+            tool_calls: value.tool_calls.into_iter().map(Into::into).collect(),
+            thinking: value.thinking.into_iter().map(Into::into).collect(),
+            content_blocks: value.content_blocks.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<chatshell_agent_core::store::reply::ReplyToolCall> for StoredToolCall {
+    fn from(c: chatshell_agent_core::store::reply::ReplyToolCall) -> Self {
+        Self {
+            id: c.id,
+            call_id: c.call_id,
+            tool_name: c.tool_name,
+            tool_input: c.tool_input,
+            tool_output: c.tool_output,
+            status: c.status,
+            error: c.error,
+            duration_ms: c.duration_ms,
+            display_order: c.display_order,
+            completed_at: c.completed_at,
+        }
+    }
+}
+
+impl From<StoredToolCall> for chatshell_agent_core::store::reply::ReplyToolCall {
+    fn from(c: StoredToolCall) -> Self {
+        Self {
+            id: c.id,
+            call_id: c.call_id,
+            tool_name: c.tool_name,
+            tool_input: c.tool_input,
+            tool_output: c.tool_output,
+            status: c.status,
+            error: c.error,
+            duration_ms: c.duration_ms,
+            display_order: c.display_order,
+            completed_at: c.completed_at,
+        }
+    }
+}
+
+impl From<chatshell_agent_core::store::reply::ProcessSegment> for StoredProcessText {
+    fn from(s: chatshell_agent_core::store::reply::ProcessSegment) -> Self {
+        Self {
+            id: s.id,
+            content: s.content,
+            display_order: s.display_order,
+        }
+    }
+}
+
+impl From<StoredProcessText> for chatshell_agent_core::store::reply::ProcessSegment {
+    fn from(s: StoredProcessText) -> Self {
+        Self {
+            id: s.id,
+            content: s.content,
+            display_order: s.display_order,
+        }
+    }
+}
+
 /// What a recording left in the store.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RecordedReplyInfo {
@@ -527,6 +623,53 @@ impl ChatShellStore {
                 },
             ),
         ))
+    }
+
+    // ---- Process steps ----
+
+    /// The saved process (tool calls, thinking, text between tool calls) of
+    /// every live message of a conversation that has one, by message id.
+    pub fn message_steps(
+        &self,
+        conversation_id: String,
+    ) -> Result<HashMap<String, MessageSteps>, StoreError> {
+        let db = self.db.clone();
+        let steps = blocking(async move { db.conversation_steps(&conversation_id).await })?;
+        Ok(steps.into_iter().map(|(id, s)| (id, s.into())).collect())
+    }
+
+    /// One message's saved process (empty when it has none).
+    pub fn steps_of_message(&self, message_id: String) -> Result<MessageSteps, StoreError> {
+        let db = self.db.clone();
+        Ok(blocking(async move { db.message_steps(&message_id).await })?.into())
+    }
+
+    /// Insert or update one tool call of a live message (a turn records
+    /// its own; this is for imports and fixtures).
+    pub fn put_tool_call(
+        &self,
+        message_id: String,
+        call: StoredToolCall,
+    ) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.put_reply_tool_call(&message_id, &call.into()).await })
+    }
+
+    /// Make `thinking` and `content_blocks` the message's live process text
+    /// (others are tombstoned).
+    pub fn replace_process_text(
+        &self,
+        message_id: String,
+        thinking: Vec<StoredProcessText>,
+        content_blocks: Vec<StoredProcessText>,
+    ) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move {
+            let thinking: Vec<_> = thinking.into_iter().map(Into::into).collect();
+            let blocks: Vec<_> = content_blocks.into_iter().map(Into::into).collect();
+            db.replace_reply_process_text(&message_id, &thinking, &blocks)
+                .await
+        })
     }
 
     // ---- Compaction ----
@@ -1176,6 +1319,50 @@ mod tests {
                 .unwrap(),
             CompactionOutcome::Snapcompact
         );
+    }
+
+    #[test]
+    fn process_steps_read_back_per_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let conversation = store.create_conversation(None, "c".into()).unwrap();
+        let reply = store
+            .create_message(user_message(&conversation.id, "reply"))
+            .unwrap();
+        let call = StoredToolCall {
+            id: "call_8f2a9c1d7b".into(),
+            call_id: None,
+            tool_name: "web_search".into(),
+            tool_input: Some("{}".into()),
+            tool_output: Some("out".into()),
+            status: "success".into(),
+            error: None,
+            duration_ms: Some(5),
+            display_order: 1,
+            completed_at: None,
+        };
+        store.put_tool_call(reply.id.clone(), call.clone()).unwrap();
+        let text = |id: &str, content: &str, order| StoredProcessText {
+            id: id.into(),
+            content: content.into(),
+            display_order: order,
+        };
+        store
+            .replace_process_text(
+                reply.id.clone(),
+                vec![text("t", "plan", 0)],
+                vec![text("b", "next", 2)],
+            )
+            .unwrap();
+
+        let all = store.message_steps(conversation.id.clone()).unwrap();
+        let expected = MessageSteps {
+            tool_calls: vec![call],
+            thinking: vec![text("t", "plan", 0)],
+            content_blocks: vec![text("b", "next", 2)],
+        };
+        assert_eq!(all.get(&reply.id), Some(&expected));
+        assert_eq!(store.steps_of_message(reply.id).unwrap(), expected);
     }
 
     #[test]
