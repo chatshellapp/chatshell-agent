@@ -24,6 +24,60 @@ pub const BUILTIN_GLOB_ID: &str = "builtin-glob";
 pub const BUILTIN_KILL_SHELL_ID: &str = "builtin-kill-shell";
 pub const BUILTIN_ASK_USER_ID: &str = "builtin-ask-user";
 
+/// Builtin tools: id, name, description (desktop seeds every one).
+pub const BUILTIN_TOOLS: &[(&str, &str, &str)] = &[
+    (
+        BUILTIN_WEB_FETCH_ID,
+        "Web Fetch",
+        "Fetch and extract content from web pages. Returns cleaned text content suitable for reading articles and documentation.",
+    ),
+    (
+        BUILTIN_WEB_SEARCH_ID,
+        "Web Search",
+        "Search the web for information using a search engine. Returns relevant search results with titles, URLs, and snippets.",
+    ),
+    (
+        BUILTIN_BASH_ID,
+        "Bash",
+        "Execute bash commands on the user's system. Enables CLI tools, scripts, and shell operations for skills that require command-line access.",
+    ),
+    (
+        BUILTIN_READ_ID,
+        "Read",
+        "Read file contents from the filesystem. Supports text files with line numbers, image files (PNG, JPEG, GIF, WebP) with metadata, and PDF text extraction with optional page ranges.",
+    ),
+    (
+        BUILTIN_EDIT_ID,
+        "Edit",
+        "Make precise text replacements in files. Specify exact text to find and its replacement. Supports replacing all occurrences for variable renaming.",
+    ),
+    (
+        BUILTIN_WRITE_ID,
+        "Write",
+        "Create new files or overwrite existing files with provided content. Automatically creates parent directories as needed.",
+    ),
+    (
+        BUILTIN_GREP_ID,
+        "Grep",
+        "Search file contents using regular expressions. Returns matching lines with file paths and line numbers.",
+    ),
+    (
+        BUILTIN_GLOB_ID,
+        "Glob",
+        "Find files matching a glob pattern. Returns a list of matching file paths from a directory tree.",
+    ),
+    (
+        BUILTIN_KILL_SHELL_ID,
+        "Kill Shell",
+        "Terminate the current bash session. All state will be lost and a new session will be created on the next bash command.",
+    ),
+    (
+        BUILTIN_ASK_USER_ID,
+        "Ask User",
+        "Let the assistant ask you short multiple-choice or free-text questions when a decision is genuinely yours to make, and wait for your answer.",
+    ),
+];
+
 impl Database {
     /// Create a new tool
     pub async fn create_tool(&self, req: CreateToolRequest) -> Result<Tool> {
@@ -220,62 +274,11 @@ impl Database {
     /// Ensure builtin tools exist in the database
     /// These are native tools that can be enabled per conversation
     pub async fn ensure_builtin_tools(&self) -> Result<()> {
-        let builtin_tools = [
-            (
-                BUILTIN_WEB_FETCH_ID,
-                "Web Fetch",
-                "Fetch and extract content from web pages. Returns cleaned text content suitable for reading articles and documentation.",
-            ),
-            (
-                BUILTIN_WEB_SEARCH_ID,
-                "Web Search",
-                "Search the web for information using a search engine. Returns relevant search results with titles, URLs, and snippets.",
-            ),
-            (
-                BUILTIN_BASH_ID,
-                "Bash",
-                "Execute bash commands on the user's system. Enables CLI tools, scripts, and shell operations for skills that require command-line access.",
-            ),
-            (
-                BUILTIN_READ_ID,
-                "Read",
-                "Read file contents from the filesystem. Supports text files with line numbers, image files (PNG, JPEG, GIF, WebP) with metadata, and PDF text extraction with optional page ranges.",
-            ),
-            (
-                BUILTIN_EDIT_ID,
-                "Edit",
-                "Make precise text replacements in files. Specify exact text to find and its replacement. Supports replacing all occurrences for variable renaming.",
-            ),
-            (
-                BUILTIN_WRITE_ID,
-                "Write",
-                "Create new files or overwrite existing files with provided content. Automatically creates parent directories as needed.",
-            ),
-            (
-                BUILTIN_GREP_ID,
-                "Grep",
-                "Search file contents using regular expressions. Returns matching lines with file paths and line numbers.",
-            ),
-            (
-                BUILTIN_GLOB_ID,
-                "Glob",
-                "Find files matching a glob pattern. Returns a list of matching file paths from a directory tree.",
-            ),
-            (
-                BUILTIN_KILL_SHELL_ID,
-                "Kill Shell",
-                "Terminate the current bash session. All state will be lost and a new session will be created on the next bash command.",
-            ),
-            (
-                BUILTIN_ASK_USER_ID,
-                "Ask User",
-                "Let the assistant ask you short multiple-choice or free-text questions when a decision is genuinely yours to make, and wait for your answer.",
-            ),
-        ];
+        let builtin_tools = BUILTIN_TOOLS;
 
         let mut newly_created_ids: Vec<&str> = Vec::new();
 
-        for (id, name, description) in builtin_tools {
+        for &(id, name, description) in builtin_tools {
             let exists = sqlx::query("SELECT 1 FROM tools WHERE id = ?")
                 .bind(id)
                 .fetch_optional(self.pool.as_ref())

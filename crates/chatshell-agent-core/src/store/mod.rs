@@ -4,6 +4,7 @@
 //! companion for data that never leaves the device.
 
 mod adopt;
+pub mod assistant_rows;
 mod assistants;
 mod attachments;
 pub mod catalog_rows;

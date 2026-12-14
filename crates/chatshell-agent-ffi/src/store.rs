@@ -799,6 +799,76 @@ impl From<StoredPreset> for chatshell_agent_core::store::library_rows::PresetRow
     }
 }
 
+/// An `assistants` row, column for column.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StoredAssistant {
+    pub id: String,
+    pub name: String,
+    pub role: Option<String>,
+    pub description: Option<String>,
+    pub system_prompt: String,
+    pub user_prompt: Option<String>,
+    pub model_id: String,
+    pub model_parameter_preset_id: Option<String>,
+    pub avatar_type: Option<String>,
+    pub avatar_bg: Option<String>,
+    pub avatar_text: Option<String>,
+    pub avatar_image_path: Option<String>,
+    pub avatar_image_url: Option<String>,
+    pub group_name: Option<String>,
+    pub is_starred: Option<bool>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl From<chatshell_agent_core::store::assistant_rows::AssistantRow> for StoredAssistant {
+    fn from(r: chatshell_agent_core::store::assistant_rows::AssistantRow) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            role: r.role,
+            description: r.description,
+            system_prompt: r.system_prompt,
+            user_prompt: r.user_prompt,
+            model_id: r.model_id,
+            model_parameter_preset_id: r.model_parameter_preset_id,
+            avatar_type: r.avatar_type,
+            avatar_bg: r.avatar_bg,
+            avatar_text: r.avatar_text,
+            avatar_image_path: r.avatar_image_path,
+            avatar_image_url: r.avatar_image_url,
+            group_name: r.group_name,
+            is_starred: r.is_starred,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+impl From<StoredAssistant> for chatshell_agent_core::store::assistant_rows::AssistantRow {
+    fn from(r: StoredAssistant) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            role: r.role,
+            description: r.description,
+            system_prompt: r.system_prompt,
+            user_prompt: r.user_prompt,
+            model_id: r.model_id,
+            model_parameter_preset_id: r.model_parameter_preset_id,
+            avatar_type: r.avatar_type,
+            avatar_bg: r.avatar_bg,
+            avatar_text: r.avatar_text,
+            avatar_image_path: r.avatar_image_path,
+            avatar_image_url: r.avatar_image_url,
+            group_name: r.group_name,
+            is_starred: r.is_starred,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
 /// What a recording left in the store.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RecordedReplyInfo {
@@ -1523,6 +1593,84 @@ impl ChatShellStore {
     pub fn conversations_using_preset(&self, preset_id: String) -> Result<Vec<String>, StoreError> {
         let db = self.db.clone();
         blocking(async move { db.list_conversation_ids_by_preset(&preset_id, -1).await })
+    }
+
+    // ---- Assistants ----
+
+    /// Live assistants: starred first, then by group and name.
+    pub fn assistants(&self) -> Result<Vec<StoredAssistant>, StoreError> {
+        let db = self.db.clone();
+        let rows = blocking(async move { db.assistant_rows().await })?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub fn assistant(&self, id: String) -> Result<Option<StoredAssistant>, StoreError> {
+        let db = self.db.clone();
+        Ok(blocking(async move { db.assistant_row(&id).await })?.map(Into::into))
+    }
+
+    /// Write an assistant (a tombstoned one comes back) and make `tool_ids`
+    /// and `skill_ids` its links, in one transaction; builtin tools being
+    /// bound get their row seeded.
+    pub fn save_assistant(
+        &self,
+        assistant: StoredAssistant,
+        tool_ids: Vec<String>,
+        skill_ids: Vec<String>,
+    ) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move {
+            db.save_assistant_row(&assistant.into(), &tool_ids, &skill_ids)
+                .await
+        })
+    }
+
+    /// Make `tool_ids` an assistant's tool links, in order.
+    pub fn set_assistant_tools(
+        &self,
+        assistant_id: String,
+        tool_ids: Vec<String>,
+    ) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.set_assistant_tool_ids(&assistant_id, &tool_ids).await })
+    }
+
+    /// Tombstone an assistant and its links.
+    pub fn delete_assistant(&self, id: String) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.delete_assistant_row(&id).await })
+    }
+
+    pub fn set_assistant_starred(&self, id: String, starred: bool) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.set_assistant_starred(&id, starred).await })
+    }
+
+    /// Live tools linked to an assistant, in link order.
+    pub fn assistant_tool_ids(&self, assistant_id: String) -> Result<Vec<String>, StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.assistant_tool_ids(&assistant_id).await })
+    }
+
+    /// Live skills linked to an assistant, in link order.
+    pub fn assistant_skill_ids(&self, assistant_id: String) -> Result<Vec<String>, StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.assistant_skill_ids(&assistant_id).await })
+    }
+
+    /// Live conversations an assistant takes part in, most recently updated first.
+    pub fn conversations_with_assistant(
+        &self,
+        assistant_id: String,
+    ) -> Result<Vec<String>, StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.conversations_with_assistant(&assistant_id).await })
+    }
+
+    /// Group names live assistants use.
+    pub fn assistant_group_names(&self) -> Result<Vec<String>, StoreError> {
+        let db = self.db.clone();
+        blocking(async move { db.assistant_group_names().await })
     }
 
     // ---- Compaction ----
