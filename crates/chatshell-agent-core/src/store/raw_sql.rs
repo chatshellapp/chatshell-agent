@@ -2,12 +2,20 @@
 //! longer links a SQLite library of its own seeds and inspects rows through
 //! the store's connections instead of opening the file a second time.
 
-use std::collections::HashMap;
-
 use anyhow::Result;
-use sqlx::{Column, Row};
+use sqlx::{Column, Row, TypeInfo, ValueRef};
 
 use super::Database;
+
+/// One value as SQLite stored it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqlValue {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
 
 impl Database {
     /// Run `sql` (one or more statements) in one go.
@@ -16,18 +24,28 @@ impl Database {
         Ok(())
     }
 
-    /// Run one query; each row maps column name to the value as text (NULL
-    /// as None, numbers in SQLite's text form).
-    pub async fn query_sql(&self, sql: &str) -> Result<Vec<HashMap<String, Option<String>>>> {
+    /// Run one query: each row's columns in order, by name, with the value
+    /// as SQLite stored it.
+    pub async fn query_sql(&self, sql: &str) -> Result<Vec<Vec<(String, SqlValue)>>> {
         let rows = sqlx::query(sql).fetch_all(self.pool.as_ref()).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
-            let mut values = HashMap::new();
+            let mut columns = Vec::with_capacity(row.columns().len());
             for (index, column) in row.columns().iter().enumerate() {
-                let value: Option<String> = row.try_get_unchecked(index)?;
-                values.insert(column.name().to_string(), value);
+                let raw = row.try_get_raw(index)?;
+                let value = if raw.is_null() {
+                    SqlValue::Null
+                } else {
+                    match raw.type_info().name() {
+                        "INTEGER" => SqlValue::Integer(row.try_get_unchecked(index)?),
+                        "REAL" => SqlValue::Real(row.try_get_unchecked(index)?),
+                        "BLOB" => SqlValue::Blob(row.try_get_unchecked(index)?),
+                        _ => SqlValue::Text(row.try_get_unchecked(index)?),
+                    }
+                };
+                columns.push((column.name().to_string(), value));
             }
-            out.push(values);
+            out.push(columns);
         }
         Ok(out)
     }
@@ -38,7 +56,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn statements_and_text_rows() {
+    async fn statements_and_typed_rows() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::new(dir.path().join("t.db").to_str().unwrap())
             .await
@@ -50,13 +68,23 @@ mod tests {
         .await
         .unwrap();
         let rows = db
-            .query_sql("SELECT key, value, 7 AS n, 1.5 AS f, NULL AS z FROM settings WHERE key IN ('a', 'b') ORDER BY key")
+            .query_sql(
+                "SELECT key, value, 7 AS n, 1.5 AS f, NULL AS z, x'00ff' AS b \
+                 FROM settings WHERE key IN ('a', 'b') ORDER BY key",
+            )
             .await
             .unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0]["value"].as_deref(), Some("1"));
-        assert_eq!(rows[0]["n"].as_deref(), Some("7"));
-        assert_eq!(rows[0]["f"].as_deref(), Some("1.5"));
-        assert_eq!(rows[1]["z"], None);
+        assert_eq!(
+            rows[0],
+            vec![
+                ("key".to_string(), SqlValue::Text("a".into())),
+                ("value".to_string(), SqlValue::Text("1".into())),
+                ("n".to_string(), SqlValue::Integer(7)),
+                ("f".to_string(), SqlValue::Real(1.5)),
+                ("z".to_string(), SqlValue::Null),
+                ("b".to_string(), SqlValue::Blob(vec![0, 255])),
+            ]
+        );
     }
 }

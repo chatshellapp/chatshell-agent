@@ -24,7 +24,7 @@ pub mod participant_rows;
 mod prompt_history;
 mod prompts;
 mod providers;
-mod raw_sql;
+pub mod raw_sql;
 pub mod reply;
 mod schema;
 pub mod search_provider;

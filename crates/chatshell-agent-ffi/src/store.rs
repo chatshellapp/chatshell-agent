@@ -1040,6 +1040,36 @@ pub struct GlobalSelections {
     pub skill_ids: Vec<String>,
 }
 
+/// One value as SQLite stored it.
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum SqlValue {
+    Null,
+    Integer { value: i64 },
+    Real { value: f64 },
+    Text { value: String },
+    Blob { value: Vec<u8> },
+}
+
+impl From<chatshell_agent_core::store::raw_sql::SqlValue> for SqlValue {
+    fn from(v: chatshell_agent_core::store::raw_sql::SqlValue) -> Self {
+        use chatshell_agent_core::store::raw_sql::SqlValue as V;
+        match v {
+            V::Null => Self::Null,
+            V::Integer(value) => Self::Integer { value },
+            V::Real(value) => Self::Real { value },
+            V::Text(value) => Self::Text { value },
+            V::Blob(value) => Self::Blob { value },
+        }
+    }
+}
+
+/// One column of a `query_sql` row.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct SqlColumn {
+    pub name: String,
+    pub value: SqlValue,
+}
+
 /// What a recording left in the store.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RecordedReplyInfo {
@@ -2009,14 +2039,22 @@ impl ChatShellStore {
         Ok(())
     }
 
-    /// Run one query; each row maps column name to its value as text (NULL
-    /// as nil). For tests and diagnostics.
-    pub fn query_sql(
-        &self,
-        sql: String,
-    ) -> Result<Vec<HashMap<String, Option<String>>>, StoreError> {
+    /// Run one query: each row's columns in order, with the value as
+    /// SQLite stored it. For tests and diagnostics.
+    pub fn query_sql(&self, sql: String) -> Result<Vec<Vec<SqlColumn>>, StoreError> {
         let db = self.db.clone();
-        blocking(async move { db.query_sql(&sql).await })
+        let rows = blocking(async move { db.query_sql(&sql).await })?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|(name, value)| SqlColumn {
+                        name,
+                        value: value.into(),
+                    })
+                    .collect()
+            })
+            .collect())
     }
 
     // ---- Compaction ----
