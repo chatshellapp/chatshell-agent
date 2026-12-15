@@ -1,13 +1,16 @@
 //! Live checks of the path every app's turns take (`ChatShellSession` with
 //! the `McpManager`) against a local Ollama model and real MCP servers:
 //! `@modelcontextprotocol/server-everything` over Streamable HTTP and the
-//! public MCP example server. Skipped unless `CHATSHELL_LIVE=1`:
+//! public MCP example server (another provider through the
+//! `CHATSHELL_LIVE_*` variables read by `provider()`). Skipped unless
+//! `CHATSHELL_LIVE=1`:
 //!
 //!     CHATSHELL_LIVE=1 cargo test -p chatshell-agent-ffi --lib live_ -- --nocapture --test-threads=1
 //!
-//! `CHATSHELL_LIVE_MODEL` picks the Ollama model (default `gemma4:e4b-mlx`).
+//! `CHATSHELL_LIVE_MODEL` picks the model (default `gemma4:e4b-mlx`).
 
 use std::net::TcpStream;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,12 +35,26 @@ fn model() -> String {
     std::env::var("CHATSHELL_LIVE_MODEL").unwrap_or_else(|_| "gemma4:e4b-mlx".into())
 }
 
-fn ollama() -> ProviderConfig {
+/// The local Ollama by default. `CHATSHELL_LIVE_PROVIDER` (`anthropic`,
+/// `openai`, `custom_openai`, `openrouter`) with `CHATSHELL_LIVE_BASE_URL`,
+/// `CHATSHELL_LIVE_API_KEY` and `CHATSHELL_LIVE_API_STYLE` points the suite
+/// at another provider.
+fn provider() -> ProviderConfig {
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let kind = match env("CHATSHELL_LIVE_PROVIDER").as_deref() {
+        None | Some("ollama") => ProviderKind::Ollama,
+        Some("anthropic") => ProviderKind::Anthropic,
+        Some("openai") => ProviderKind::OpenAi,
+        Some("custom_openai") => ProviderKind::CustomOpenAi,
+        Some("openrouter") => ProviderKind::OpenRouter,
+        Some(other) => panic!("unknown CHATSHELL_LIVE_PROVIDER {other}"),
+    };
+    let ollama = matches!(kind, ProviderKind::Ollama);
     ProviderConfig {
-        kind: ProviderKind::Ollama,
-        api_key: None,
-        base_url: Some(OLLAMA.into()),
-        api_style: None,
+        kind,
+        api_key: env("CHATSHELL_LIVE_API_KEY"),
+        base_url: env("CHATSHELL_LIVE_BASE_URL").or_else(|| ollama.then(|| OLLAMA.into())),
+        api_style: env("CHATSHELL_LIVE_API_STYLE"),
     }
 }
 
@@ -63,6 +80,9 @@ impl Everything {
             .env("PORT", port.to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            // Its own process group, so Drop can stop the node server npx
+            // starts and not just npx.
+            .process_group(0)
             .spawn()
             .expect("npx must be installed");
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -83,7 +103,10 @@ impl Everything {
 
 impl Drop for Everything {
     fn drop(&mut self) {
+        let group = format!("-{}", self.child.id());
+        let _ = Command::new("kill").args(["-TERM", "--", &group]).status();
         let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -200,7 +223,7 @@ impl Fixture {
         let tools: Vec<ClientToolDefinition> = Vec::new();
         let handle = self.session.start_turn(
             TurnRequest {
-                provider: ollama(),
+                provider: provider(),
                 model: model(),
                 messages: vec![ChatMessage {
                     role: MessageRole::User,
@@ -225,7 +248,7 @@ impl Fixture {
                     mcp_servers: server_names.iter().map(|s| s.to_string()).collect(),
                     judge: judge.then(|| AutoReviewJudge {
                         provider_type: "ollama".into(),
-                        provider: ollama(),
+                        provider: provider(),
                         model: model(),
                     }),
                     history: vec![AutoReviewTranscriptEntry::User {
