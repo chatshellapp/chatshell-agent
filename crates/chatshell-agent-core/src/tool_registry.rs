@@ -334,11 +334,11 @@ mod tests {
     fn no_skills_no_skill_tool() {
         assert!(skill_tool(Vec::new()).is_none());
         assert!(
-            skill_tool(vec![SkillCatalogEntry {
-                name: "pdf".into(),
-                description: Some("d".into()),
-                path: "pdf".into(),
-            }])
+            skill_tool(vec![SkillCatalogEntry::on_disk(
+                "pdf".into(),
+                Some("d".into()),
+                "pdf".into(),
+            )])
             .is_some()
         );
     }

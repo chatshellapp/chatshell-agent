@@ -214,9 +214,11 @@ impl Fixture {
                     }],
                 }),
                 mcp_server_ids: servers.iter().map(|s| s.to_string()).collect(),
+                skill_ids: vec![],
             },
             Arc::new(NoTools),
             (!servers.is_empty()).then(|| self.manager.clone()),
+            None,
             None,
             recorder.clone(),
         );

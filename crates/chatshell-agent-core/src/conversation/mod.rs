@@ -28,6 +28,7 @@ pub mod progress;
 pub mod recorder;
 pub mod request;
 pub mod session;
+pub mod skills;
 
 use futures::StreamExt;
 use rig::agent::{Agent, MultiTurnStreamItem, StreamingError};

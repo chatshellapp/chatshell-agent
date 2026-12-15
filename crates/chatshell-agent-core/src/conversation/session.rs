@@ -76,13 +76,15 @@ impl Session {
         executor: Option<Arc<dyn PlatformToolExecutor>>,
         observer: SessionObserver,
     ) -> TurnHandle {
-        self.start_recorded_turn(request, permission, executor, None, None, observer)
+        self.start_recorded_turn(request, permission, executor, None, None, None, observer)
     }
 
     /// [`Session::start_turn`], saving the reply through `recorder` while
     /// the turn runs (the terminal event is sent once the reply is saved),
     /// with `mcp`'s servers connected for the turn and their tools offered
-    /// beside the platform tools.
+    /// beside the platform tools, and `skills` offered through core's
+    /// `skill` tool.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_recorded_turn(
         &self,
         request: TurnRequest,
@@ -90,6 +92,7 @@ impl Session {
         executor: Option<Arc<dyn PlatformToolExecutor>>,
         recorder: Option<TurnRecorder>,
         mcp: Option<TurnMcp>,
+        skills: Option<super::skills::TurnSkills>,
         observer: SessionObserver,
     ) -> TurnHandle {
         let cancellation = CancellationToken::new();
@@ -168,6 +171,11 @@ impl Session {
                         }
                     }
                     core_tools = prepared.tools;
+                }
+                if let Some(skills) = &skills
+                    && let Some(tool) = skills.prepare().await
+                {
+                    core_tools.push(crate::tool_registry::dynamic_tool(tool));
                 }
                 let gate = match permission {
                     Some(permission) => Some(
@@ -380,6 +388,7 @@ mod tests {
             None,
             None,
             Some(TurnRecorder::new(db.clone(), reply.id.clone())),
+            None,
             None,
             Arc::new(move |event| {
                 let terminal = matches!(event, SessionEvent::Finished(_) | SessionEvent::Failed(_));

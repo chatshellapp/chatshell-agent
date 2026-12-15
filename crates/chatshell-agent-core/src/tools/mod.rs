@@ -43,7 +43,10 @@ pub use mcp_tool_use::{
 };
 pub use read::{ReadArgs, ReadError, ReadTool, UrlByteFetcher, UrlBytes};
 pub use reference::ReferenceResolver;
-pub use skill::{SkillCatalogEntry, SkillTool};
+pub use skill::{
+    SkillCatalogEntry, SkillFileContent, SkillFileReader, SkillLocation, SkillTool,
+    StoredSkillCatalog,
+};
 pub use write::{WriteArgs, WriteError, WriteTool};
 
 /// Classify a tool's IO-facing error into a rig execution error whose

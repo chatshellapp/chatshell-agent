@@ -109,6 +109,10 @@ pub struct TurnRequest {
     /// passed to `start_turn`; core offers their tools.
     #[uniffi(default)]
     pub mcp_server_ids: Vec<String>,
+    /// Skills (ids from `SkillLibrary.resolve`) core offers through its
+    /// `skill` tool, read through the `SkillLibrary` passed to `start_turn`.
+    #[uniffi(default)]
+    pub skill_ids: Vec<String>,
 }
 
 /// A conversation's tool-approval mode (desktop `PermissionMode`).
@@ -612,8 +616,8 @@ impl ChatShellSession {
     }
 
     /// Start a turn; `platform_tools` runs the request's platform tools,
-    /// `mcp` connects the request's MCP servers (core runs their tools), and
-    /// events arrive on `listener`. With `reply`, the turn saves its reply
+    /// `mcp` connects the request's MCP servers (core runs their tools),
+    /// `skills` serves the request's skills, and events arrive on `listener`. With `reply`, the turn saves its reply
     /// as it runs and reports `ReplyRecorded` before its terminal event.
     /// Returns immediately.
     pub fn start_turn(
@@ -621,6 +625,7 @@ impl ChatShellSession {
         request: TurnRequest,
         platform_tools: Arc<dyn PlatformTools>,
         mcp: Option<Arc<crate::mcp_manager::McpManager>>,
+        skills: Option<Arc<crate::skills::SkillLibrary>>,
         reply: Option<Arc<crate::store::ReplyRecording>>,
         listener: Arc<dyn TurnListener>,
     ) -> Arc<TurnHandle> {
@@ -632,12 +637,19 @@ impl ChatShellSession {
             }
             _ => None,
         };
+        let turn_skills = match &skills {
+            Some(library) if !request.skill_ids.is_empty() => {
+                Some(library.turn_skills(request.skill_ids.clone()))
+            }
+            _ => None,
+        };
         let handle = self.inner.start_recorded_turn(
             request.into(),
             permission,
             Some(Arc::new(ForeignExecutor(platform_tools))),
             recorder,
             turn_mcp,
+            turn_skills,
             Arc::new(move |event: SessionEvent| {
                 if let Some(reply) = &reply {
                     match &event {
@@ -900,8 +912,10 @@ mod tests {
                 max_turns: 8,
                 permission: None,
                 mcp_server_ids: vec![],
+                skill_ids: vec![],
             },
             Arc::new(Upper),
+            None,
             None,
             None,
             listener.clone(),
@@ -1050,8 +1064,10 @@ mod tests {
                 max_turns: 8,
                 permission: None,
                 mcp_server_ids: vec![],
+                skill_ids: vec![],
             },
             Arc::new(Upper),
+            None,
             None,
             Some(store.record_reply(reply.id.clone())),
             listener.clone(),
@@ -1135,8 +1151,10 @@ mod tests {
                 max_turns: 8,
                 permission: None,
                 mcp_server_ids: vec![],
+                skill_ids: vec![],
             },
             Arc::new(NoTools),
+            None,
             None,
             None,
             listener.clone(),
@@ -1258,8 +1276,10 @@ mod tests {
                     history: vec![],
                 }),
                 mcp_server_ids: vec![],
+                skill_ids: vec![],
             },
             tools.clone(),
+            None,
             None,
             None,
             listener.clone(),
@@ -1498,9 +1518,11 @@ mod tests {
                     history: vec![],
                 }),
                 mcp_server_ids: vec!["srv-docs".into()],
+                skill_ids: vec![],
             },
             Arc::new(Recording(Mutex::new(Vec::new()))),
             Some(manager),
+            None,
             None,
             listener.clone(),
         );
@@ -1538,6 +1560,192 @@ mod tests {
         assert!(
             requests[1].contains("document 1 updated"),
             "the result reaches the model"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(TurnEvent::Finished { content, .. }) if content == "Done"
+        ));
+    }
+    struct Blobs;
+    impl crate::skills::SkillFiles for Blobs {
+        fn read(&self, file: crate::skills::SkillFileRef) -> crate::skills::SkillFileRead {
+            if file.hash == "h-ref" {
+                crate::skills::SkillFileRead::Data {
+                    bytes: b"Use the A4 template.".to_vec(),
+                }
+            } else {
+                crate::skills::SkillFileRead::Unavailable
+            }
+        }
+    }
+
+    fn stored_skill(id: &str, name: &str, required: &str) -> crate::store::StoredSkill {
+        crate::store::StoredSkill {
+            id: id.into(),
+            name: name.into(),
+            description: Some(format!("{name} helper")),
+            source: "user".into(),
+            path: name.into(),
+            icon: None,
+            required_tool_ids: Some(required.into()),
+            allow_model_invocation: Some(true),
+            allow_user_invocation: Some(true),
+            content_hash: None,
+            cached_instructions: Some(format!("---\nname: {name}\n---\n{name} steps: read reference.md")),
+            is_enabled: Some(true),
+            files_manifest: Some(
+                r#"[{"path":"SKILL.md","hash":"h-md","size":1},{"path":"reference.md","hash":"h-ref","size":20}]"#
+                    .into(),
+            ),
+            created_at: "2026-12-14T00:00:00Z".into(),
+            updated_at: "2026-12-14T00:00:00Z".into(),
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn core_serves_stored_skills_through_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::open_chat_shell_store(
+            dir.path().join("app.db").to_str().unwrap().to_string(),
+            false,
+        )
+        .unwrap();
+        store
+            .put_skill(stored_skill("sk-1", "letters", "[]"))
+            .unwrap();
+        store
+            .put_skill(stored_skill("sk-2", "shell", r#"["builtin-bash"]"#))
+            .unwrap();
+        let library = crate::skills::SkillLibrary::new(store.clone(), Some(Arc::new(Blobs)));
+
+        let resolved = library
+            .resolve(
+                vec!["sk-1".into(), "sk-2".into(), "sk-1".into()],
+                vec!["builtin-web-search".into()],
+            )
+            .unwrap();
+        assert_eq!(resolved.skill_ids, vec!["sk-1".to_string()]);
+        assert_eq!(resolved.unsupported, vec!["shell".to_string()]);
+
+        let call = |id: &str, args: serde_json::Value| {
+            sse(&[
+                chunk(
+                    serde_json::json!({
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "index": 0, "id": id, "type": "function",
+                            "function": { "name": "skill", "arguments": args.to_string() }
+                        }]
+                    }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("tool_calls")),
+            ])
+        };
+        let (url, server) = mock_chat_server(vec![
+            call("call_1", serde_json::json!({ "name": "letters" })),
+            call(
+                "call_2",
+                serde_json::json!({ "name": "letters", "file": "reference.md" }),
+            ),
+            sse(&[
+                chunk(
+                    serde_json::json!({ "role": "assistant", "content": "Done" }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("stop")),
+            ]),
+        ]);
+        let session = ChatShellSession::new();
+        let listener = Arc::new(Events::default());
+        let handle = session.start_turn(
+            TurnRequest {
+                provider: ProviderConfig {
+                    kind: ProviderKind::CustomOpenAi,
+                    api_key: Some("test-key".into()),
+                    base_url: Some(url),
+                    api_style: Some("chat_completions".into()),
+                },
+                model: "m".into(),
+                messages: vec![ChatMessage {
+                    role: MessageRole::User,
+                    content: "write a letter".into(),
+                    reasoning_content: None,
+                    images: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                    tool_result_call_id: None,
+                }],
+                parameters: SamplingParameters {
+                    temperature: None,
+                    max_tokens: None,
+                    additional_params_json: None,
+                },
+                platform_tools: vec![],
+                max_turns: 8,
+                permission: Some(TurnPermission {
+                    conversation_id: "conv-skill".into(),
+                    mode: ApprovalMode::Ask,
+                    mcp_tool_hints: vec![],
+                    mcp_servers: vec![],
+                    judge: None,
+                    history: vec![],
+                }),
+                mcp_server_ids: vec![],
+                skill_ids: resolved.skill_ids,
+            },
+            Arc::new(Recording(Mutex::new(Vec::new()))),
+            None,
+            Some(library),
+            None,
+            listener.clone(),
+        );
+        for _ in 0..1000 {
+            let done = listener
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::Finished { .. } | TurnEvent::Failed { .. }));
+            if handle.is_finished() && done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let requests = server.join().unwrap();
+        let events = listener.0.lock().unwrap().clone();
+
+        assert!(
+            requests[0].contains("<skill name=\\\"letters\\\">letters helper</skill>"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            !requests[0].contains("shell helper"),
+            "unsupported skill left out"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                TurnEvent::ToolCallCompleted { id, output }
+                    if id == "call_1" && output.contains("letters steps") && output.contains("<file>reference.md</file>")
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                TurnEvent::ToolCallCompleted { id, output }
+                    if id == "call_2" && output.contains("Use the A4 template.")
+            )),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, TurnEvent::ApprovalRequested { .. })),
+            "reading a skill never asks"
         );
         assert!(matches!(
             events.last(),

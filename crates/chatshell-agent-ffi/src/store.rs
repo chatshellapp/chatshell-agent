@@ -254,7 +254,7 @@ async fn deliver(db: &Database, listener: &Listener) {
 /// it on the calling thread, as a database call blocks on IO. Works from
 /// any thread; listeners must still not call the store synchronously from
 /// inside their callback (they would wait on the runtime they run on).
-fn blocking<T, F>(future: F) -> Result<T, StoreError>
+pub(crate) fn blocking<T, F>(future: F) -> Result<T, StoreError>
 where
     T: Send + 'static,
     F: Future<Output = anyhow::Result<T>> + Send + 'static,

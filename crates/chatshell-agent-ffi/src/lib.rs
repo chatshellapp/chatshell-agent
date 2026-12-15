@@ -12,6 +12,7 @@ mod mcp_manager;
 mod mcp_oauth;
 mod providers;
 mod session;
+mod skills;
 mod store;
 mod sync;
 mod sync_crypto;
