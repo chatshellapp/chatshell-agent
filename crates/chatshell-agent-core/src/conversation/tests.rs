@@ -575,3 +575,30 @@ async fn single_call_budget_is_left_unpatched() {
     assert_ne!(requests[0].tool_choice, Some(ToolChoice::None));
     assert!(!has_limit_notice(&requests[0]));
 }
+
+#[tokio::test]
+async fn usage_is_summed_over_every_model_call_of_the_turn() {
+    let (result, _) = record(
+        vec![
+            vec![
+                tool_call_event("call-1", "echo", json!({"text": "first"})),
+                final_event_with_usage(100, 10),
+            ],
+            vec![
+                tool_call_event("call-2", "echo", json!({"text": "second"})),
+                final_event_with_usage(150, 20),
+            ],
+            vec![text_event("Done"), final_event_with_usage(200, 30)],
+        ],
+        true,
+    )
+    .await;
+    let result = result.expect("turn succeeds");
+    assert_eq!(
+        result.usage,
+        TurnUsage {
+            input_tokens: 450,
+            output_tokens: 60,
+        }
+    );
+}

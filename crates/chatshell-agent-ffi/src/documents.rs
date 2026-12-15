@@ -1,10 +1,11 @@
-//! Attachment ingestion and context compaction for hosts without a Rust
-//! backend of their own (iOS): PDF text and page images, Office documents,
-//! provider image fitting, and the compaction / snapcompact planning the
-//! desktop runner uses. Thin wrappers — the logic lives in the core.
+//! Attachment ingestion and compaction archives for hosts without a Rust
+//! backend of their own (iOS, Android): PDF text and page images, Office
+//! documents, provider image fitting, and snapcompact archives for the
+//! projection. Compaction itself runs in the core
+//! (`ChatShellStore.compact_if_needed`). Thin wrappers: the logic lives in
+//! the core.
 
 use chatshell_agent_core as core;
-use core::compaction::{self, HistoryItem, HistoryRole, SerializeBudgets};
 use core::snapcompact;
 
 #[derive(Debug, Clone, thiserror::Error, uniffi::Error)]
@@ -165,109 +166,8 @@ pub fn estimate_tokens(text: String) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Compaction
+// Snapcompact archives
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, uniffi::Enum)]
-pub enum CompactionRole {
-    User,
-    Assistant,
-    ToolCall,
-    ToolResult,
-}
-
-/// One chronological history item (desktop `load_history_items`).
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct CompactionItem {
-    pub id: String,
-    pub role: CompactionRole,
-    pub text: String,
-    pub tool_name: Option<String>,
-}
-
-fn to_core(items: &[CompactionItem]) -> Vec<HistoryItem> {
-    items
-        .iter()
-        .map(|item| HistoryItem {
-            id: item.id.clone(),
-            role: match item.role {
-                CompactionRole::User => HistoryRole::User,
-                CompactionRole::Assistant => HistoryRole::Assistant,
-                CompactionRole::ToolCall => HistoryRole::ToolCall,
-                CompactionRole::ToolResult => HistoryRole::ToolResult,
-            },
-            text: item.text.clone(),
-            tool_name: item.tool_name.clone(),
-        })
-        .collect()
-}
-
-/// Where to cut, when the context crosses the threshold: items before
-/// `keep_from` are compacted.
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct CompactionPlan {
-    pub keep_from: u32,
-    pub context_tokens: u64,
-}
-
-/// Desktop `run_post_turn_compaction`'s decision: `prior_tokens` is the
-/// prior compaction's projection cost, `items` the uncompacted suffix.
-/// None when under the threshold or when no user boundary can be cut.
-#[uniffi::export]
-pub fn plan_compaction(
-    items: Vec<CompactionItem>,
-    context_window: u64,
-    prior_tokens: u64,
-) -> Option<CompactionPlan> {
-    let core_items = to_core(&items);
-    let context_tokens = prior_tokens as usize + compaction::total_tokens(&core_items);
-    let window = if context_window == 0 {
-        compaction::DEFAULT_CONTEXT_WINDOW
-    } else {
-        context_window as usize
-    };
-    if !compaction::should_compact(context_tokens, window) {
-        return None;
-    }
-    let cut = compaction::find_cut_point(&core_items, compaction::DEFAULT_KEEP_RECENT_TOKENS)?;
-    Some(CompactionPlan {
-        keep_from: cut.keep_from as u32,
-        context_tokens: context_tokens as u64,
-    })
-}
-
-/// The serialized transcript of discarded items (summary input, or the
-/// snapcompact source with `dim_tool_noise`).
-#[uniffi::export]
-pub fn compaction_transcript(items: Vec<CompactionItem>, dim_tool_noise: bool) -> String {
-    compaction::render_transcript(
-        &compaction::build_transcript(&to_core(&items), &SerializeBudgets::default()),
-        dim_tool_noise,
-    )
-}
-
-/// System and user prompts for the soft-summary one-shot.
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct SummaryPrompts {
-    pub system: String,
-    pub user: String,
-}
-
-#[uniffi::export]
-pub fn compaction_summary_prompts(
-    transcript: String,
-    previous_summary: Option<String>,
-) -> SummaryPrompts {
-    SummaryPrompts {
-        system: compaction::SUMMARIZATION_SYSTEM_PROMPT.to_string(),
-        user: compaction::build_summary_user_prompt(&transcript, previous_summary.as_deref()),
-    }
-}
-
-#[uniffi::export]
-pub fn clamp_compaction_summary(summary: String) -> String {
-    compaction::clamp_summary(&summary)
-}
 
 /// One rendered snapcompact frame.
 #[derive(Debug, Clone, uniffi::Record)]
@@ -343,44 +243,9 @@ pub fn snapcompact_resolve(archive_json: String) -> Result<SnapcompactResult, Do
         .and_then(snapcompact_result)
 }
 
-/// The carried source text of a stored archive (re-compaction ages it in
-/// ahead of the newly discarded region).
-#[uniffi::export]
-pub fn snapcompact_source_text(archive_json: String) -> Option<String> {
-    let parsed: snapcompact::SnapcompactArchive = serde_json::from_str(&archive_json).ok()?;
-    (!parsed.source_text.is_empty()).then_some(parsed.source_text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn item(id: &str, role: CompactionRole, tokens: usize) -> CompactionItem {
-        CompactionItem {
-            id: id.into(),
-            role,
-            text: "a".repeat(tokens * 4),
-            tool_name: None,
-        }
-    }
-
-    #[test]
-    fn plan_only_past_the_threshold() {
-        let small = vec![item("u1", CompactionRole::User, 10)];
-        assert!(plan_compaction(small, 128_000, 0).is_none());
-
-        let mut big = Vec::new();
-        for turn in 0..12 {
-            big.push(item(&format!("u{turn}"), CompactionRole::User, 5_000));
-            big.push(item(&format!("a{turn}"), CompactionRole::Assistant, 5_000));
-        }
-        let plan = plan_compaction(big.clone(), 100_000, 0).expect("over threshold");
-        assert!(plan.keep_from > 0 && (plan.keep_from as usize) < big.len());
-        assert!(matches!(
-            big[plan.keep_from as usize].role,
-            CompactionRole::User
-        ));
-    }
 
     #[test]
     fn office_rejects_legacy_and_unknown() {
@@ -406,6 +271,5 @@ mod tests {
         let resolved = snapcompact_resolve(built.shell_json.clone()).expect("re-renders");
         assert_eq!(resolved.frames.len(), built.frames.len());
         assert_eq!(resolved.head_text, built.head_text);
-        assert!(snapcompact_source_text(built.shell_json).is_some());
     }
 }

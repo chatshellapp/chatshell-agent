@@ -93,53 +93,7 @@ async fn open_pool(path: &str) -> Result<SqlitePool> {
         .await?)
 }
 
-/// Open a pool for a file another SQLite library also has open (a mobile
-/// app's Room or GRDB during ADR 12's step 3a). Connections are never
-/// retired: closing the last connection of this library checkpoints and
-/// unlinks the WAL under the other library's open connection, which
-/// corrupts its next write (the hazard `SnapshotSyncService` works around).
-async fn open_shared_pool(path: &str) -> Result<SqlitePool> {
-    let options = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
-        .foreign_keys(true)
-        .busy_timeout(std::time::Duration::from_secs(5));
-    Ok(SqlitePoolOptions::new()
-        .min_connections(1)
-        .max_connections(5)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(options)
-        .await?)
-}
-
 impl Database {
-    /// Open the store on a file whose schema version another library owns
-    /// (a mobile app's Room or GRDB, until ADR 12's step 3b). The shared
-    /// tables are created when missing, but nothing else is touched: no
-    /// `user_version` (Room keeps its own version there and would wipe a
-    /// file it does not recognize), no migration ladder, and no seed rows
-    /// in the configuration tables the other library still owns. The
-    /// device-local companion is the store's own and opens normally.
-    pub async fn open_attached(db_path: &str) -> Result<Self> {
-        let local_path = local_db_path(Path::new(db_path));
-        let local_path = local_path
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("invalid local database path"))?;
-        let db = Database {
-            pool: Arc::new(open_shared_pool(db_path).await?),
-            local_pool: Arc::new(open_pool(local_path).await?),
-        };
-        sqlx::raw_sql(crate::sync_schema::SYNC_SCHEMA_SQL)
-            .execute(db.pool.as_ref())
-            .await?;
-        schema::ensure_search_index(&db.pool).await?;
-        schema::init_local_schema(&db.local_pool).await?;
-        Ok(db)
-    }
-
     pub async fn new(db_path: &str) -> Result<Self> {
         let local_path = local_db_path(Path::new(db_path));
         let local_path = local_path
@@ -227,59 +181,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_attached_open_leaves_the_other_librarys_version_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("room.db");
-        // What Room leaves: its own version, its own tables.
-        {
-            let conn = rusqlite::Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "PRAGMA journal_mode = WAL; PRAGMA user_version = 5;
-                 CREATE TABLE room_master_table (id INTEGER PRIMARY KEY, identity_hash TEXT);",
-            )
-            .unwrap();
-        }
-        let db = Database::open_attached(path.to_str().unwrap())
-            .await
-            .unwrap();
-
-        let (version,): (i32,) = sqlx::query_as("PRAGMA user_version")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-        assert_eq!(version, 5);
-        // The shared tables and the search index are there; no seed rows.
-        let conversation = db
-            .create_conversation(crate::store::models::CreateConversationRequest {
-                id: None,
-                title: "Hi".into(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            db.list_conversations().await.unwrap()[0].id,
-            conversation.id
-        );
-        let (presets,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM model_parameter_presets")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-        assert_eq!(presets, 0);
-        let (fts,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM sqlite_master WHERE name = 'messages_fts'")
-                .fetch_one(db.pool())
-                .await
-                .unwrap();
-        assert_eq!(fts, 1);
-    }
-
-    #[tokio::test]
-    async fn deleting_a_conversation_tombstones_rows_another_library_wrote() {
+    async fn deleting_a_conversation_tombstones_rows_another_connection_wrote() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("shared.db");
-        let db = Database::open_attached(path.to_str().unwrap())
-            .await
-            .unwrap();
+        let db = Database::new(path.to_str().unwrap()).await.unwrap();
         let conversation = db
             .create_conversation(crate::store::models::CreateConversationRequest {
                 id: None,
@@ -298,7 +203,7 @@ mod tests {
             })
             .await
             .unwrap();
-        // The other library's write, on its own connection.
+        // A write on a connection outside the store's pool.
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute(

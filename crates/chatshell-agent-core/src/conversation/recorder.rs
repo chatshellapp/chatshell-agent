@@ -24,6 +24,12 @@
 //! tombstone riding the sync snapshots. When the turn ends the message is
 //! restamped to the end time (a later session derives the run's duration
 //! from it). A turn that produced nothing at all removes the placeholder.
+//!
+//! A new reply's row that fails to write stays pending: each later output
+//! event retries it, the end makes three more attempts,
+//! and the other writes wait for the row. A reply that never got its row
+//! is reported through [`RecordedReply::error`], so the host does not show
+//! it as saved.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -37,6 +43,13 @@ use super::platform::{PlatformToolCall, PlatformToolExecutor, ToolCompletion};
 use super::request::RequestEvent;
 use crate::store::Database;
 use crate::store::reply::{ProcessSegment, ReplyToolCall};
+
+/// Attempts at writing a new reply's row when the turn ends, the last
+/// chance to keep it; earlier attempts happen on each output event.
+const FINAL_ROW_ATTEMPTS: u32 = 3;
+
+/// Pause before retrying the row at the end, doubled on each attempt.
+const ROW_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Text grown by this much since the last save is saved again.
 const SAVE_EVERY_CHARS: usize = 256;
@@ -70,6 +83,9 @@ pub struct RecordedReply {
     /// Generated images (data URLs), deduplicated, for the host to store as
     /// attachments of the reply.
     pub images: Vec<String>,
+    /// The reply's row could not be written, so nothing of the turn was
+    /// saved: the host must not present the reply as saved.
+    pub error: Option<String>,
 }
 
 /// Stream order of thinking, text and tool calls.
@@ -184,8 +200,11 @@ fn append(slot: &mut Option<ProcessSegment>, delta: &str) {
 pub struct TurnRecorder {
     db: Database,
     message_id: String,
-    /// The reply's row, still to be written on the first output.
+    /// The reply's row, still to be written on the first output. It stays
+    /// here until a write succeeds, so a failed write is retried.
     pending: Option<NewReply>,
+    /// Why the last attempt at writing the pending row failed.
+    row_error: Option<String>,
     conversation_id: Option<String>,
     changed: Option<ReplyChanged>,
     order: ProcessOrder,
@@ -206,6 +225,7 @@ impl TurnRecorder {
             db,
             message_id: message_id.into(),
             pending: None,
+            row_error: None,
             conversation_id: None,
             changed: None,
             order: ProcessOrder::default(),
@@ -251,7 +271,9 @@ impl TurnRecorder {
     }
 
     /// Save what `event` changed. Write failures are logged, never fatal:
-    /// the turn goes on and the final write repeats everything.
+    /// the turn goes on and the final write repeats everything. While a new
+    /// reply's row is not written, each output event retries it and the
+    /// other writes wait for it.
     pub async fn record(&mut self, event: &RequestEvent) {
         if matches!(
             event,
@@ -377,12 +399,43 @@ impl TurnRecorder {
                 discarded: true,
                 tokens: None,
                 images: Vec::new(),
+                error: None,
             };
         }
 
         // Output that arrived only with the result (a provider that does
-        // not stream) writes the row now.
-        self.ensure_row().await;
+        // not stream) writes the row now; a row that failed to write gets
+        // its last attempts.
+        let mut delay = ROW_RETRY_DELAY;
+        for attempt in 1..=FINAL_ROW_ATTEMPTS {
+            if self.ensure_row().await {
+                break;
+            }
+            if attempt < FINAL_ROW_ATTEMPTS {
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+        }
+        let tokens = result
+            .map(|r| r.usage.input_tokens + r.usage.output_tokens)
+            .filter(|t| *t > 0)
+            .map(|t| i64::try_from(t).unwrap_or(i64::MAX));
+        if self.pending.is_some() {
+            let error = self
+                .row_error
+                .take()
+                .unwrap_or_else(|| "the reply's row was not written".into());
+            tracing::error!(
+                "📝 [recorder] Reply {} was not saved: {error}",
+                self.message_id
+            );
+            return RecordedReply {
+                discarded: false,
+                tokens,
+                images: std::mem::take(&mut self.images),
+                error: Some(error),
+            };
+        }
         let cancelled = result.is_none_or(|r| r.cancelled);
         for call in &mut self.tools {
             if call.status == "pending" || call.status == "running" {
@@ -393,10 +446,6 @@ impl TurnRecorder {
             self.save_tool(&call).await;
         }
 
-        let tokens = result
-            .map(|r| r.usage.input_tokens + r.usage.output_tokens)
-            .filter(|t| *t > 0)
-            .map(|t| i64::try_from(t).unwrap_or(i64::MAX));
         self.save_content(&content, tokens).await;
         self.save_process_text(true).await;
         if let Err(error) = self.db.restamp_message(&self.message_id, None).await {
@@ -410,6 +459,7 @@ impl TurnRecorder {
             discarded: false,
             tokens,
             images: std::mem::take(&mut self.images),
+            error: None,
         }
     }
 
@@ -444,6 +494,9 @@ impl TurnRecorder {
     }
 
     async fn save_content(&mut self, content: &str, tokens: Option<i64>) {
+        if self.pending.is_some() {
+            return;
+        }
         match self
             .db
             .update_message_content(&self.message_id, content, tokens)
@@ -457,6 +510,9 @@ impl TurnRecorder {
     }
 
     async fn save_tool(&self, call: &ReplyToolCall) {
+        if self.pending.is_some() {
+            return;
+        }
         if let Err(error) = self.db.put_reply_tool_call(&self.message_id, call).await {
             tracing::warn!(
                 "📝 [recorder] Saving tool call {} failed: {error:#}",
@@ -469,6 +525,9 @@ impl TurnRecorder {
     /// the end, `<think>` text inside a block becomes its own thinking
     /// segment at the block's place.
     async fn save_process_text(&self, last: bool) {
+        if self.pending.is_some() {
+            return;
+        }
         let mut thinking = self.order.thinking();
         let blocks = if self.order.has_tool_calls {
             let mut blocks = Vec::new();
@@ -509,10 +568,11 @@ impl TurnRecorder {
         }
     }
 
-    /// Write the reply's row if it is still pending.
-    async fn ensure_row(&mut self) {
-        let Some(reply) = self.pending.take() else {
-            return;
+    /// Write the reply's row if it is still pending. `true` once the row
+    /// exists; after a failure the row stays pending for the next attempt.
+    async fn ensure_row(&mut self) -> bool {
+        let Some(reply) = self.pending.as_ref() else {
+            return true;
         };
         let created = self
             .db
@@ -530,12 +590,17 @@ impl TurnRecorder {
             .await;
         match created {
             Ok(_) => {
+                let reply = self.pending.take().expect("pending reply checked above");
+                self.row_error = None;
                 if let Some(changed) = &self.changed {
                     changed(&reply.conversation_id);
                 }
+                true
             }
             Err(error) => {
-                tracing::warn!("📝 [recorder] Writing reply {} failed: {error:#}", reply.id)
+                tracing::warn!("📝 [recorder] Writing reply {} failed: {error:#}", reply.id);
+                self.row_error = Some(format!("{error:#}"));
+                false
             }
         }
     }

@@ -526,3 +526,91 @@ async fn a_new_reply_whose_output_came_only_with_the_result_is_written() {
         "all at once"
     );
 }
+
+/// Make inserting `id` into `messages` fail until [`unblock_insert`].
+async fn block_insert(f: &Fixture, id: &str) {
+    sqlx::query(&format!(
+        "CREATE TRIGGER block_reply BEFORE INSERT ON messages WHEN NEW.id = '{id}' \
+         BEGIN SELECT RAISE(ABORT, 'insert blocked'); END"
+    ))
+    .execute(f.db.pool())
+    .await
+    .unwrap();
+}
+
+async fn unblock_insert(f: &Fixture) {
+    sqlx::query("DROP TRIGGER block_reply")
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_reply_row_that_failed_to_write_is_retried_on_the_next_output() {
+    let f = fixture().await;
+    let reply = new_reply(&f).await;
+    let mut recorder = TurnRecorder::new_reply(f.db.clone(), reply.clone());
+
+    block_insert(&f, &reply.id).await;
+    recorder.record(&text("Hel")).await;
+    recorder.record(&queued("t1")).await;
+    assert!(f.db.get_message(&reply.id).await.unwrap().is_none());
+
+    unblock_insert(&f).await;
+    recorder.record(&text("lo")).await;
+    assert!(f.db.get_message(&reply.id).await.unwrap().is_some());
+
+    recorder.record(&completed("t1", "done")).await;
+    let recorded = recorder.finish(Some(&result("Hello"))).await;
+    assert!(!recorded.discarded);
+    assert_eq!(recorded.error, None);
+    assert_eq!(
+        f.db.get_message(&reply.id).await.unwrap().unwrap().content,
+        "Hello"
+    );
+    let calls = f.db.reply_tool_calls(&reply.id).await.unwrap();
+    assert_eq!(calls.len(), 1, "the call queued before the row existed");
+    assert_eq!(calls[0].status, "success");
+}
+
+#[tokio::test]
+async fn a_reply_row_that_never_writes_is_reported_not_saved() {
+    let f = fixture().await;
+    let reply = new_reply(&f).await;
+    let mut recorder = TurnRecorder::new_reply(f.db.clone(), reply.clone());
+
+    block_insert(&f, &reply.id).await;
+    recorder.record(&text("Hello")).await;
+    let recorded = recorder.finish(Some(&result("Hello"))).await;
+
+    assert!(!recorded.discarded);
+    let error = recorded.error.expect("the lost reply is reported");
+    assert!(error.contains("insert blocked"), "{error}");
+    assert!(f.db.get_message(&reply.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_reply_row_that_fails_until_the_end_is_written_by_the_final_attempts() {
+    let f = fixture().await;
+    let reply = new_reply(&f).await;
+    let mut recorder = TurnRecorder::new_reply(f.db.clone(), reply.clone());
+
+    block_insert(&f, &reply.id).await;
+    recorder.record(&text("Hello")).await;
+    let db = f.db.clone();
+    let unblock = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        sqlx::query("DROP TRIGGER block_reply")
+            .execute(db.pool())
+            .await
+            .unwrap();
+    });
+    let recorded = recorder.finish(Some(&result("Hello"))).await;
+    unblock.await.unwrap();
+
+    assert_eq!(recorded.error, None);
+    assert_eq!(
+        f.db.get_message(&reply.id).await.unwrap().unwrap().content,
+        "Hello"
+    );
+}

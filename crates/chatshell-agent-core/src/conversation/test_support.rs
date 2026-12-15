@@ -77,6 +77,17 @@ pub fn final_event() -> MockEvent {
     )))
 }
 
+/// The end of a model call that reports its token usage.
+pub fn final_event_with_usage(input_tokens: u64, output_tokens: u64) -> MockEvent {
+    let mut usage = Usage::new();
+    usage.input_tokens = input_tokens;
+    usage.output_tokens = output_tokens;
+    usage.total_tokens = input_tokens + output_tokens;
+    Ok(RawStreamingChoice::FinalResponse(StreamFinal::new(
+        "mock", usage,
+    )))
+}
+
 pub fn length_final_event() -> MockEvent {
     Ok(RawStreamingChoice::FinalResponse(
         StreamFinal::new("mock", Usage::new()).with_finish_reason(FinishReason::Length),

@@ -341,9 +341,12 @@ pub enum TurnEvent {
     },
     /// A recorded turn saved its reply; the terminal event follows.
     /// `discarded`: the turn produced nothing and the placeholder is gone.
+    /// `error`: the reply's row could not be written, so nothing of the
+    /// turn was saved; show the reply as not saved.
     ReplyRecorded {
         discarded: bool,
         tokens: Option<i64>,
+        error: Option<String>,
     },
     /// The turn waits for these MCP servers to connect (by name).
     McpServersWaiting {
@@ -531,6 +534,7 @@ impl From<SessionEvent> for TurnEvent {
             SessionEvent::Recorded(recorded) => Self::ReplyRecorded {
                 discarded: recorded.discarded,
                 tokens: recorded.tokens,
+                error: recorded.error,
             },
             SessionEvent::Mcp(event) => mcp_event(event),
         }
@@ -657,6 +661,7 @@ impl ChatShellSession {
                             reply.mark_saved(crate::store::RecordedReplyInfo {
                                 discarded: recorded.discarded,
                                 tokens: recorded.tokens,
+                                error: recorded.error.clone(),
                             })
                         }
                         // Ended unrecorded (the recorder stopped): nothing to wait for.
@@ -664,6 +669,7 @@ impl ChatShellSession {
                             reply.mark_saved(crate::store::RecordedReplyInfo {
                                 discarded: false,
                                 tokens: None,
+                                error: None,
                             })
                         }
                         _ => {}
@@ -1003,7 +1009,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::store::open_chat_shell_store(
             dir.path().join("t.db").to_string_lossy().into_owned(),
-            false,
         )
         .unwrap();
         let conversation = store.create_conversation(None, "c".into()).unwrap();
@@ -1421,7 +1426,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::store::open_chat_shell_store(
             dir.path().join("app.db").to_str().unwrap().to_string(),
-            false,
         )
         .unwrap();
         let now = "2026-01-01T00:00:00Z".to_string();
@@ -1608,7 +1612,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::store::open_chat_shell_store(
             dir.path().join("app.db").to_str().unwrap().to_string(),
-            false,
         )
         .unwrap();
         store

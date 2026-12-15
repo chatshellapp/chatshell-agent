@@ -705,19 +705,6 @@ async fn ensure_auth_token_column(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-/// The message search index, when the file has none yet (an attached file
-/// whose other library may already have made one, possibly FTS4).
-pub(crate) async fn ensure_search_index(pool: &SqlitePool) -> Result<()> {
-    let exists: Option<(String,)> =
-        sqlx::query_as("SELECT name FROM sqlite_master WHERE name = 'messages_fts'")
-            .fetch_optional(pool)
-            .await?;
-    if exists.is_none() {
-        search::create_messages_fts_table(pool).await?;
-    }
-    Ok(())
-}
-
 /// Migration v8 -> v9: Add FTS5 virtual table for chat history search.
 /// Backfill of existing messages is done in Database::backfill_fts() after init.
 async fn migrate_v8_to_v9(pool: &SqlitePool) -> Result<()> {

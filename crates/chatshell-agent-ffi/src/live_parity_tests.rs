@@ -148,8 +148,7 @@ impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store =
-            open_chat_shell_store(dir.path().join("app.db").to_string_lossy().into(), false)
-                .unwrap();
+            open_chat_shell_store(dir.path().join("app.db").to_string_lossy().into()).unwrap();
         let manager = McpManager::new(
             store.clone(),
             Arc::new(PlainSealer),

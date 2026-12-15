@@ -284,21 +284,11 @@ impl ChatShellStore {
     }
 }
 
-/// Open the store on the app's database file. `attached`: another SQLite
-/// library (Room, GRDB) still owns the file's schema version, so the store
-/// leaves it alone (ADR 12 step 3a). Blocks while the file opens.
+/// Open the store on the app's database file; a file another library
+/// wrote (Room, GRDB) is adopted with its data. Blocks while the file opens.
 #[uniffi::export]
-pub fn open_chat_shell_store(
-    db_path: String,
-    attached: bool,
-) -> Result<Arc<ChatShellStore>, StoreError> {
-    let db = blocking(async move {
-        if attached {
-            Database::open_attached(&db_path).await
-        } else {
-            Database::new(&db_path).await
-        }
-    })?;
+pub fn open_chat_shell_store(db_path: String) -> Result<Arc<ChatShellStore>, StoreError> {
+    let db = blocking(async move { Database::new(&db_path).await })?;
     Ok(Arc::new(ChatShellStore {
         db,
         hub: Arc::new(Hub {
@@ -1092,6 +1082,8 @@ pub struct RecordedReplyInfo {
     /// The turn produced nothing and the placeholder is gone.
     pub discarded: bool,
     pub tokens: Option<i64>,
+    /// The reply's row could not be written: nothing of the turn was saved.
+    pub error: Option<String>,
 }
 
 impl ReplyRecording {
@@ -1142,6 +1134,7 @@ impl ReplyRecording {
             return RecordedReplyInfo {
                 discarded: false,
                 tokens: None,
+                error: None,
             };
         };
         let result = terminal.turn_result();
@@ -1150,10 +1143,12 @@ impl ReplyRecording {
             Ok(recorded) => RecordedReplyInfo {
                 discarded: recorded.discarded,
                 tokens: recorded.tokens,
+                error: recorded.error,
             },
-            Err(_) => RecordedReplyInfo {
+            Err(error) => RecordedReplyInfo {
                 discarded: false,
                 tokens: None,
+                error: Some(error.to_string()),
             },
         };
         self.mark_saved(info.clone());
@@ -2463,7 +2458,7 @@ mod tests {
 
     fn open(dir: &tempfile::TempDir) -> Arc<ChatShellStore> {
         let path = dir.path().join("app.db").to_str().unwrap().to_string();
-        open_chat_shell_store(path, true).unwrap()
+        open_chat_shell_store(path).unwrap()
     }
 
     fn user_message(conversation_id: &str, content: &str) -> NewMessage {
