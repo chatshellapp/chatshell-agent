@@ -78,12 +78,17 @@ async fn blocklist_denies_without_prompt() {
 /// prompts the latest captured event may still be a stale one whose
 /// registry entry is gone. Runs on the test side so `check` can block
 /// on its receiver without deadlocking.
+/// How long a test waits for an expected approval card: a card that never
+/// comes fails the test instead of hanging the suite.
+const PROMPT_WAIT: Duration = Duration::from_secs(10);
+
 async fn answer_when_prompted(
     registry: &ApprovalRegistry,
     captured: &Capture,
     decision: ApprovalDecision,
     expect_ordinal: usize,
 ) {
+    let deadline = std::time::Instant::now() + PROMPT_WAIT;
     let request_id = loop {
         let found = captured
             .lock()
@@ -95,6 +100,10 @@ async fn answer_when_prompted(
         if let Some(id) = found {
             break id;
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no approval card #{expect_ordinal} within {PROMPT_WAIT:?}"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
     assert!(registry.resolve(&request_id, decision));
@@ -459,10 +468,15 @@ async fn answer_remembering(
     decision: ApprovalDecision,
     ordinal: usize,
 ) {
+    let deadline = std::time::Instant::now() + PROMPT_WAIT;
     let request_id = loop {
         if let Some(payload) = requested_payloads(captured).get(ordinal) {
             break payload["request_id"].as_str().unwrap().to_string();
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no approval card #{ordinal} within {PROMPT_WAIT:?}"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
     assert!(registry.answer(
@@ -1395,6 +1409,10 @@ fn log_lines_are_single_line_and_bounded() {
 
 // ---- ADR 08 SA-3: escape approvals in jailed `ask` ------------------
 
+// Bash write escapes name POSIX paths (`cp a /abs/f`, `~/x`); on Windows
+// the jailed shell is PowerShell and a canonical path is `\\?\C:\...`,
+// which bash reads as escapes (as in `judgment::delta`'s tests).
+#[cfg(unix)]
 #[tokio::test]
 async fn an_approved_write_escape_carries_its_roots_delta() {
     let outside = tempfile::tempdir_in(dirs::home_dir().unwrap()).unwrap();
@@ -1430,6 +1448,10 @@ async fn an_approved_write_escape_carries_its_roots_delta() {
     assert!(!delta.network && !delta.unsandboxed);
 }
 
+// Bash write escapes name POSIX paths (`cp a /abs/f`, `~/x`); on Windows
+// the jailed shell is PowerShell and a canonical path is `\\?\C:\...`,
+// which bash reads as escapes (as in `judgment::delta`'s tests).
+#[cfg(unix)]
 #[tokio::test]
 async fn a_denied_write_escape_authorizes_nothing() {
     let outside = tempfile::tempdir_in(dirs::home_dir().unwrap()).unwrap();
@@ -1450,6 +1472,10 @@ async fn a_denied_write_escape_authorizes_nothing() {
     assert!(deltas.is_empty());
 }
 
+// Bash write escapes name POSIX paths (`cp a /abs/f`, `~/x`); on Windows
+// the jailed shell is PowerShell and a canonical path is `\\?\C:\...`,
+// which bash reads as escapes (as in `judgment::delta`'s tests).
+#[cfg(unix)]
 #[tokio::test]
 async fn an_unboundable_escape_is_disclosed_on_its_card() {
     let deltas = ExecutionDeltas::default();
@@ -1484,6 +1510,10 @@ async fn an_unboundable_escape_is_disclosed_on_its_card() {
     assert!(deltas.is_empty());
 }
 
+// Bash write escapes name POSIX paths (`cp a /abs/f`, `~/x`); on Windows
+// the jailed shell is PowerShell and a canonical path is `\\?\C:\...`,
+// which bash reads as escapes (as in `judgment::delta`'s tests).
+#[cfg(unix)]
 #[tokio::test]
 async fn combined_egress_and_write_escape_is_one_card() {
     let outside = tempfile::tempdir_in(dirs::home_dir().unwrap()).unwrap();
