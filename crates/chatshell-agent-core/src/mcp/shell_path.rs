@@ -4,8 +4,10 @@
 //! (/usr/bin:/bin:/usr/sbin:/sbin). This module resolves the full PATH
 //! by running the user's login shell, with fallbacks.
 
+#[cfg(target_os = "macos")]
 use std::sync::OnceLock;
 
+#[cfg(target_os = "macos")]
 static RESOLVED_PATH: OnceLock<Option<String>> = OnceLock::new();
 
 /// Resolve the user's full shell PATH. The result is cached after the first call.
@@ -105,7 +107,7 @@ fn read_etc_paths() -> Option<String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
