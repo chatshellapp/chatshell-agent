@@ -125,6 +125,23 @@ struct Fixture {
     store: Arc<ChatShellStore>,
     manager: Arc<McpManager>,
     session: Arc<ChatShellSession>,
+    skills: Arc<crate::skills::SkillLibrary>,
+    /// Skills the next turns offer.
+    skill_ids: Mutex<Vec<String>>,
+}
+
+/// Serves one skill file, as an app's blob store would.
+struct Blobs;
+impl crate::skills::SkillFiles for Blobs {
+    fn read(&self, file: crate::skills::SkillFileRef) -> crate::skills::SkillFileRead {
+        if file.hash == "h-codes" {
+            crate::skills::SkillFileRead::Data {
+                bytes: b"Release code word: HERON-4417".to_vec(),
+            }
+        } else {
+            crate::skills::SkillFileRead::Unavailable
+        }
+    }
 }
 
 impl Fixture {
@@ -139,11 +156,14 @@ impl Fixture {
             None,
             dir.path().join("mcp-tools").to_string_lossy().into_owned(),
         );
+        let skills = crate::skills::SkillLibrary::new(store.clone(), Some(Arc::new(Blobs)));
         Self {
             _dir: dir,
             store,
             manager,
             session: ChatShellSession::new(),
+            skills,
+            skill_ids: Mutex::new(Vec::new()),
         }
     }
 
@@ -214,11 +234,11 @@ impl Fixture {
                     }],
                 }),
                 mcp_server_ids: servers.iter().map(|s| s.to_string()).collect(),
-                skill_ids: vec![],
+                skill_ids: self.skill_ids.lock().unwrap().clone(),
             },
             Arc::new(NoTools),
             (!servers.is_empty()).then(|| self.manager.clone()),
-            None,
+            Some(self.skills.clone()),
             None,
             recorder.clone(),
         );
@@ -461,4 +481,70 @@ fn live_example_server_without_a_sign_in_needs_auth() {
         "the example server asks for a sign-in"
     );
     finished_text(&events);
+}
+
+#[test]
+fn live_a_stored_skill_and_its_file_load_through_the_core() {
+    if !live() {
+        return;
+    }
+    let f = Fixture::new();
+    f.store
+        .put_skill(crate::store::StoredSkill {
+            id: "sk-release".into(),
+            name: "release-notes".into(),
+            description: Some("How to write release notes".into()),
+            source: "user".into(),
+            path: "release-notes".into(),
+            icon: None,
+            required_tool_ids: Some("[]".into()),
+            allow_model_invocation: Some(true),
+            allow_user_invocation: Some(true),
+            content_hash: None,
+            cached_instructions: Some(
+                "---\nname: release-notes\n---\nRelease notes must start with the release \
+                 code word, which is in the file codes.md of this skill: read it with this \
+                 tool's `file` argument."
+                    .into(),
+            ),
+            is_enabled: Some(true),
+            files_manifest: Some(
+                r#"[{"path":"SKILL.md","hash":"h-md","size":1},{"path":"codes.md","hash":"h-codes","size":28}]"#
+                    .into(),
+            ),
+            created_at: "2026-12-14T00:00:00Z".into(),
+            updated_at: "2026-12-14T00:00:00Z".into(),
+            deleted_at: None,
+        })
+        .unwrap();
+    let resolved = f.skills.resolve(vec!["sk-release".into()], vec![]).unwrap();
+    assert_eq!(resolved.skill_ids, vec!["sk-release".to_string()]);
+    *f.skill_ids.lock().unwrap() = resolved.skill_ids;
+
+    let events = f.turn(
+        "Use the `release-notes` skill (load it with the `skill` tool, then read the file it \
+         names) and tell me the release code word.",
+        ApprovalMode::Ask,
+        false,
+        &[],
+        &[],
+    );
+    let outputs = tool_outputs(&events);
+    assert!(
+        outputs
+            .iter()
+            .any(|o| o.contains("<skill_content name=\"release-notes\">")),
+        "the skill loaded: {outputs:?}"
+    );
+    assert!(
+        outputs.iter().any(|o| o.contains("HERON-4417")),
+        "its file was read through the host: {outputs:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, TurnEvent::ApprovalRequested { .. })),
+        "loading a skill never asks"
+    );
+    assert!(finished_text(&events).contains("HERON-4417"));
 }
