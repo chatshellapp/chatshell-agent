@@ -23,7 +23,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use rig::agent::tool::{Tool, ToolContext, ToolErrorKind, ToolExecutionError};
+use rig::tool::{Tool, ToolContext, ToolErrorKind, ToolExecutionError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

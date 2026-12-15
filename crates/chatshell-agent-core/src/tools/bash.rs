@@ -9,7 +9,7 @@
 //! process per command, with the directory carried by the host (ADR 11; see
 //! [`super::powershell_driver`]).
 
-use rig::agent::tool::Tool;
+use rig::tool::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fmt;
@@ -747,7 +747,7 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
 
     async fn call(
         &self,
-        _context: &mut rig::agent::tool::ToolContext,
+        _context: &mut rig::tool::ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
         tracing::info!(
@@ -1612,7 +1612,7 @@ mod tests {
         async fn run_with(tool: &BashTool, args: serde_json::Value) -> String {
             let args: BashArgs = serde_json::from_value(args).unwrap();
             match tool
-                .call(&mut rig::agent::tool::ToolContext::default(), args)
+                .call(&mut rig::tool::ToolContext::default(), args)
                 .await
             {
                 Ok(out) => out,
@@ -1678,7 +1678,7 @@ mod tests {
             );
             let kill = crate::tools::KillShellTool::new(tool.session_handle()).for_powershell(true);
             kill.call(
-                &mut rig::agent::tool::ToolContext::default(),
+                &mut rig::tool::ToolContext::default(),
                 crate::tools::KillShellArgs {},
             )
             .await
@@ -1820,7 +1820,7 @@ mod tests {
             let kill = crate::tools::KillShellTool::new(tool.session_handle()).for_powershell(true);
             let out = kill
                 .call(
-                    &mut rig::agent::tool::ToolContext::default(),
+                    &mut rig::tool::ToolContext::default(),
                     crate::tools::KillShellArgs {},
                 )
                 .await
@@ -1888,14 +1888,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn large_output_streams_past_the_old_capture_ceiling() {
-        use rig::agent::tool::Tool as _;
+        use rig::tool::Tool as _;
         let dir = tempfile::tempdir().unwrap();
         let tool: BashTool = BashTool::with_working_directory(dir.path().display().to_string())
             .with_spill_target(SpillTarget {
                 dir: dir.path().join("spill"),
                 reference_scheme: Some("tool-output".to_string()),
             });
-        let mut ctx = rig::agent::tool::ToolContext::default();
+        let mut ctx = rig::tool::ToolContext::default();
         let args: BashArgs = serde_json::from_value(json!({ "command": "seq 1 200000" })).unwrap();
 
         let out = tool.call(&mut ctx, args).await.unwrap();
@@ -1921,7 +1921,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn output_without_a_trailing_newline_completes_at_once() {
-        use rig::agent::tool::Tool as _;
+        use rig::tool::Tool as _;
         let dir = tempfile::tempdir().unwrap();
         let tool: BashTool = BashTool::with_working_directory(dir.path().display().to_string());
         let started = std::time::Instant::now();
@@ -1940,7 +1940,7 @@ mod tests {
             }))
             .unwrap();
             let out = tool
-                .call(&mut rig::agent::tool::ToolContext::default(), args)
+                .call(&mut rig::tool::ToolContext::default(), args)
                 .await
                 .unwrap();
             assert!(out.contains(expected), "{command}: {out}");

@@ -1,147 +1,82 @@
 //! Offline scripted model and helpers for turn-loop tests.
 
-use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
 
+use rig::__core::test_utils::{MockCompletionModel, MockError, MockStreamEvent, mock_final};
 use rig::agent::{Agent, AgentBuilder};
-use rig::completion::{
-    CompletionError, CompletionModel, CompletionRequest, CompletionResponse, FinishReason, Usage,
-};
-use rig::message::{Reasoning, ReasoningContent};
-use rig::streaming::{
-    RawStreamingChoice, RawStreamingToolCall, StreamFinal, StreamPartId,
-    StreamingCompletionResponse, WireId,
-};
+use rig::completion::{FinishReason, Usage};
 use rig::tool::{Tool, ToolContext};
 use serde::Deserialize;
 use serde_json::json;
 
-/// One raw provider event, yielded by the scripted model in order.
-pub type MockEvent = Result<RawStreamingChoice, CompletionError>;
+/// One scripted provider event, yielded by the scripted model in order.
+pub type MockEvent = MockStreamEvent;
+
+/// Deterministic offline completion model: each model call consumes the
+/// next scripted call; being called more times than scripted fails the
+/// call. Clones share the script and the recorded requests
+/// (`requests()`).
+pub type ScriptedModel = MockCompletionModel;
+
+pub fn scripted_model(calls: Vec<Vec<MockEvent>>) -> ScriptedModel {
+    MockCompletionModel::from_stream_turns(calls)
+}
 
 pub fn text_event(text: &str) -> MockEvent {
-    Ok(RawStreamingChoice::Message(text.to_string()))
+    MockStreamEvent::text(text)
 }
 
 pub fn reasoning_delta_event(id: &str, text: &str) -> MockEvent {
-    Ok(RawStreamingChoice::ReasoningDelta {
-        id: StreamPartId::wire(id),
-        provider_id: None,
-        reasoning: text.to_string(),
-    })
+    MockStreamEvent::reasoning_delta_with_id(id, text)
 }
 
-/// A wire-sent reasoning block end restating the whole block text: the
+/// A whole reasoning block restating the part streamed under `id`: the
 /// shape Anthropic emits at `content_block_stop` after thinking deltas.
 pub fn reasoning_restatement_event(id: &str, text: &str) -> MockEvent {
-    Ok(RawStreamingChoice::ReasoningEnd {
-        id: StreamPartId::wire(id),
-        reasoning: Some(Reasoning {
-            id: None,
-            content: vec![ReasoningContent::Text {
-                text: text.to_string(),
-                signature: None,
-            }],
-        }),
-        signature: None,
-        wire_sent: true,
-    })
+    MockStreamEvent::Reasoning {
+        id: id.to_string(),
+        text: text.to_string(),
+    }
 }
 
-pub fn reasoning_block_event(id: &str, content: ReasoningContent) -> MockEvent {
-    Ok(RawStreamingChoice::Reasoning {
-        id: StreamPartId::wire(id),
-        provider_id: None,
-        content,
-    })
+/// A standalone whole reasoning block, with no deltas before it.
+pub fn reasoning_block_event(id: &str, text: &str) -> MockEvent {
+    MockStreamEvent::Reasoning {
+        id: id.to_string(),
+        text: text.to_string(),
+    }
 }
 
 pub fn tool_call_event(call_id: &str, name: &str, arguments: serde_json::Value) -> MockEvent {
-    Ok(RawStreamingChoice::ToolCall(RawStreamingToolCall {
-        id: StreamPartId::wire(call_id),
-        tool_id: WireId::new(call_id),
-        internal_call_id: format!("internal-{call_id}"),
-        call_id: Some(call_id.to_string()),
+    MockStreamEvent::ToolCall {
+        id: call_id.to_string(),
         name: name.to_string(),
         arguments,
-        signature: None,
-        additional_params: None,
-    }))
+        call_id: Some(call_id.to_string()),
+    }
 }
 
 pub fn final_event() -> MockEvent {
-    Ok(RawStreamingChoice::FinalResponse(StreamFinal::new(
-        "mock",
-        Usage::new(),
-    )))
+    MockStreamEvent::FinalResponse(mock_final(Usage::default()))
 }
 
 /// The end of a model call that reports its token usage.
 pub fn final_event_with_usage(input_tokens: u64, output_tokens: u64) -> MockEvent {
-    let mut usage = Usage::new();
-    usage.input_tokens = input_tokens;
-    usage.output_tokens = output_tokens;
-    usage.total_tokens = input_tokens + output_tokens;
-    Ok(RawStreamingChoice::FinalResponse(StreamFinal::new(
-        "mock", usage,
-    )))
+    let mut usage = Usage::default();
+    usage.input_tokens = Some(input_tokens);
+    usage.output_tokens = Some(output_tokens);
+    usage.total_tokens = Some(input_tokens + output_tokens);
+    MockStreamEvent::FinalResponse(mock_final(usage))
 }
 
 pub fn length_final_event() -> MockEvent {
-    Ok(RawStreamingChoice::FinalResponse(
-        StreamFinal::new("mock", Usage::new()).with_finish_reason(FinishReason::Length),
-    ))
+    let mut finish = mock_final(Usage::default());
+    finish.reason = Some(FinishReason::Length);
+    MockStreamEvent::FinalResponse(finish)
 }
 
 pub fn error_event(message: &str) -> MockEvent {
-    Err(CompletionError::ProviderError(message.to_string()))
-}
-
-/// Deterministic offline completion model: each model call pops the next
-/// scripted call of raw provider events. Being called more times than
-/// scripted fails the test.
-pub struct ScriptedModel {
-    pub calls: Arc<Mutex<VecDeque<Vec<MockEvent>>>>,
-    /// Every streamed request, in call order.
-    pub requests: Arc<Mutex<Vec<CompletionRequest>>>,
-}
-
-impl ScriptedModel {
-    pub fn new(calls: Vec<Vec<MockEvent>>) -> Self {
-        Self {
-            calls: Arc::new(Mutex::new(calls.into())),
-            requests: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-}
-
-impl CompletionModel for ScriptedModel {
-    async fn completion(
-        &self,
-        _request: CompletionRequest,
-    ) -> Result<CompletionResponse, CompletionError> {
-        Err(CompletionError::ResponseError(
-            "non-streaming completion is not scripted".to_string(),
-        ))
-    }
-
-    async fn stream(
-        &self,
-        request: CompletionRequest,
-    ) -> Result<StreamingCompletionResponse, CompletionError> {
-        self.requests.lock().unwrap().push(request);
-        let events = self
-            .calls
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("scripted model was called more times than scripted");
-        Ok(StreamingCompletionResponse::stream(
-            "mock",
-            Box::pin(futures::stream::iter(events)),
-        ))
-    }
+    MockStreamEvent::Error(MockError::provider(message))
 }
 
 #[derive(Deserialize)]
@@ -176,7 +111,7 @@ impl Tool for EchoTool {
 }
 
 pub fn scripted_agent(calls: Vec<Vec<MockEvent>>, with_echo_tool: bool) -> Agent {
-    let model = ScriptedModel::new(calls);
+    let model = scripted_model(calls);
     if with_echo_tool {
         AgentBuilder::new(model).tool(EchoTool).build()
     } else {

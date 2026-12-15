@@ -42,8 +42,8 @@ use crate::tools::bash_sandbox::{
 };
 use futures::future::BoxFuture;
 use rig::agent::{
-    AgentHook, HookContext, ModelTurnAction, ModelTurnFinished, ToolCall, ToolCallAction,
-    ToolResultAction, ToolResultEvent,
+    AgentHook, DispatchAction, DispatchEvent, HookContext, ModelTurnAction, ModelTurnFinished,
+    OutcomeAction, OutcomeEvent,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -1728,9 +1728,10 @@ impl AgentHook for PermissionHook {
             .content
             .iter()
             .filter_map(|content| match content {
-                rig::message::AssistantContent::ToolCall(call) => {
-                    Some((call.function.name.clone(), call.function.arguments.clone()))
-                }
+                rig::message::AssistantContent::ToolCall(call) => Some((
+                    call.function.name.to_string(),
+                    Value::Object(call.function.arguments.clone()),
+                )),
                 _ => None,
             })
             .collect();
@@ -1744,16 +1745,24 @@ impl AgentHook for PermissionHook {
         }
     }
 
-    fn on_tool_call(
+    fn on_dispatch(
         &self,
         _ctx: &HookContext,
-        event: ToolCall<'_>,
-    ) -> impl Future<Output = ToolCallAction> + Send {
+        event: DispatchEvent<'_>,
+    ) -> impl Future<Output = DispatchAction> + Send {
+        let call = match (event.tool_name(), event.tool_args()) {
+            (Some(name), Some(args)) => Some((
+                name.to_string(),
+                serde_json::from_str::<Value>(args).unwrap_or(Value::Null),
+                event.call_id.map(|id| id.wire().into_owned()),
+            )),
+            _ => None,
+        };
         let gate = self.gate.clone();
-        let tool_name = event.tool_name.to_string();
-        let tool_call_id = event.tool_call_id.map(str::to_string);
-        let args: Value = serde_json::from_str(event.args).unwrap_or(Value::Null);
         async move {
+            let Some((tool_name, args, tool_call_id)) = call else {
+                return DispatchAction::Proceed;
+            };
             // The gate logs every decision itself.
             let outcome = gate
                 .check_call(tool_call_id.as_deref(), &tool_name, &args)
@@ -1764,28 +1773,28 @@ impl AgentHook for PermissionHook {
 
     /// Images inside text results (`data:image/...;base64,` lines from the
     /// read tool) go to the model as image blocks, not as base64 text.
-    fn on_tool_result(
+    fn on_outcome(
         &self,
         _ctx: &HookContext,
-        event: ToolResultEvent<'_>,
-    ) -> impl Future<Output = ToolResultAction> + Send {
+        event: OutcomeEvent<'_>,
+    ) -> impl Future<Output = OutcomeAction> + Send {
         let action = event
-            .presentation
-            .as_text()
+            .tool_result()
+            .and_then(|result| result.output().as_text())
             .and_then(crate::tool_images::tool_result_content)
             .and_then(|content| rig::tool::ToolOutput::content(content).ok())
-            .map(ToolResultAction::rewrite_output)
-            .unwrap_or_else(ToolResultAction::keep);
+            .map(|output| OutcomeAction::rewrite_tool_output(&event, output))
+            .unwrap_or(OutcomeAction::Proceed);
         async move { action }
     }
 }
 
-/// Map a gate outcome onto the rig hook action. `Skip` delivers the
+/// Map a gate outcome onto the rig hook action. A skip delivers the
 /// denial verbatim to the model as the tool result.
-fn to_action(outcome: CheckOutcome) -> ToolCallAction {
+fn to_action(outcome: CheckOutcome) -> DispatchAction {
     match outcome {
-        CheckOutcome::Allow => ToolCallAction::Run,
-        CheckOutcome::Deny(reason) => ToolCallAction::Skip(format!("Permission denied: {reason}")),
+        CheckOutcome::Allow => DispatchAction::Proceed,
+        CheckOutcome::Deny(reason) => DispatchAction::skip(format!("Permission denied: {reason}")),
     }
 }
 

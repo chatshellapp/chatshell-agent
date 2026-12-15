@@ -380,9 +380,14 @@ fn approval_decision_parses_wire_values() {
 
 #[test]
 fn to_action_maps_outcomes_onto_rig_actions() {
-    assert_eq!(to_action(CheckOutcome::Allow), ToolCallAction::Run);
+    assert!(matches!(
+        to_action(CheckOutcome::Allow),
+        rig::agent::DispatchAction::Proceed
+    ));
+    let denied = to_action(CheckOutcome::Deny("nope".into()));
     assert!(
-        matches!(to_action(CheckOutcome::Deny("nope".into())), ToolCallAction::Skip(reason) if reason == "Permission denied: nope")
+        format!("{denied:?}").contains("Permission denied: nope"),
+        "a denial skips the call with its reason: {denied:?}"
     );
 }
 

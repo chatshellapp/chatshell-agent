@@ -115,17 +115,20 @@ pub fn platform_tools(
 ) -> Vec<DynamicTool> {
     definitions
         .into_iter()
-        .map(|definition| {
+        .filter_map(|definition| {
             let parameters = serde_json::from_str(&definition.parameters_json)
                 .unwrap_or_else(|_| serde_json::json!({ "type": "object", "properties": {} }));
             let name = definition.name.clone();
             let executor = executor.clone();
             let current = current.clone();
-            DynamicTool::new(
-                definition.name,
+            let Ok(tool_name) = rig::message::ToolName::new(definition.name) else {
+                return None;
+            };
+            Some(DynamicTool::new(
+                tool_name,
                 definition.description,
                 parameters,
-                move |_context, arguments| {
+                move |arguments| {
                     let call = PlatformToolCall {
                         id: current.get(),
                         name: name.clone(),
@@ -134,7 +137,7 @@ pub fn platform_tools(
                     let executor = executor.clone();
                     Box::pin(async move { dispatch(executor.as_ref(), call).await })
                 },
-            )
+            ))
         })
         .collect()
 }

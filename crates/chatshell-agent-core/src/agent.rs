@@ -1,10 +1,16 @@
-use rig::agent::{Agent, AgentBuilder, ModelHandle};
-use rig::client::{CompletionClient, Nothing};
-use rig::completion::{CompletionModel, Message};
+use rig::agent::{Agent, AgentBuilder};
+use rig::completion::{GenerationOptions, Message, OnUnsupported};
+use rig::http_client::{DynHttpClient, ReqwestClient};
 use rig::message::{
-    AssistantContent, DocumentSourceKind, Image, ImageDetail, ImageMediaType, UserContent,
+    AssistantContent, AssistantMessage, CallId, DocumentSourceKind, Image, ImageDetail,
+    ImageMediaType, ToolName, UserContent,
 };
-use rig::providers::{anthropic, ollama, openai, openrouter};
+use rig::operation::Completion;
+use rig::providers::anthropic::{AnthropicConfig, Messages};
+use rig::providers::ollama::OllamaConfig;
+use rig::providers::openai::OpenAIConfig;
+use rig::providers::openai::wire::OPENROUTER;
+use rig::{DynModel, Model};
 
 use crate::types::{
     AgentError, AgentRequest, ChatMessage, MessageRole, ProviderKind, SamplingParameters,
@@ -20,15 +26,12 @@ pub fn create_anthropic_completion_model(
     api_key: &str,
     base_url: Option<&str>,
     model_id: &str,
-) -> Result<anthropic::completion::CompletionModel, AgentError> {
-    let http_client = create_http_client();
-    let client = anthropic::Client::<reqwest::Client>::builder()
-        .api_key(api_key)
-        .base_url(base_url.unwrap_or(kind_default_url(crate::types::ProviderKind::Anthropic)))
-        .http_client(http_client)
-        .build()
-        .map_err(provider_error)?;
-    Ok(client.completion_model(model_id).with_prompt_caching())
+) -> Result<Model<Messages, DynHttpClient>, AgentError> {
+    let wire = AnthropicConfig::new(api_key.to_string())
+        .with_base_url(base_url.unwrap_or(kind_default_url(ProviderKind::Anthropic)))
+        .completion(model_id)
+        .with_prompt_caching();
+    Ok(Model::new(wire, http_transport()))
 }
 
 /// The sampling parameters of an Anthropic request: the caller's, plus a
@@ -76,42 +79,32 @@ pub(crate) struct AgentExtras {
     pub gate: Option<std::sync::Arc<crate::gate::PermissionGate>>,
 }
 
-pub(crate) fn create_agent(
+/// The completion model a request names, erased, and whether its wire
+/// needs tool-result images moved into user content.
+pub fn completion_model(
     request: &AgentRequest,
-    system_prompt: Option<&str>,
-    extras: AgentExtras,
-) -> Result<ProviderAgent, AgentError> {
-    let http_client = create_http_client();
+) -> Result<(DynModel<Completion>, bool), AgentError> {
     let model = request.model.as_str();
-    let parameters = &request.parameters;
-    let kind = request.provider.kind;
-
-    match kind {
+    match request.provider.kind {
         ProviderKind::OpenAi | ProviderKind::CustomOpenAi => {
             let key = required_key(request, "OpenAI-compatible")?;
             let base_url = request
                 .provider
                 .base_url
                 .as_deref()
-                .unwrap_or(kind_default_url(crate::types::ProviderKind::OpenAi));
+                .unwrap_or(kind_default_url(ProviderKind::OpenAi));
             if request.provider.api_style.as_deref() == Some("chat_completions") {
                 // Chat Completions API - for OpenAI-compatible providers that
                 // do not implement the Responses API (e.g. MiniMax, DeepSeek).
-                let client = crate::openai_compat::client(base_url, key, http_client)
-                    .map_err(provider_error)?;
-                let model = crate::openai_compat::CompletionModel::new(client, model);
-                build_provider_agent(model, system_prompt, parameters, extras)
+                let model = crate::openai_compat::completion_model(base_url, key, model);
+                Ok((model.into(), true))
             } else {
                 // Responses API - default for OpenAI and custom_openai,
                 // matching desktop's `create_openai_agent`.
-                let client = openai::Client::<reqwest::Client>::builder()
-                    .api_key(key)
-                    .base_url(base_url)
-                    .http_client(http_client)
-                    .build()
-                    .map_err(provider_error)?;
-                let model = client.completion_model(model);
-                build_provider_agent(model, system_prompt, parameters, extras)
+                let client = OpenAIConfig::new(key.to_string())
+                    .with_base_url(base_url)
+                    .connect(http_transport());
+                Ok((client.responses(model).into(), false))
             }
         }
         ProviderKind::Anthropic => {
@@ -121,8 +114,7 @@ pub(crate) fn create_agent(
                 request.provider.base_url.as_deref(),
                 model,
             )?;
-            let anthropic_parameters = anthropic_sampling_parameters(&request.model, parameters)?;
-            build_provider_agent(model, system_prompt, &anthropic_parameters, extras)
+            Ok((model.into(), false))
         }
         ProviderKind::OpenRouter => {
             let key = required_key(request, "OpenRouter")?;
@@ -130,63 +122,52 @@ pub(crate) fn create_agent(
                 .provider
                 .base_url
                 .as_deref()
-                .unwrap_or(kind_default_url(crate::types::ProviderKind::OpenRouter));
-            let client = openrouter::Client::<reqwest::Client>::builder()
-                .api_key(key)
-                .base_url(base_url)
-                .http_client(http_client)
-                .build()
-                .map_err(provider_error)?;
+                .unwrap_or(kind_default_url(ProviderKind::OpenRouter));
+            let config =
+                OpenAIConfig::with_key(&OPENROUTER, key.to_string()).with_base_url(base_url);
             // Tool results must be text on this wire; images move out.
-            let model = crate::tool_images::ToolResultImagesAsUserContent::new(
-                client.completion_model(model),
-            );
-            build_provider_agent(model, system_prompt, parameters, extras)
+            Ok((
+                Model::new(config.chat(model), http_transport()).into(),
+                true,
+            ))
         }
         ProviderKind::Ollama => {
             let base_url = request
                 .provider
                 .base_url
                 .as_deref()
-                .unwrap_or(kind_default_url(crate::types::ProviderKind::Ollama));
-            let client = ollama::Client::<reqwest::Client>::builder()
-                .api_key(Nothing)
-                .base_url(base_url)
-                .http_client(http_client)
-                .build()
-                .map_err(provider_error)?;
+                .unwrap_or(kind_default_url(ProviderKind::Ollama));
+            let config = OllamaConfig::new().with_base_url(base_url);
+            let wire = rig::providers::ollama::Chat::new(config, model);
             // Tool results must be text on this wire; images move out.
-            let model = crate::tool_images::ToolResultImagesAsUserContent::new(
-                client.completion_model(model),
-            );
-            build_provider_agent(model, system_prompt, parameters, extras)
+            Ok((Model::new(wire, http_transport()).into(), true))
         }
     }
 }
 
-/// Erase a concrete model into an [`Agent`], applying the shared sampling
-/// parameters and the extras.
-fn build_provider_agent<M>(
-    model: M,
+pub(crate) fn create_agent(
+    request: &AgentRequest,
     system_prompt: Option<&str>,
-    parameters: &SamplingParameters,
     extras: AgentExtras,
-) -> Result<ProviderAgent, AgentError>
-where
-    M: CompletionModel + 'static,
-{
-    let agent = build_agent(
-        AgentBuilder::new(ModelHandle::new(model)),
-        system_prompt,
-        parameters,
-        extras,
-    )?;
+) -> Result<ProviderAgent, AgentError> {
+    let (model, move_images) = completion_model(request)?;
+    let parameters = match request.provider.kind {
+        ProviderKind::Anthropic => {
+            anthropic_sampling_parameters(&request.model, &request.parameters)?
+        }
+        _ => request.parameters.clone(),
+    };
+    let mut builder = AgentBuilder::new(model);
+    if move_images {
+        builder = builder.add_hook(crate::tool_images::ToolResultImagesAsUserContent);
+    }
+    let agent = build_agent(builder, system_prompt, &parameters, extras)?;
     Ok(ProviderAgent { agent })
 }
 
 /// Default base URL for a named provider kind, sourced from the shared
 /// provider catalog (single home for URL knowledge).
-fn kind_default_url(kind: crate::types::ProviderKind) -> &'static str {
+fn kind_default_url(kind: ProviderKind) -> &'static str {
     crate::provider_catalog::default_base_url_for_kind(kind).expect("named kind has default url")
 }
 
@@ -218,6 +199,12 @@ pub fn create_http_client() -> reqwest::Client {
         .unwrap_or_default()
 }
 
+/// The transport every provider model sends through: the shared HTTP
+/// client below.
+pub fn http_transport() -> DynHttpClient {
+    DynHttpClient::new(ReqwestClient::from(create_http_client()))
+}
+
 fn required_key<'a>(
     request: &'a AgentRequest,
     provider_name: &'static str,
@@ -230,12 +217,40 @@ fn required_key<'a>(
         .ok_or(AgentError::MissingApiKey(provider_name))
 }
 
+/// The typed generation options for a request whose raw provider
+/// parameters are `additional`. Set before any sampling setting: rig's
+/// `options` replaces them all.
+///
+/// - rig 0.47 refuses an option a model's catalog entry rejects; the
+///   request keeps going without it instead, as before the upgrade.
+/// - A request that turns thinking off (`"thinking": {"type": "disabled"}`)
+///   says so in the typed reasoning too. rig checks sampling against that,
+///   and would otherwise take a model that reasons by default as reasoning
+///   and drop the temperature.
+pub fn generation_options(additional: Option<&serde_json::Value>) -> GenerationOptions {
+    let options = GenerationOptions::default().on_unsupported(OnUnsupported::Ignore);
+    let thinking_off = additional
+        .and_then(|params| params.pointer("/thinking/type"))
+        .and_then(serde_json::Value::as_str)
+        == Some("disabled");
+    if thinking_off {
+        options.reasoning(rig::completion::Reasoning::Off)
+    } else {
+        options
+    }
+}
+
 fn build_agent(
     mut builder: AgentBuilder,
     system_prompt: Option<&str>,
     parameters: &SamplingParameters,
     extras: AgentExtras,
 ) -> Result<Agent, AgentError> {
+    let additional = parameters
+        .additional_params_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
+    builder = builder.options(generation_options(additional.as_ref()));
     if let Some(prompt) = system_prompt {
         builder = builder.preamble(prompt);
     }
@@ -282,12 +297,22 @@ pub(crate) fn build_messages(
     // message not followed by all of its tool messages.
     let mut converted: Vec<Message> = Vec::new();
     let mut previous_was_tool = false;
+    // A tool-role message does not carry its tool's name, which rig needs
+    // on every result: it is the name of the call the result answers.
+    let mut call_names: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for message in messages {
         if message.role == MessageRole::System {
             continue;
         }
+        for call in &message.tool_calls {
+            call_names.insert(call.id.clone(), call.name.clone());
+            if let Some(call_id) = &call.call_id {
+                call_names.insert(call_id.clone(), call.name.clone());
+            }
+        }
         let is_tool = message.role == MessageRole::Tool;
-        let rig_message = to_rig_message(message);
+        let rig_message = to_rig_message(message, &call_names);
         match (
             previous_was_tool && is_tool,
             converted.last_mut(),
@@ -308,7 +333,26 @@ pub(crate) fn build_messages(
     Ok((prompt, converted, system_prompt))
 }
 
-fn to_rig_message(message: &ChatMessage) -> Message {
+/// The one id a call and the result answering it share: the replay
+/// correlator (`call_id`, OpenAI Responses) when the provider issued one,
+/// else the call's id.
+fn call_identity(id: &str, call_id: Option<&str>) -> CallId {
+    CallId::from_wire(call_id.filter(|call_id| !call_id.is_empty()).unwrap_or(id))
+}
+
+/// Stand-in for a result whose call is not in the history.
+const UNKNOWN_TOOL_NAME: &str = "tool";
+
+fn tool_name(name: &str) -> ToolName {
+    ToolName::new(name)
+        .or_else(|_| ToolName::new(UNKNOWN_TOOL_NAME))
+        .expect("the stand-in name is not empty")
+}
+
+fn to_rig_message(
+    message: &ChatMessage,
+    call_names: &std::collections::HashMap<String, String>,
+) -> Message {
     match message.role {
         MessageRole::User | MessageRole::System => {
             let mut contents: Vec<UserContent> = Vec::new();
@@ -318,14 +362,11 @@ fn to_rig_message(message: &ChatMessage) -> Message {
                     contents.push(UserContent::Image(Image {
                         data: DocumentSourceKind::Base64(image.base64.clone()),
                         media_type: Some(media_type),
-                        // OpenAI-compatible path (rig) requires `detail` to be
-                        // `Some` for base64 images; MiniMax additionally
-                        // rejects `"auto"` (error 2013) and accepts only
-                        // `low` / `default` / `high`. `High` is the only
-                        // value in rig's `ImageDetail` enum that satisfies both
-                        // OpenAI and MiniMax, so we use it for all providers.
+                        // MiniMax rejects `"auto"` (error 2013) and accepts
+                        // only `low` / `default` / `high`; `High` satisfies
+                        // both OpenAI and MiniMax, so every provider gets it.
                         detail: Some(ImageDetail::High),
-                        additional_params: None,
+                        native: None,
                     }));
                 }
             }
@@ -344,52 +385,42 @@ fn to_rig_message(message: &ChatMessage) -> Message {
             for tc in &message.tool_calls {
                 let arguments = serde_json::from_str(&tc.arguments_json)
                     .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-                let function = rig::message::ToolFunction::new(tc.name.clone(), arguments);
-                let rig_tool_call = match &tc.call_id {
-                    // Dual-identifier boundary (OpenAI Responses): `id` is the
-                    // output-item handle, `call_id` the replay correlator.
-                    Some(call_id) => rig::message::ToolCall::from_dual_wire(
-                        tc.id.clone(),
-                        call_id.clone(),
-                        function,
-                    ),
-                    None => rig::message::ToolCall::from_wire(tc.id.clone(), function),
-                };
-                content.push(AssistantContent::ToolCall(rig_tool_call));
+                let function = rig::message::ToolFunction::new(tool_name(&tc.name), arguments);
+                content.push(AssistantContent::ToolCall(rig::message::ToolCall::new(
+                    call_identity(&tc.id, tc.call_id.as_deref()),
+                    function,
+                )));
             }
             if content.is_empty() {
                 content.push(AssistantContent::text(message.content.clone()));
             }
-            Message::Assistant { id: None, content }
+            Message::Assistant(AssistantMessage::new(content))
         }
         MessageRole::Tool => {
             let id = message.tool_call_id.clone().unwrap_or_default();
-            let call_id = message
-                .tool_result_call_id
-                .clone()
-                .or_else(|| message.tool_call_id.clone());
+            let call = call_identity(&id, message.tool_result_call_id.as_deref());
+            let name = call_names
+                .get(&id)
+                .or_else(|| {
+                    message
+                        .tool_result_call_id
+                        .as_ref()
+                        .and_then(|call_id| call_names.get(call_id))
+                })
+                .map(String::as_str)
+                .unwrap_or(UNKNOWN_TOOL_NAME);
             // Hosts executing tools client-side return images as
             // `data:image/...;base64,` lines (read tool pages, video
             // frames); send those as image blocks, not base64 text.
-            let text =
+            let content =
                 crate::tool_images::tool_result_content(&message.content).unwrap_or_else(|| {
                     vec![rig::message::ToolResultContent::text(
                         message.content.clone(),
                     )]
                 });
-            let content = match call_id {
-                Some(call_id) if !call_id.is_empty() && !id.is_empty() => {
-                    vec![UserContent::tool_result_with_call_id(
-                        id, call_id,
-                        // The tool name is not carried on Tool-role messages;
-                        // wires that key replay on the name (Gemini) are not
-                        // routed through this path.
-                        "", text,
-                    )]
-                }
-                _ => vec![UserContent::tool_result(id, "", text)],
-            };
-            Message::User { content }
+            Message::User {
+                content: vec![UserContent::tool_result(call, tool_name(name), content)],
+            }
         }
     }
 }
@@ -405,10 +436,6 @@ fn mime_to_image_media_type(mime: &str) -> Option<ImageMediaType> {
         "image/webp" => Some(ImageMediaType::WEBP),
         _ => None,
     }
-}
-
-fn provider_error(error: impl std::fmt::Display) -> AgentError {
-    AgentError::Provider(error.to_string())
 }
 
 #[cfg(test)]
@@ -526,7 +553,7 @@ mod tests {
             tool_call_id: Some("call_1".into()),
             tool_result_call_id: Some("call_1".into()),
         };
-        let rig_message = to_rig_message(&message);
+        let rig_message = to_rig_message(&message, &Default::default());
         assert!(
             matches!(rig_message, Message::User { .. }),
             "tool result should map to a User message"
@@ -544,7 +571,7 @@ mod tests {
             tool_call_id: Some("call_1".into()),
             tool_result_call_id: Some("call_1".into()),
         };
-        let Message::User { content } = to_rig_message(&message) else {
+        let Message::User { content } = to_rig_message(&message, &Default::default()) else {
             panic!("tool result should map to a User message");
         };
         let Some(UserContent::ToolResult(result)) = content.first() else {
@@ -574,20 +601,17 @@ mod tests {
             tool_call_id: None,
             tool_result_call_id: None,
         };
-        let rig_message = to_rig_message(&message);
+        let rig_message = to_rig_message(&message, &Default::default());
         match rig_message {
-            Message::Assistant { content, .. } => {
+            Message::Assistant(assistant) => {
+                let content = &assistant.content;
                 let tool_call = content.iter().find_map(|item| match item {
                     AssistantContent::ToolCall(tool_call) => Some(tool_call),
                     _ => None,
                 });
                 let tool_call = tool_call.expect("expected tool call content");
-                let provider = tool_call
-                    .provider
-                    .as_ref()
-                    .expect("expected provider-issued ids");
-                assert_eq!(provider.item_id.clone(), Some("fc_123".into()));
-                assert_eq!(provider.call_id.to_string(), "call_abc");
+                // The provider call id is the call's single identity.
+                assert_eq!(tool_call.id.wire(), "call_abc");
             }
             _ => panic!("expected Assistant message"),
         }
@@ -609,9 +633,10 @@ mod tests {
             tool_call_id: None,
             tool_result_call_id: None,
         };
-        let rig_message = to_rig_message(&message);
+        let rig_message = to_rig_message(&message, &Default::default());
         match rig_message {
-            Message::Assistant { content, .. } => {
+            Message::Assistant(assistant) => {
+                let content = &assistant.content;
                 let has_tool_call = content
                     .iter()
                     .any(|c| matches!(c, AssistantContent::ToolCall(_)));
@@ -624,3 +649,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "agent_wire_tests.rs"]
+mod wire_tests;

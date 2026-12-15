@@ -170,11 +170,13 @@ async fn run_server(
                     }
                     "flood" => {
                         tokio::spawn(async move {
-                            for i in 0u64.. {
+                            let mut i = 0u64;
+                            loop {
                                 send(json!({"jsonrpc": "2.0", "method": "notifications/progress",
                                     "params": {"progressToken": token, "progress": i}}))
                                 .await;
                                 tokio::task::yield_now().await;
+                                i += 1;
                             }
                         });
                     }

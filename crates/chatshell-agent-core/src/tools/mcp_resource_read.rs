@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::mcp::{read_resource_with_options, render_read_resource_result, scan_resource_uri};
 use crate::tools::SpillTarget;
-use rig::agent::tool::Tool;
+use rig::tool::Tool;
 use rmcp::service::ServiceError;
 use serde::Deserialize;
 use serde_json::json;
@@ -76,8 +76,8 @@ impl Tool for McpResourceReadTool {
 
     /// The model sees why the call failed (rig shows a generic "the tool
     /// failed" for errors a tool does not map): the text says what to do.
-    fn map_error(&self, error: Self::Error) -> rig::agent::tool::ToolExecutionError {
-        rig::agent::tool::ToolExecutionError::other(error.to_string())
+    fn map_error(&self, error: Self::Error) -> rig::tool::ToolExecutionError {
+        rig::tool::ToolExecutionError::other(error.to_string())
     }
 
     fn description(&self) -> String {
@@ -105,7 +105,7 @@ impl Tool for McpResourceReadTool {
 
     async fn call(
         &self,
-        _context: &mut rig::agent::tool::ToolContext,
+        _context: &mut rig::tool::ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
         scan_resource_uri(&args.uri).map_err(McpResourceReadError::Blocked)?;

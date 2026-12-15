@@ -31,11 +31,10 @@ pub mod session;
 pub mod skills;
 
 use futures::StreamExt;
-use rig::agent::{Agent, MultiTurnStreamItem, StreamingError};
+use rig::agent::{Agent, MultiTurnStreamItem};
 use rig::completion::{FinishReason, Message, PromptError};
-use rig::message::{AssistantContent, DocumentSourceKind, Image, Reasoning};
-use rig::prelude::StreamingChat;
-use rig::streaming::{StreamedAssistantContent, StreamedUserContent};
+use rig::message::{AssistantContent, DocumentSourceKind, Image};
+use rig::streaming::{Item, StreamEvent};
 use tokio_util::sync::CancellationToken;
 
 use crate::thinking::parse_thinking_content;
@@ -168,9 +167,8 @@ pub fn strip_internal_prefixes(error: &str) -> String {
     s.to_string()
 }
 
-/// Extract inline assistant images as data URLs. rig 0.42 delivers generated
-/// images inside the final aggregated response content rather than as a
-/// dedicated stream variant.
+/// Extract inline assistant images as data URLs, from the final aggregated
+/// response content.
 pub fn image_data_urls(content: &[AssistantContent]) -> Vec<String> {
     content
         .iter()
@@ -195,28 +193,13 @@ pub fn image_data_urls(content: &[AssistantContent]) -> Vec<String> {
         .collect()
 }
 
-/// Join the text-like blocks of a reasoning part list into display text.
-fn reasoning_text(parts: &[rig::message::ReasoningContent]) -> String {
-    parts
-        .iter()
-        .filter_map(|part| match part {
-            rig::message::ReasoningContent::Text { text, .. } => Some(text.as_str()),
-            rig::message::ReasoningContent::Summary(summary) => Some(summary.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
 /// The run stopped because the model-call budget ran out: rig refused a
 /// further call, or the final-call hook refused tools on the last one.
-fn is_turn_limit_end(error: &StreamingError) -> bool {
+fn is_turn_limit_end(error: &PromptError) -> bool {
     match error {
-        StreamingError::Prompt(error) => match error.as_ref() {
-            PromptError::MaxTurnsError { .. } => true,
-            PromptError::PromptCancelled { reason, .. } => reason == limit::TURN_LIMIT_STOP,
-            _ => false,
-        },
-        StreamingError::Completion(_) => false,
+        PromptError::MaxTurns { .. } => true,
+        PromptError::Cancelled { reason, .. } => reason == limit::TURN_LIMIT_STOP,
+        _ => false,
     }
 }
 
@@ -246,17 +229,20 @@ pub async fn run_turn(
     tracing::info!("🤖 [{}] Agent created, starting stream chat", log_prefix);
 
     let mut request = agent
-        .stream_chat(prompt, history)
+        .prompt(prompt)
+        .history(history)
         .max_turns(options.max_turns);
     if let Some(hook) = limit::FinalCallHook::for_budget(options.max_turns) {
         request = request.add_hook(hook);
     }
-    let mut stream = request.await;
+    let mut stream = request.stream();
 
     let mut full_content = String::new();
-    // Aggregated reasoning per correlator id (rig's streaming contract: a
-    // complete block supersedes the deltas already forwarded for its id).
+    // Aggregated reasoning per part (rig's streaming contract: a part's end
+    // supersedes the fragments already forwarded for it). Parts are numbered
+    // per model call, so the key also counts the calls finished so far.
     let mut reasoning_parts: Vec<(String, String)> = Vec::new();
+    let mut model_calls = 0usize;
     let mut cancelled = false;
     let mut consecutive_errors = 0;
     let mut is_reasoning = false;
@@ -298,78 +284,88 @@ pub async fn run_turn(
         };
 
         match result {
-            Ok(MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::Text(text))) => {
+            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
+                text,
+                ..
+            }))) => {
                 consecutive_errors = 0;
                 trailing_error = None;
                 if is_reasoning {
                     is_reasoning = false;
                     tracing::info!("💡 [{}] Reasoning ended", log_prefix);
                 }
-                if !text.text.is_empty() {
-                    full_content.push_str(&text.text);
-                    if !emit(TurnEvent::TextDelta { text: text.text }) {
+                if !text.is_empty() {
+                    full_content.push_str(&text);
+                    if !emit(TurnEvent::TextDelta { text }) {
                         cancelled = true;
                         break;
                     }
                 }
             }
-            Ok(MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::Reasoning {
-                reasoning: Reasoning { content, .. },
-                id,
-            })) => {
+            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Reasoning {
+                part,
+                text,
+            }))) => {
                 consecutive_errors = 0;
                 trailing_error = None;
                 if !is_reasoning {
                     is_reasoning = true;
                     tracing::info!("💡 [{}] Reasoning started", log_prefix);
                 }
-                let text = reasoning_text(&content);
-                if text.is_empty() {
-                    continue;
-                }
-                // A complete block supersedes the deltas already forwarded
-                // for the same id: replace, and do not re-emit.
-                if let Some(part) = reasoning_parts
-                    .iter_mut()
-                    .find(|(part_id, _)| part_id == &id)
-                {
-                    part.1 = text;
-                } else {
-                    reasoning_parts.push((id.clone(), text.clone()));
+                if !text.is_empty() {
+                    let id = format!("{model_calls}:{}", part.index());
+                    if let Some(entry) = reasoning_parts
+                        .iter_mut()
+                        .find(|(part_id, _)| part_id == &id)
+                    {
+                        entry.1.push_str(&text);
+                    } else {
+                        reasoning_parts.push((id, text.clone()));
+                    }
                     if !emit(TurnEvent::ReasoningDelta { text }) {
                         cancelled = true;
                         break;
                     }
                 }
             }
-            Ok(MultiTurnStreamItem::StreamAssistantItem(
-                StreamedAssistantContent::ReasoningDelta { id, reasoning, .. },
-            )) => {
+            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::End {
+                part,
+                content: AssistantContent::Reasoning(reasoning),
+            }))) => {
                 consecutive_errors = 0;
                 trailing_error = None;
-                if !is_reasoning {
-                    is_reasoning = true;
-                    tracing::info!("💡 [{}] Reasoning started", log_prefix);
+                if reasoning.text.is_empty() {
+                    continue;
                 }
-                if !reasoning.is_empty() {
-                    if let Some(part) = reasoning_parts
-                        .iter_mut()
-                        .find(|(part_id, _)| part_id == &id)
-                    {
-                        part.1.push_str(&reasoning);
-                    } else {
-                        reasoning_parts.push((id.clone(), reasoning.clone()));
+                // A finished part supersedes the fragments already forwarded
+                // for it: replace, and do not re-emit.
+                let id = format!("{model_calls}:{}", part.index());
+                if let Some(entry) = reasoning_parts
+                    .iter_mut()
+                    .find(|(part_id, _)| part_id == &id)
+                {
+                    entry.1 = reasoning.text;
+                } else {
+                    if !is_reasoning {
+                        is_reasoning = true;
+                        tracing::info!("💡 [{}] Reasoning started", log_prefix);
                     }
-                    if !emit(TurnEvent::ReasoningDelta { text: reasoning }) {
+                    reasoning_parts.push((id, reasoning.text.clone()));
+                    if !emit(TurnEvent::ReasoningDelta {
+                        text: reasoning.text,
+                    }) {
                         cancelled = true;
                         break;
                     }
                 }
             }
-            Ok(MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::ToolCall {
-                tool_call,
-                ..
-            })) => {
+            Ok(MultiTurnStreamItem::CompletionCall(call)) => {
+                consecutive_errors = 0;
+                trailing_error = None;
+                model_calls += 1;
+                output_limited = call.finish_reason == Some(FinishReason::Length);
+            }
+            Ok(MultiTurnStreamItem::ToolCall { tool_call }) => {
                 consecutive_errors = 0;
                 trailing_error = None;
                 let arguments_json = serde_json::to_string(&tool_call.function.arguments)
@@ -380,30 +376,23 @@ pub async fn run_turn(
                     tool_call.function.name,
                     tool_call.id
                 );
-                let call_id = tool_call
-                    .provider
-                    .as_ref()
-                    .map(|provider| provider.call_id.to_string());
                 if !emit(TurnEvent::ToolCallQueued {
                     id: tool_call.id.to_string(),
-                    call_id,
-                    name: tool_call.function.name.clone(),
+                    // One identity per call: the id is the replay correlator.
+                    call_id: None,
+                    name: tool_call.function.name.to_string(),
                     arguments_json,
                 }) {
                     cancelled = true;
                     break;
                 }
             }
-            Ok(MultiTurnStreamItem::StreamUserItem(StreamedUserContent::ToolResult {
-                tool_result,
-                ..
-            })) => {
+            Ok(MultiTurnStreamItem::ToolResult { tool_result }) => {
                 consecutive_errors = 0;
                 trailing_error = None;
                 // Image blocks (rewritten from read results) persist as their
                 // data lines, so history replay restores the same blocks.
-                let content = tool_result.content.to_vec();
-                let output = crate::tool_images::tool_result_text(&content);
+                let output = crate::tool_images::tool_result_text(&tool_result.content);
                 tracing::info!(
                     "📦 [{}] Tool result received (id: {}, {} chars)",
                     log_prefix,
@@ -424,7 +413,9 @@ pub async fn run_turn(
                 output_limited = final_response
                     .completion_calls()
                     .last()
-                    .is_some_and(|call| call.finish_reason == Some(FinishReason::Length));
+                    .map_or(output_limited, |call| {
+                        call.finish_reason == Some(FinishReason::Length)
+                    });
                 if output_limited {
                     tracing::warn!(
                         "✂️ [{}] Response stopped at the output token limit (max_tokens)",
@@ -433,8 +424,8 @@ pub async fn run_turn(
                 }
                 let final_usage = final_response.usage();
                 usage = TurnUsage {
-                    input_tokens: final_usage.input_tokens,
-                    output_tokens: final_usage.output_tokens,
+                    input_tokens: final_usage.input_tokens.unwrap_or(0),
+                    output_tokens: final_usage.output_tokens.unwrap_or(0),
                 };
                 if usage.input_tokens > 0 || usage.output_tokens > 0 {
                     tracing::info!(

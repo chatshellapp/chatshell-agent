@@ -134,14 +134,17 @@ pub fn anthropic_default_max_tokens(model_id: &str) -> u64 {
 
 /// The `thinking` field to send when the caller configured none, so the
 /// model's reasoning comes back readable. `None` when the model takes no
-/// adaptive thinking, or when a custom temperature is set (thinking
-/// requests reject non-default sampling).
+/// adaptive thinking, or when a custom temperature is set on a model that
+/// takes one (thinking requests reject non-default sampling, so the
+/// temperature wins). A model that takes no temperature at all gets the
+/// default anyway: rig drops the temperature for it, and rig's own
+/// implicit thinking would come back unreadable.
 pub fn anthropic_default_thinking(model_id: &str, temperature: Option<f64>) -> Option<Value> {
-    if temperature.is_some() {
-        return None;
-    }
     let model = parse_claude_model(model_id)?;
     if !model.supports_adaptive_thinking() {
+        return None;
+    }
+    if temperature.is_some() && !takes_no_temperature(model_id) {
         return None;
     }
     Some(if model.omits_thinking_by_default() {
@@ -149,6 +152,26 @@ pub fn anthropic_default_thinking(model_id: &str, temperature: Option<f64>) -> O
     } else {
         json!({ "type": "adaptive" })
     })
+}
+
+/// Whether rig's model catalog lists `model_id` as an Anthropic model
+/// that takes no sampling parameters. Model ids may carry a vendor prefix
+/// and dotted versions (`anthropic/claude-sonnet-5.5`); unlisted models
+/// are taken to accept them.
+fn takes_no_temperature(model_id: &str) -> bool {
+    use rig::catalog::{Catalog, Sampling};
+    use rig::providers::registry::ProviderId;
+    let Some(provider) = ProviderId::catalog("anthropic") else {
+        return false;
+    };
+    let id = model_id
+        .rsplit('/')
+        .next()
+        .unwrap_or(model_id)
+        .replace('.', "-");
+    Catalog::builtin()
+        .get(provider, &id)
+        .is_some_and(|resolved| resolved.spec.sampling == Some(Sampling::Never))
 }
 
 /// `additional` with the default `thinking` field added, unless the caller
@@ -265,15 +288,28 @@ mod tests {
     }
 
     #[test]
-    fn older_models_and_custom_temperature_get_no_thinking_default() {
+    fn older_models_get_no_thinking_default() {
         assert_eq!(anthropic_default_thinking("claude-haiku-4-5", None), None);
         assert_eq!(anthropic_default_thinking("claude-sonnet-4-5", None), None);
         assert_eq!(anthropic_default_thinking("claude-3-7-sonnet", None), None);
         assert_eq!(anthropic_default_thinking("not-claude", None), None);
+    }
+
+    #[test]
+    fn custom_temperature_skips_thinking_only_where_the_model_takes_it() {
+        // Sonnet 4.6 takes a temperature: it wins over the thinking default.
         assert_eq!(
-            anthropic_default_thinking("claude-sonnet-5-5", Some(0.7)),
+            anthropic_default_thinking("claude-sonnet-4-6", Some(0.7)),
             None
         );
+        // Sonnet 5.5 takes none (rig drops it), so thinking stays readable.
+        for id in ["claude-sonnet-5-5", "anthropic/claude-sonnet-5.5"] {
+            assert_eq!(
+                anthropic_default_thinking(id, Some(0.7)),
+                Some(json!({ "type": "adaptive", "display": "summarized" })),
+                "{id}"
+            );
+        }
     }
 
     #[test]

@@ -61,7 +61,7 @@ fn normalize_text(text: &str) -> String {
 }
 
 fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    ranges.sort_by(|a, b| a.0.cmp(&b.0));
+    ranges.sort_by_key(|range| range.0);
     let mut merged: Vec<(usize, usize)> = Vec::new();
     for (start, end) in ranges {
         if let Some(last) = merged.last_mut()

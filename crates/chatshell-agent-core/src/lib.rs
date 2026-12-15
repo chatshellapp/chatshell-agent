@@ -54,7 +54,9 @@ pub mod visual_output;
 pub mod web_fetch;
 pub mod web_search;
 
-pub use agent::{create_anthropic_completion_model, create_http_client};
+pub use agent::{
+    create_anthropic_completion_model, create_http_client, generation_options, http_transport,
+};
 pub use history::{HistoryRole, HistoryRow, ToolCallRow, pair_history};
 pub use mcp::{McpConnection, McpHttpConfig, McpToolInfo, McpToolResult};
 pub use provider_registry::{

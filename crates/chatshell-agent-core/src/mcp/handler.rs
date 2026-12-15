@@ -61,6 +61,8 @@ pub enum McpProtocolMode {
 }
 
 /// Start a session with `handler` over `transport` in `mode`.
+// The error is rmcp's own type, returned as rmcp's `serve` returns it.
+#[allow(clippy::result_large_err)]
 pub async fn serve_client<T, E, A>(
     handler: ChatShellClientHandler,
     transport: T,

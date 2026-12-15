@@ -7,6 +7,8 @@
 //! such results into multimodal tool output: the text without the payload
 //! lines, followed by one image block per line.
 
+use std::sync::Arc;
+
 use rig::message::{ImageMediaType, MimeType, ToolResultContent};
 
 /// One image lifted out of a tool result.
@@ -116,19 +118,28 @@ pub fn tool_result_text(content: &[ToolResultContent]) -> String {
 /// follows them, in place.
 ///
 /// Chat Completions-style wires (OpenAI-compatible endpoints, OpenRouter,
-/// Ollama, xAI, Azure, ...) only accept text in `tool` messages, and rig
-/// rejects the whole request when a tool result carries an image. Those
-/// wires do accept images in `user` messages, and rig splits one user
-/// message into its `tool` messages followed by a single `user` message for
-/// the remaining content. So each image is appended to the same message,
-/// after a label naming the call it came from, and the tool result keeps
-/// its text (with a placeholder if no text is left). Returns whether
-/// anything moved.
-pub fn move_tool_result_images(messages: &mut [rig::message::Message]) -> bool {
+/// Ollama) take only text in `tool` messages on many endpoints: rig sends a
+/// tool-result image as an array part of the `tool` message, which strict
+/// endpoints (MiniMax, DeepSeek) reject, and Ollama's native wire drops it
+/// for a placeholder. Those wires do accept images in `user` messages, and
+/// rig splits one user message into its `tool` messages followed by a
+/// single `user` message for the remaining content. So each image is
+/// appended to the same message, after a label naming the call it came
+/// from, and the tool result keeps its text (with a placeholder if no text
+/// is left). Returns whether anything moved.
+pub fn move_tool_result_images(messages: &mut [Arc<rig::message::Message>]) -> bool {
     use rig::message::{Message, UserContent};
     let mut moved = false;
     for message in messages.iter_mut() {
-        let Message::User { content } = message else {
+        let carries_image = matches!(message.as_ref(), Message::User { content } if content.iter().any(|block| matches!(
+            block,
+            UserContent::ToolResult(result)
+                if result.content.iter().any(|c| matches!(c, ToolResultContent::Image(_)))
+        )));
+        if !carries_image {
+            continue;
+        }
+        let Message::User { content } = Arc::make_mut(message) else {
             continue;
         };
         let mut lifted: Vec<UserContent> = Vec::new();
@@ -150,11 +161,7 @@ pub fn move_tool_result_images(messages: &mut [rig::message::Message]) -> bool {
                 rest.push(ToolResultContent::text(IMAGE_PLACEHOLDER));
             }
             result.content = rest;
-            let source = if result.name.is_empty() {
-                format!("tool call {}", result.wire_call_id())
-            } else {
-                format!("`{}` (call {})", result.name, result.wire_call_id())
-            };
+            let source = format!("`{}` (call {})", result.name, result.call.wire());
             lifted.push(UserContent::text(format!(
                 "[Image output of {source}, attached here because tool results cannot carry images on this provider]"
             )));
@@ -171,41 +178,30 @@ pub fn move_tool_result_images(messages: &mut [rig::message::Message]) -> bool {
     moved
 }
 
-/// Completion model wrapper for wires that reject images in tool results:
-/// applies [`move_tool_result_images`] to every request before the inner
-/// model converts it.
-#[derive(Clone)]
-pub struct ToolResultImagesAsUserContent<M> {
-    inner: M,
-}
+/// Agent hook for wires that reject images in tool results: applies
+/// [`move_tool_result_images`] to every completion request before it is
+/// sent. A dispatch patch may change a request's messages, never its tools,
+/// so the turn's tool policy is unchanged.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ToolResultImagesAsUserContent;
 
-impl<M> ToolResultImagesAsUserContent<M> {
-    pub fn new(inner: M) -> Self {
-        Self { inner }
-    }
-}
-
-impl<M: rig::completion::CompletionModel> rig::completion::CompletionModel
-    for ToolResultImagesAsUserContent<M>
-{
-    async fn completion(
+impl rig::agent::AgentHook for ToolResultImagesAsUserContent {
+    async fn on_dispatch(
         &self,
-        mut request: rig::completion::CompletionRequest,
-    ) -> Result<rig::completion::CompletionResponse, rig::completion::CompletionError> {
-        move_tool_result_images(&mut request.chat_history);
-        self.inner.completion(request).await
-    }
-
-    async fn stream(
-        &self,
-        mut request: rig::completion::CompletionRequest,
-    ) -> Result<rig::streaming::StreamingCompletionResponse, rig::completion::CompletionError> {
-        move_tool_result_images(&mut request.chat_history);
-        self.inner.stream(request).await
-    }
-
-    fn capabilities(&self) -> rig::completion::ProviderCapabilities {
-        self.inner.capabilities()
+        _ctx: &rig::agent::HookContext,
+        event: rig::agent::DispatchEvent<'_>,
+    ) -> rig::agent::DispatchAction {
+        let rig::effect::EffectKind::Completion { request, stream } = event.kind else {
+            return rig::agent::DispatchAction::Proceed;
+        };
+        let mut request = request.as_ref().clone();
+        if !move_tool_result_images(&mut request.chat_history) {
+            return rig::agent::DispatchAction::Proceed;
+        }
+        rig::agent::DispatchAction::Patch(rig::effect::EffectKind::Completion {
+            request: Arc::new(request),
+            stream: *stream,
+        })
     }
 }
 
@@ -213,23 +209,31 @@ impl<M: rig::completion::CompletionModel> rig::completion::CompletionModel
 mod tests {
     use super::*;
 
-    fn tool_result_message(content: Vec<ToolResultContent>) -> rig::message::Message {
-        rig::message::Message::User {
-            content: vec![rig::message::UserContent::tool_result(
-                "tc_1", "shot", content,
+    use rig::message::{CallId, Message, ToolName, UserContent};
+
+    fn tool_result_message(content: Vec<ToolResultContent>) -> Arc<Message> {
+        Arc::new(Message::User {
+            content: vec![UserContent::tool_result(
+                CallId::from_wire("tc_1"),
+                ToolName::new("shot").unwrap(),
+                content,
             )],
-        }
+        })
+    }
+
+    fn user_content(message: &Message) -> &[UserContent] {
+        let Message::User { content } = message else {
+            panic!("expected a user message");
+        };
+        content
     }
 
     #[test]
     fn tool_result_images_move_after_the_results() {
-        use rig::message::{Message, UserContent};
         let content = tool_result_content("[Image: PNG]\ndata:image/png;base64,AAAA").unwrap();
         let mut messages = vec![tool_result_message(content)];
         assert!(move_tool_result_images(&mut messages));
-        let Message::User { content } = &messages[0] else {
-            panic!("expected a user message");
-        };
+        let content = user_content(&messages[0]);
         assert_eq!(content.len(), 3, "tool result, label, image");
         let UserContent::ToolResult(result) = &content[0] else {
             panic!("tool result should stay first");
@@ -246,14 +250,10 @@ mod tests {
 
     #[test]
     fn image_only_tool_result_keeps_a_text_placeholder() {
-        use rig::message::{Message, UserContent};
         let image = ToolResultContent::image_base64("AAAA", Some(ImageMediaType::PNG), None);
         let mut messages = vec![tool_result_message(vec![image])];
         assert!(move_tool_result_images(&mut messages));
-        let Message::User { content } = &messages[0] else {
-            panic!("expected a user message");
-        };
-        let UserContent::ToolResult(result) = &content[0] else {
+        let UserContent::ToolResult(result) = &user_content(&messages[0])[0] else {
             panic!("tool result should stay first");
         };
         assert!(
@@ -269,49 +269,83 @@ mod tests {
         assert_eq!(messages, before);
     }
 
-    #[test]
-    fn moved_images_convert_on_the_chat_completions_wire() {
-        use rig::providers::openai::completion::{
-            Message as WireMessage, user_content_to_messages,
-        };
+    /// The Chat Completions body `wire` encodes for a turn whose tool
+    /// result carried an image, after the hook moved it.
+    fn encoded_messages<W>(wire: &W) -> Vec<serde_json::Value>
+    where
+        W: rig::wire::Wire<Op = rig::operation::Completion, Payload = rig::wire::Encoded>,
+    {
+        use rig::message::{AssistantContent, AssistantMessage, ToolCall, ToolFunction};
+        use rig::wire::Operation;
+        let call = AssistantContent::ToolCall(ToolCall::new(
+            CallId::from_wire("tc_1"),
+            ToolFunction::new(ToolName::new("shot").unwrap(), serde_json::json!({})),
+        ));
         let content = tool_result_content("[Image: PNG]\ndata:image/png;base64,AAAA").unwrap();
-        let mut messages = vec![tool_result_message(content)];
-        move_tool_result_images(&mut messages);
-        let rig::message::Message::User { content } = messages.remove(0) else {
-            panic!("expected a user message");
+        let mut history = vec![
+            Arc::new(Message::user("take a screenshot")),
+            Arc::new(Message::Assistant(AssistantMessage::new(vec![call]))),
+            tool_result_message(content),
+        ];
+        assert!(move_tool_result_images(&mut history));
+        let mut request = rig::completion::CompletionRequest::new("m");
+        request.chat_history = history;
+        // A request that advertises no tools gets its tool history
+        // flattened to text, so declare the one the history called.
+        request.tools = vec![Arc::new(rig::completion::ToolDefinition::new(
+            ToolName::new("shot").unwrap(),
+            "Take a screenshot",
+            serde_json::json!({"type": "object", "properties": {}}),
+        ))];
+        let request = rig::operation::Completion::prepare(request, &wire.describe())
+            .expect("the request prepares");
+        let encoded = wire
+            .encode(request, rig::wire::Mode::Streaming)
+            .expect("the request encodes");
+        let rig::wire::Body::Bytes(bytes) = encoded.request.body() else {
+            panic!("the body is JSON");
         };
-        let wire = user_content_to_messages(content).expect("converts without error");
-        assert_eq!(wire.len(), 2, "one tool message, then one user message");
-        assert!(matches!(wire[0], WireMessage::ToolResult { .. }));
-        assert!(matches!(wire[1], WireMessage::User { .. }));
+        let body: serde_json::Value = serde_json::from_slice(bytes).expect("the body is JSON");
+        body["messages"]
+            .as_array()
+            .expect("a messages array")
+            .clone()
+    }
+
+    fn assert_tool_then_user_image(messages: &[serde_json::Value]) {
+        let roles: Vec<_> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "user"]);
+        assert!(
+            !messages[2].to_string().contains("image_url"),
+            "the tool message keeps only text: {}",
+            messages[2]
+        );
+        assert!(
+            messages[3]
+                .to_string()
+                .contains("data:image/png;base64,AAAA"),
+            "the image follows as user content: {}",
+            messages[3]
+        );
     }
 
     #[test]
-    fn moved_images_convert_on_the_openrouter_wire() {
-        // rig keys OpenRouter's request conversion on this shared type.
-        use rig::providers::openai::completion::CompletionRequest as OpenrouterCompletionRequest;
-        let content = tool_result_content("[Image: PNG]\ndata:image/png;base64,AAAA").unwrap();
-        let request = |chat_history| rig::completion::CompletionRequest {
-            model: None,
-            preamble: None,
-            chat_history,
-            documents: vec![],
-            tools: vec![],
-            temperature: None,
-            max_tokens: None,
-            tool_choice: None,
-            additional_params: None,
-            output_schema: None,
-            record_telemetry_content: false,
-        };
-        let mut messages = vec![tool_result_message(content)];
-        assert!(
-            OpenrouterCompletionRequest::try_from(("m", request(messages.clone()))).is_err(),
-            "OpenRouter rejects images inside tool results"
-        );
-        move_tool_result_images(&mut messages);
-        OpenrouterCompletionRequest::try_from(("m", request(messages)))
-            .expect("converts once the images moved out");
+    fn moved_images_encode_on_the_chat_completions_wire() {
+        let wire = rig::providers::openai::OpenAIConfig::new("sk-test".to_string()).chat("m");
+        assert_tool_then_user_image(&encoded_messages(&wire));
+    }
+
+    #[test]
+    fn moved_images_encode_on_the_openrouter_wire() {
+        let wire = rig::providers::openai::OpenAIConfig::with_key(
+            &rig::providers::openai::wire::OPENROUTER,
+            "sk-test".to_string(),
+        )
+        .chat("m");
+        assert_tool_then_user_image(&encoded_messages(&wire));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
 use chatshell_agent_core::create_anthropic_completion_model;
-use rig::completion::{CompletionModel, Message};
+use rig::completion::{CompletionRequest, Message};
 
 #[tokio::test]
 async fn anthropic_wire_carries_x_api_key_header() {
@@ -58,19 +58,7 @@ async fn anthropic_wire_carries_x_api_key_header() {
     .unwrap();
 
     let response = model
-        .completion(rig::completion::CompletionRequest {
-            model: None,
-            preamble: None,
-            chat_history: vec![Message::user("hi")],
-            documents: vec![],
-            tools: vec![],
-            temperature: None,
-            max_tokens: Some(64),
-            tool_choice: None,
-            additional_params: None,
-            output_schema: None,
-            record_telemetry_content: false,
-        })
+        .call(CompletionRequest::new(Message::user("hi")).max_tokens(64))
         .await
         .expect("completion against the local server must succeed");
 

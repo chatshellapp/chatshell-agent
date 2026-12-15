@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rig::agent::tool::Tool;
+use rig::tool::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -183,7 +183,7 @@ impl Tool for WriteTool {
 
     async fn call(
         &self,
-        _context: &mut rig::agent::tool::ToolContext,
+        _context: &mut rig::tool::ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
         tracing::info!(
@@ -367,8 +367,8 @@ mod tests {
     }
 
     /// Minimal ToolContext for direct `call` invocations in tests.
-    fn rig_test_context() -> rig::agent::tool::ToolContext {
-        rig::agent::tool::ToolContext::default()
+    fn rig_test_context() -> rig::tool::ToolContext {
+        rig::tool::ToolContext::default()
     }
     #[test]
     fn test_write_tool_creation() {

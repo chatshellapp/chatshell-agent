@@ -217,7 +217,7 @@ mod tests {
     #[cfg(unix)]
     use crate::tools::bash::{BashArgs, BashTool};
     #[cfg(unix)]
-    use rig::agent::tool::{Tool as _, ToolContext};
+    use rig::tool::{Tool as _, ToolContext};
     use std::sync::Arc;
     use std::time::Duration;
 

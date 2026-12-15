@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use rig::agent::tool::Tool;
+use rig::tool::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -499,7 +499,7 @@ impl Tool for EditTool {
 
     async fn call(
         &self,
-        _context: &mut rig::agent::tool::ToolContext,
+        _context: &mut rig::tool::ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
         let items = normalize_edits(&args)?;
@@ -853,7 +853,7 @@ mod tests {
         replace_all: Option<bool>,
         tag: Option<String>,
     ) -> Result<String, EditError> {
-        use rig::agent::tool::Tool as _;
+        use rig::tool::Tool as _;
         let args = EditArgs {
             path: path.to_string(),
             old_string: Some(old.to_string()),
@@ -862,7 +862,7 @@ mod tests {
             edits: None,
             tag,
         };
-        let mut ctx = rig::agent::tool::ToolContext::default();
+        let mut ctx = rig::tool::ToolContext::default();
         tool.call(&mut ctx, args).await
     }
 
@@ -871,7 +871,7 @@ mod tests {
         path: &str,
         edits: Vec<(&str, &str)>,
     ) -> Result<String, EditError> {
-        use rig::agent::tool::Tool as _;
+        use rig::tool::Tool as _;
         let args = EditArgs {
             path: path.to_string(),
             old_string: None,
@@ -889,13 +889,13 @@ mod tests {
             ),
             tag: None,
         };
-        let mut ctx = rig::agent::tool::ToolContext::default();
+        let mut ctx = rig::tool::ToolContext::default();
         tool.call(&mut ctx, args).await
     }
 
     async fn run_read(read_tool: &ReadTool, path: &str) -> String {
-        use rig::agent::tool::Tool as _;
-        let mut ctx = rig::agent::tool::ToolContext::default();
+        use rig::tool::Tool as _;
+        let mut ctx = rig::tool::ToolContext::default();
         read_tool
             .call(
                 &mut ctx,
@@ -1058,7 +1058,7 @@ mod tests {
     #[tokio::test]
     async fn test_batch_rejects_both_forms() {
         let path = temp_fixture("batchboth", "alpha\n");
-        use rig::agent::tool::Tool as _;
+        use rig::tool::Tool as _;
         let args = EditArgs {
             path: path.to_string_lossy().to_string(),
             old_string: Some("alpha".into()),
@@ -1071,7 +1071,7 @@ mod tests {
             }]),
             tag: None,
         };
-        let mut ctx = rig::agent::tool::ToolContext::default();
+        let mut ctx = rig::tool::ToolContext::default();
         let err = EditTool::new().call(&mut ctx, args).await.unwrap_err();
         assert!(err.0.contains("not both"), "{}", err.0);
         std::fs::remove_file(path).ok();
@@ -1133,7 +1133,7 @@ mod tests {
             output_mode: Some("content".to_string()),
             line_numbers: None,
         };
-        let mut ctx = rig::agent::tool::ToolContext::default();
+        let mut ctx = rig::tool::ToolContext::default();
         let grep_output = grep_tool.call(&mut ctx, grep_args).await.unwrap();
         assert!(grep_output.contains("let alpha = 1;"), "{grep_output}");
 

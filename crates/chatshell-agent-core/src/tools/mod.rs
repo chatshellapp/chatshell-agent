@@ -59,8 +59,8 @@ pub use write::{WriteArgs, WriteError, WriteTool};
 /// minutes of pdftotext/pypdf/xattr flailing on a permission-denied PDF).
 /// Mapping permission denials to [`ToolErrorKind::PermissionDenied`] with
 /// guidance text lets the model stop and tell the user what to grant.
-pub(crate) fn classify_tool_error(message: String) -> rig::agent::tool::ToolExecutionError {
-    use rig::agent::tool::{ToolErrorKind, ToolExecutionError};
+pub(crate) fn classify_tool_error(message: String) -> rig::tool::ToolExecutionError {
+    use rig::tool::{ToolErrorKind, ToolExecutionError};
 
     let lower = message.to_ascii_lowercase();
     let permission_denied = lower.contains("operation not permitted")

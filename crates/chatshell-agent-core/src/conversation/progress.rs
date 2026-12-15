@@ -4,9 +4,9 @@
 //! another, and surfaces their results only after the whole batch settled
 //! (`rig-agent` `drive_tool_calls`: "the tool batch commits and surfaces
 //! atomically"). The stream therefore says nothing about which call is
-//! running or how long each took. This hook does: `on_tool_call` fires right
+//! running or how long each took. This hook does: `on_dispatch` fires right
 //! before a call executes (after earlier hooks such as the permission gate
-//! allowed it) and `on_tool_result` right after it resolves.
+//! allowed it) and `on_outcome` right after it resolves.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rig::agent::{
-    AgentHook, HookContext, ToolCall, ToolCallAction, ToolResultAction, ToolResultEvent,
+    AgentHook, DispatchAction, DispatchEvent, HookContext, OutcomeAction, OutcomeEvent,
 };
+use rig::effect::EffectKind;
 
 /// One tool call's progress.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,26 +71,26 @@ impl ToolProgressHook {
 }
 
 impl AgentHook for ToolProgressHook {
-    fn on_tool_call(
+    fn on_dispatch(
         &self,
         _ctx: &HookContext,
-        event: ToolCall<'_>,
-    ) -> impl Future<Output = ToolCallAction> + Send {
-        if let Some(id) = event.tool_call_id {
-            self.running(id, Instant::now());
+        event: DispatchEvent<'_>,
+    ) -> impl Future<Output = DispatchAction> + Send {
+        if let (EffectKind::ToolCall { .. }, Some(id)) = (event.kind, event.call_id) {
+            self.running(&id.wire(), Instant::now());
         }
-        async { ToolCallAction::Run }
+        async { DispatchAction::Proceed }
     }
 
-    fn on_tool_result(
+    fn on_outcome(
         &self,
         _ctx: &HookContext,
-        event: ToolResultEvent<'_>,
-    ) -> impl Future<Output = ToolResultAction> + Send {
-        if let Some(id) = event.tool_call_id {
-            self.finished(id, Instant::now());
+        event: OutcomeEvent<'_>,
+    ) -> impl Future<Output = OutcomeAction> + Send {
+        if let (EffectKind::ToolCall { .. }, Some(id)) = (event.kind, event.call_id) {
+            self.finished(&id.wire(), Instant::now());
         }
-        async { ToolResultAction::keep() }
+        async { OutcomeAction::Proceed }
     }
 }
 

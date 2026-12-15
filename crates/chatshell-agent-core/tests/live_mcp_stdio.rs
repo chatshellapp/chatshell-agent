@@ -64,7 +64,7 @@ async fn live_stdio_everything_echo_through_the_turn_tools() {
     let tool_use = tools.tool_use.expect("mcp_tool_use is offered");
     let output = tool_use
         .call(
-            &mut rig::agent::tool::ToolContext::default(),
+            &mut rig::tool::ToolContext::default(),
             McpToolUseArgs {
                 server: "everything".into(),
                 tool: "echo".into(),

@@ -15,8 +15,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use rig::agent::tool::{IntoToolOutput, Tool as RigTool};
-use rig::tool::{DynamicTool, ToolExecutionError};
+use rig::tool::{DynamicTool, ToolContext, ToolExecutionError, ToolOutput};
+use rig::tool::{IntoToolOutput, Tool as RigTool};
 use rmcp::model::{Resource, ResourceTemplate, Tool as RmcpTool};
 use tokio::sync::RwLock;
 
@@ -252,6 +252,22 @@ impl McpTurnTools {
     }
 }
 
+/// Pin a tool callback's signature: its future borrows the dispatch
+/// context for as long as the call runs.
+fn tool_callback<F>(callback: F) -> F
+where
+    F: for<'a> Fn(
+            &'a mut ToolContext,
+            serde_json::Value,
+        )
+            -> rig::wasm_compat::WasmBoxedFuture<'a, Result<ToolOutput, ToolExecutionError>>
+        + Send
+        + Sync
+        + 'static,
+{
+    callback
+}
+
 /// A rig tool as a dynamic tool: same name, description, schema and call.
 pub fn dynamic_tool<T>(tool: T) -> DynamicTool
 where
@@ -259,11 +275,12 @@ where
 {
     let description = tool.description();
     let parameters = tool.parameters();
-    DynamicTool::new(
-        T::NAME,
+    let name = rig::message::ToolName::new(T::NAME).expect("a rig tool has a name");
+    DynamicTool::new_with_context(
+        name,
         description,
         parameters,
-        move |context, arguments| {
+        tool_callback(move |context, arguments| {
             let tool = tool.clone();
             Box::pin(async move {
                 let args: T::Args = serde_json::from_value(arguments).map_err(|e| {
@@ -275,7 +292,7 @@ where
                     .map_err(|error| tool.map_error(error))?;
                 output.into_tool_output()
             })
-        },
+        }),
     )
 }
 

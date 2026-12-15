@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use rig::agent::tool::Tool;
+use rig::tool::Tool;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -337,8 +337,8 @@ impl Tool for SkillTool {
 
     /// The model sees why the call failed (rig shows a generic "the tool
     /// failed" for errors a tool does not map): the text says what to do.
-    fn map_error(&self, error: Self::Error) -> rig::agent::tool::ToolExecutionError {
-        rig::agent::tool::ToolExecutionError::other(error.to_string())
+    fn map_error(&self, error: Self::Error) -> rig::tool::ToolExecutionError {
+        rig::tool::ToolExecutionError::other(error.to_string())
     }
 
     fn description(&self) -> String {
@@ -400,7 +400,7 @@ impl Tool for SkillTool {
 
     async fn call(
         &self,
-        _context: &mut rig::agent::tool::ToolContext,
+        _context: &mut rig::tool::ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
         tracing::info!("🔧 [tool-call] skill: name=\"{}\"", args.name);
@@ -520,7 +520,7 @@ mod tests {
     fn description_budgets_long_skill_descriptions() {
         let long = "Does many detailed things. ".repeat(30);
         let tool = SkillTool::new(vec![entry("big-skill", &long)]);
-        let desc = rig::agent::tool::Tool::description(&tool);
+        let desc = rig::tool::Tool::description(&tool);
         assert!(desc.contains("big-skill"));
         assert!(
             desc.chars().count() < 400,
@@ -536,7 +536,7 @@ mod tests {
         let skills: Vec<SkillCatalogEntry> =
             (0..50).map(|i| entry(&format!("skill-{i}"), "d")).collect();
         let tool = SkillTool::new(skills);
-        let desc = rig::agent::tool::Tool::description(&tool);
+        let desc = rig::tool::Tool::description(&tool);
         assert!(desc.contains("skill-0"));
         assert!(!desc.contains("skill-45"), "beyond the entry cap");
         assert!(desc.contains("...and 10 more skills"));
@@ -555,8 +555,8 @@ mod tests {
     }
 
     async fn call_skill(tool: &SkillTool, name: &str) -> Result<String, SkillError> {
-        let mut context = rig::agent::tool::ToolContext::new();
-        rig::agent::tool::Tool::call(
+        let mut context = rig::tool::ToolContext::new();
+        rig::tool::Tool::call(
             tool,
             &mut context,
             SkillArgs {
@@ -753,8 +753,8 @@ mod tests {
     }
 
     async fn call_file(tool: &SkillTool, name: &str, file: &str) -> Result<String, SkillError> {
-        let mut context = rig::agent::tool::ToolContext::new();
-        rig::agent::tool::Tool::call(
+        let mut context = rig::tool::ToolContext::new();
+        rig::tool::Tool::call(
             tool,
             &mut context,
             SkillArgs {
@@ -795,7 +795,7 @@ mod tests {
         let skill = stored_skill("1", "pdf", Some("---\nname: pdf\n---\nPDF steps"), &[]);
         let tool = SkillTool::new(vec![SkillCatalogEntry::stored(&skill).unwrap()])
             .with_file_reader(Arc::new(Blobs));
-        let params = rig::agent::tool::Tool::parameters(&tool);
+        let params = rig::tool::Tool::parameters(&tool);
         assert!(params["properties"]["file"].is_object(), "{params}");
 
         let out = call_skill(&tool, "PDF").await.unwrap();
@@ -841,8 +841,8 @@ mod tests {
     fn without_a_reader_the_schema_has_no_file_argument() {
         let skill = stored_skill("1", "pdf", Some("PDF steps"), &[]);
         let tool = SkillTool::new(vec![SkillCatalogEntry::stored(&skill).unwrap()]);
-        let params = rig::agent::tool::Tool::parameters(&tool);
+        let params = rig::tool::Tool::parameters(&tool);
         assert!(params["properties"].get("file").is_none(), "{params}");
-        assert!(!rig::agent::tool::Tool::description(&tool).contains("`file`"));
+        assert!(!rig::tool::Tool::description(&tool).contains("`file`"));
     }
 }

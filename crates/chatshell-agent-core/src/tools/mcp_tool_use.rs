@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::mcp::{McpCallOptions, call_tool_with_options, render_call_tool_result};
-use rig::agent::tool::Tool;
+use rig::tool::Tool;
 use rmcp::RoleClient;
 use rmcp::handler::client::progress::ProgressDispatcher;
 use rmcp::model::{CallToolRequestParams, ProgressNotificationParam};
@@ -196,8 +196,8 @@ impl Tool for McpToolUseTool {
 
     /// The model sees why the call failed (rig shows a generic "the tool
     /// failed" for errors a tool does not map): the text says what to do.
-    fn map_error(&self, error: Self::Error) -> rig::agent::tool::ToolExecutionError {
-        rig::agent::tool::ToolExecutionError::other(error.to_string())
+    fn map_error(&self, error: Self::Error) -> rig::tool::ToolExecutionError {
+        rig::tool::ToolExecutionError::other(error.to_string())
     }
 
     fn description(&self) -> String {
@@ -230,7 +230,7 @@ impl Tool for McpToolUseTool {
 
     async fn call(
         &self,
-        _context: &mut rig::agent::tool::ToolContext,
+        _context: &mut rig::tool::ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
         let key = format!("{}/{}", args.server, args.tool);

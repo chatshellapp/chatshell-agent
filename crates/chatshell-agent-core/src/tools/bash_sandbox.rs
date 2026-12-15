@@ -737,7 +737,7 @@ mod os_sandbox_integration {
     use super::*;
     use crate::sandbox::{SandboxBackend, detect_backend};
     use crate::tools::bash::{BashArgs, BashTool};
-    use rig::agent::tool::{Tool as _, ToolContext};
+    use rig::tool::{Tool as _, ToolContext};
     use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;

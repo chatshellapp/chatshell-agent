@@ -3,7 +3,7 @@
 //! Terminates the current persistent bash session. A new session will be
 //! created automatically on the next `bash` tool call.
 
-use rig::agent::tool::Tool;
+use rig::tool::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -77,7 +77,7 @@ impl Tool for KillShellTool {
 
     async fn call(
         &self,
-        _context: &mut rig::agent::tool::ToolContext,
+        _context: &mut rig::tool::ToolContext,
         _args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
         tracing::info!("🔧 [tool-call] kill_shell");
@@ -106,7 +106,7 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::tools::bash::{BashArgs, BashTool};
-    use rig::agent::tool::ToolContext;
+    use rig::tool::ToolContext;
     use std::sync::Arc;
 
     /// Spawn a real bash session through the public path: run one command via

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use rig::agent::tool::Tool;
+use rig::tool::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -709,13 +709,13 @@ impl Tool for ReadTool {
         })
     }
 
-    fn map_error(&self, error: Self::Error) -> rig::agent::tool::ToolExecutionError {
+    fn map_error(&self, error: Self::Error) -> rig::tool::ToolExecutionError {
         super::classify_tool_error(error.0)
     }
 
     async fn call(
         &self,
-        _context: &mut rig::agent::tool::ToolContext,
+        _context: &mut rig::tool::ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
         tracing::info!(
@@ -1900,8 +1900,8 @@ mod tests {
     }
 
     async fn call_read(tool: &ReadTool, args: ReadArgs) -> Result<String, ReadError> {
-        use rig::agent::tool::Tool as _;
-        let mut ctx = rig::agent::tool::ToolContext::default();
+        use rig::tool::Tool as _;
+        let mut ctx = rig::tool::ToolContext::default();
         tool.call(&mut ctx, args).await
     }
 
@@ -2197,7 +2197,7 @@ mod tests {
     /// permission-denied PDF in ~/Downloads).
     #[test]
     fn map_error_classifies_permission_denial_with_actionable_feedback() {
-        use rig::agent::tool::Tool;
+        use rig::tool::Tool;
 
         let tool = ReadTool::new();
         let err = tool.map_error(ReadError(

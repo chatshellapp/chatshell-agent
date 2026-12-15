@@ -53,7 +53,7 @@ impl AgentHook for FinalCallHook {
             // history without them); `tool_choice: none` forbids new calls.
             // The notice leads the history so tool call/result pairs stay
             // adjacent; providers fold it into the system prompt.
-            let history = std::iter::once(Message::system(TURN_LIMIT_NOTICE))
+            let history = std::iter::once(std::sync::Arc::new(Message::system(TURN_LIMIT_NOTICE)))
                 .chain(event.history.iter().cloned());
             CompletionCallAction::patch(
                 RequestPatch::new()

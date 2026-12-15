@@ -103,7 +103,7 @@ pub fn extract_page_images(bytes: &[u8], page: usize) -> anyhow::Result<PageImag
             }
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|item| std::cmp::Reverse(item.0));
     result.images = found.into_iter().map(|(_, image)| image).collect();
     Ok(result)
 }

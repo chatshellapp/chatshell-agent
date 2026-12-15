@@ -287,12 +287,12 @@ mod tests {
     #[tokio::test]
     async fn the_write_tool_captures_before_writing() {
         use crate::tools::WriteTool;
-        use rig::agent::tool::Tool as _;
+        use rig::tool::Tool as _;
         let work = tempfile::tempdir().unwrap();
         let history = tempfile::tempdir().unwrap();
         let handle = std::sync::Arc::new(FileHistory::new(history.path(), "t").unwrap());
         let path = work.path().join("new.txt");
-        let mut ctx = rig::agent::tool::ToolContext::default();
+        let mut ctx = rig::tool::ToolContext::default();
 
         let write = WriteTool::new().with_file_history(handle);
         let args = serde_json::from_value(serde_json::json!({

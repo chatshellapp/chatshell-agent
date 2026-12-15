@@ -99,3 +99,5 @@ rmcp = { workspace = true, features = ["transport-async-rw", "server"] }
 eventsource-stream = "0.2"
 bytes = "1"
 flate2 = "1"
+# Scripted mock completion model for the turn-loop tests.
+rig = { workspace = true, features = ["test-utils"] }

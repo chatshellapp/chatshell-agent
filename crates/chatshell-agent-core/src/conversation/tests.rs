@@ -2,9 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use rig::agent::{Agent, AgentBuilder};
 use rig::completion::Message;
-use rig::message::{
-    AssistantContent, DocumentSourceKind, Image, ImageMediaType, ReasoningContent, ToolChoice,
-};
+use rig::message::{AssistantContent, DocumentSourceKind, Image, ImageMediaType, ToolChoice};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -48,7 +46,8 @@ fn reasoning(t: &str) -> TurnEvent {
 fn queued(id: &str, input: &str) -> TurnEvent {
     TurnEvent::ToolCallQueued {
         id: id.into(),
-        call_id: Some(id.into()),
+        // rig 0.47 gives each call one identity; there is no second id.
+        call_id: None,
         name: "echo".into(),
         arguments_json: input.into(),
     }
@@ -88,7 +87,7 @@ fn base64_image(data: &str, media_type: Option<ImageMediaType>) -> AssistantCont
         data: DocumentSourceKind::Base64(data.to_string()),
         media_type,
         detail: None,
-        additional_params: None,
+        native: None,
     })
 }
 
@@ -101,14 +100,14 @@ fn image_data_urls_converts_base64_and_passes_urls() {
             data: DocumentSourceKind::Url("https://example.test/a.png".to_string()),
             media_type: Some(ImageMediaType::PNG),
             detail: None,
-            additional_params: None,
+            native: None,
         }),
         AssistantContent::text("not an image"),
         AssistantContent::Image(Image {
             data: DocumentSourceKind::FileId("file-1".to_string()),
             media_type: Some(ImageMediaType::PNG),
             detail: None,
-            additional_params: None,
+            native: None,
         }),
     ];
     assert_eq!(
@@ -181,15 +180,8 @@ async fn reasoning_deltas_become_reasoning_and_blocks_supersede_deltas() {
 async fn standalone_reasoning_blocks_stream_once_in_order() {
     let (result, events) = record(
         vec![vec![
-            reasoning_block_event(
-                "r2",
-                ReasoningContent::Text {
-                    text: "plain".to_string(),
-                    signature: None,
-                },
-            ),
-            reasoning_block_event("r3", ReasoningContent::Summary("summed".to_string())),
-            reasoning_block_event("r4", ReasoningContent::Encrypted("opaque".to_string())),
+            reasoning_block_event("r2", "plain"),
+            reasoning_block_event("r3", "summed"),
             text_event("ok"),
             final_event(),
         ]],
@@ -247,7 +239,7 @@ async fn progress_hook_reports_each_call_before_the_batch_results() {
             } => format!("finished {tool_call_id} {}", duration_ms.is_some()),
         });
     }));
-    let agent = AgentBuilder::new(ScriptedModel::new(vec![
+    let agent = AgentBuilder::new(scripted_model(vec![
         vec![
             tool_call_event("call-1", "echo", json!({"text": "one"})),
             tool_call_event("call-2", "echo", json!({"text": "two"})),
@@ -507,20 +499,20 @@ async fn run_with_budget(
 
 fn has_limit_notice(request: &rig::completion::CompletionRequest) -> bool {
     request.chat_history.iter().any(|message| {
-        matches!(message, Message::System { content } if content == limit::TURN_LIMIT_NOTICE)
+        matches!(message.as_ref(), Message::System { content } if content == limit::TURN_LIMIT_NOTICE)
     })
 }
 
 #[tokio::test]
 async fn final_call_at_the_limit_runs_without_tools_and_summarizes() {
-    let model = ScriptedModel::new(vec![
+    let model = scripted_model(vec![
         vec![
             tool_call_event("call-1", "echo", json!({"text": "one"})),
             final_event(),
         ],
         vec![text_event("Summary of the work"), final_event()],
     ]);
-    let requests = model.requests.clone();
+    let requests = model.clone();
 
     let (result, events) = run_with_budget(model, 2).await;
 
@@ -529,7 +521,7 @@ async fn final_call_at_the_limit_runs_without_tools_and_summarizes() {
     assert_eq!(result.interrupted, None);
     assert_eq!(events.last(), Some(&text("Summary of the work")));
 
-    let requests = requests.lock().unwrap();
+    let requests = requests.requests();
     assert_eq!(requests.len(), 2);
     assert_ne!(requests[0].tool_choice, Some(ToolChoice::None));
     assert!(!has_limit_notice(&requests[0]));
@@ -542,7 +534,7 @@ async fn final_call_at_the_limit_runs_without_tools_and_summarizes() {
 #[tokio::test]
 async fn tools_requested_on_the_final_call_are_not_run() {
     let (result, events) = run_with_budget(
-        ScriptedModel::new(vec![
+        scripted_model(vec![
             vec![
                 tool_call_event("call-1", "echo", json!({"text": "one"})),
                 final_event(),
@@ -565,13 +557,13 @@ async fn tools_requested_on_the_final_call_are_not_run() {
 
 #[tokio::test]
 async fn single_call_budget_is_left_unpatched() {
-    let model = ScriptedModel::new(vec![vec![text_event("Hi"), final_event()]]);
-    let requests = model.requests.clone();
+    let model = scripted_model(vec![vec![text_event("Hi"), final_event()]]);
+    let requests = model.clone();
 
     let (result, _) = run_with_budget(model, 1).await;
 
     assert_eq!(result.expect("turn succeeds").content, "Hi");
-    let requests = requests.lock().unwrap();
+    let requests = requests.requests();
     assert_ne!(requests[0].tool_choice, Some(ToolChoice::None));
     assert!(!has_limit_notice(&requests[0]));
 }

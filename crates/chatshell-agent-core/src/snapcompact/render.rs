@@ -542,7 +542,12 @@ mod tests {
             },
         );
         assert_eq!(height, MIN_FRAME_HEIGHT);
-        let dark = pixels.chunks_exact(3).filter(|px| px[0] < 128).count();
+        let dark = pixels
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|px| px[0] < 128)
+            .count();
         assert!(dark > 4, "expected CJK ink, got {dark} dark pixels");
     }
 

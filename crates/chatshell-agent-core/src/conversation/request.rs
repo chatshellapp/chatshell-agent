@@ -216,7 +216,7 @@ mod tests {
             observer.clone(),
         );
         let agent = agent_with_tooling(
-            AgentBuilder::new(ScriptedModel::new(vec![
+            AgentBuilder::new(scripted_model(vec![
                 vec![
                     tool_call_event("call-1", "upper", json!({"text": "hi"})),
                     final_event(),
@@ -277,7 +277,7 @@ mod tests {
             observer.clone(),
         );
         let agent = agent_with_tooling(
-            AgentBuilder::new(ScriptedModel::new(vec![
+            AgentBuilder::new(scripted_model(vec![
                 vec![
                     tool_call_event("call-1", "upper", json!({"text": "hi"})),
                     final_event(),

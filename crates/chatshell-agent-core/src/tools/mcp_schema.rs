@@ -5,7 +5,7 @@
 //! JSON schema for a specific tool. The model should always call this before
 //! using `mcp_tool_use` to understand the required parameters.
 
-use rig::agent::tool::Tool;
+use rig::tool::Tool;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -137,8 +137,8 @@ impl Tool for McpSchemaTool {
 
     /// The model sees why the call failed (rig shows a generic "the tool
     /// failed" for errors a tool does not map): the text says what to do.
-    fn map_error(&self, error: Self::Error) -> rig::agent::tool::ToolExecutionError {
-        rig::agent::tool::ToolExecutionError::other(error.to_string())
+    fn map_error(&self, error: Self::Error) -> rig::tool::ToolExecutionError {
+        rig::tool::ToolExecutionError::other(error.to_string())
     }
 
     fn description(&self) -> String {
@@ -214,7 +214,7 @@ impl Tool for McpSchemaTool {
 
     async fn call(
         &self,
-        _context: &mut rig::agent::tool::ToolContext,
+        _context: &mut rig::tool::ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
         let path = std::path::Path::new(&self.schema_dir)
@@ -273,7 +273,7 @@ impl Tool for McpSchemaTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig::agent::tool::ToolContext;
+    use rig::tool::ToolContext;
 
     fn server(name: &str, tools: Vec<(&str, &str)>) -> McpServerCatalog {
         McpServerCatalog {
@@ -298,7 +298,7 @@ mod tests {
             resource_templates: vec![("mem://{key}".to_string(), "by key".to_string())],
         };
         let tool = McpSchemaTool::new(vec![catalog], "/tmp".to_string());
-        let desc = rig::agent::tool::Tool::description(&tool);
+        let desc = rig::tool::Tool::description(&tool);
         assert!(
             desc.contains(
                 "resources (read with mcp_resource_read): Guide <mem://guide>, mem://raw"
@@ -320,7 +320,7 @@ mod tests {
             ..Default::default()
         };
         let tool = McpSchemaTool::new(vec![catalog], "/tmp".to_string());
-        let desc = rig::agent::tool::Tool::description(&tool);
+        let desc = rig::tool::Tool::description(&tool);
         assert!(desc.contains("mem://r29"));
         assert!(!desc.contains("mem://r30"));
         assert!(desc.contains("+10 more"));
@@ -336,7 +336,7 @@ mod tests {
             )],
             "/tmp".to_string(),
         );
-        let desc = rig::agent::tool::Tool::description(&tool);
+        let desc = rig::tool::Tool::description(&tool);
         assert!(desc.contains("tool_a"));
         assert!(desc.contains("tool_b"));
         assert!(
@@ -357,7 +357,7 @@ mod tests {
             ..Default::default()
         };
         let tool = McpSchemaTool::new(vec![server_catalog], "/tmp".to_string());
-        let desc = rig::agent::tool::Tool::description(&tool);
+        let desc = rig::tool::Tool::description(&tool);
         assert!(desc.contains("tool_0"));
         assert!(!desc.contains("tool_70"), "beyond the per-server cap");
         assert!(desc.contains("+20 more"), "overflow indicated");
@@ -367,7 +367,7 @@ mod tests {
     fn description_names_unavailable_servers_by_cause() {
         let tool = McpSchemaTool::new(vec![], "/tmp".to_string())
             .with_unavailable(vec!["github".into()], vec!["slow".into()]);
-        let desc = rig::agent::tool::Tool::description(&tool);
+        let desc = rig::tool::Tool::description(&tool);
         assert!(desc.contains("Requires sign-in: github."), "{desc}");
         assert!(desc.contains("Not reachable right now: slow."), "{desc}");
     }
@@ -375,7 +375,7 @@ mod tests {
     #[test]
     fn description_omits_notices_when_all_servers_connected() {
         let tool = McpSchemaTool::new(vec![server("srv", vec![("a", "")])], "/tmp".to_string());
-        let desc = rig::agent::tool::Tool::description(&tool);
+        let desc = rig::tool::Tool::description(&tool);
         assert!(!desc.contains("Requires sign-in"));
         assert!(!desc.contains("Not reachable"));
     }

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use rig::agent::tool::Tool;
+use rig::tool::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -125,7 +125,7 @@ impl Tool for GlobTool {
 
     async fn call(
         &self,
-        _context: &mut rig::agent::tool::ToolContext,
+        _context: &mut rig::tool::ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
         tracing::info!(
@@ -195,7 +195,7 @@ fn run_glob(fs: Arc<dyn Fs>, pattern: &str, base_dir: &str) -> Result<String, Gl
         entries.push((display_path, mtime));
     }
 
-    entries.sort_by(|a, b| b.1.cmp(&a.1));
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     let total_found = entries.len();
     let capped = total_found >= MAX_RESULTS;
     entries.truncate(MAX_RESULTS);
@@ -347,7 +347,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("note.txt"), "x").unwrap();
         let tool = GlobTool::with_working_directory(dir.path().to_string_lossy().to_string());
-        let mut context = rig::agent::tool::ToolContext::new();
+        let mut context = rig::tool::ToolContext::new();
 
         let out = tool
             .call(
