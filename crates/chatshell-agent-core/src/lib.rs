@@ -17,6 +17,7 @@ pub mod image_fit;
 pub mod judgment;
 pub mod language_detect;
 pub mod mcp;
+pub mod model_capabilities;
 pub mod mxc_launch;
 pub mod net_policy;
 pub mod office;

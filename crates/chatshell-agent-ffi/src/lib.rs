@@ -10,6 +10,7 @@ mod live_parity_tests;
 mod mcp;
 mod mcp_manager;
 mod mcp_oauth;
+mod model_capabilities;
 mod providers;
 mod session;
 mod skills;
@@ -20,6 +21,7 @@ mod visual;
 mod web;
 
 pub use mcp::*;
+pub use model_capabilities::*;
 pub use providers::*;
 pub use store::*;
 pub use sync::*;
