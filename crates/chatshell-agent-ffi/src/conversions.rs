@@ -6,22 +6,10 @@ use chatshell_agent_core as core;
 impl From<ProviderConfig> for core::ProviderConfig {
     fn from(value: ProviderConfig) -> Self {
         Self {
-            kind: value.kind.into(),
+            provider_type: value.provider_type,
             api_key: value.api_key,
             base_url: value.base_url,
             api_style: value.api_style,
-        }
-    }
-}
-
-impl From<ProviderKind> for core::ProviderKind {
-    fn from(value: ProviderKind) -> Self {
-        match value {
-            ProviderKind::OpenAi => Self::OpenAi,
-            ProviderKind::Anthropic => Self::Anthropic,
-            ProviderKind::OpenRouter => Self::OpenRouter,
-            ProviderKind::Ollama => Self::Ollama,
-            ProviderKind::CustomOpenAi => Self::CustomOpenAi,
         }
     }
 }
@@ -83,6 +71,9 @@ impl From<core::AgentError> for AgentError {
             core::AgentError::MissingApiKey(provider) => Self::MissingApiKey {
                 message: provider.to_string(),
             },
+            core::AgentError::SignInRequired(provider) => Self::SignInRequired {
+                provider: provider.to_string(),
+            },
             core::AgentError::MissingUserMessage => Self::MissingUserMessage,
             core::AgentError::InvalidProvider(message) => Self::InvalidProvider { message },
             core::AgentError::Provider(message) => Self::Provider { message },
@@ -99,6 +90,8 @@ impl From<core::BuiltinProvider> for BuiltinProvider {
             name: value.name,
             default_base_url: value.default_base_url,
             requires_api_key: value.requires_api_key,
+            requires_sign_in: value.requires_sign_in,
+            supports_model_fetch: value.supports_model_fetch,
         }
     }
 }
@@ -184,42 +177,17 @@ impl From<core::SearchResult> for SearchResult {
     }
 }
 
-impl From<core::ProviderKind> for ProviderKind {
-    fn from(value: core::ProviderKind) -> Self {
-        match value {
-            core::ProviderKind::OpenAi => Self::OpenAi,
-            core::ProviderKind::Anthropic => Self::Anthropic,
-            core::ProviderKind::OpenRouter => Self::OpenRouter,
-            core::ProviderKind::Ollama => Self::Ollama,
-            core::ProviderKind::CustomOpenAi => Self::CustomOpenAi,
-        }
-    }
-}
-
-impl From<core::provider_catalog::Wire> for Wire {
-    fn from(value: core::provider_catalog::Wire) -> Self {
-        match value {
-            core::provider_catalog::Wire::Responses => Self::Responses,
-            core::provider_catalog::Wire::OpenAiCompat => Self::OpenAiCompat,
-            core::provider_catalog::Wire::Anthropic => Self::Anthropic,
-            core::provider_catalog::Wire::OpenRouter => Self::OpenRouter,
-            core::provider_catalog::Wire::Ollama => Self::Ollama,
-            core::provider_catalog::Wire::Azure => Self::Azure,
-            core::provider_catalog::Wire::Gemini => Self::Gemini,
-            core::provider_catalog::Wire::RigNative => Self::RigNative,
-        }
-    }
-}
-
-impl From<core::provider_catalog::ProviderRoute> for ProviderRoute {
-    fn from(value: core::provider_catalog::ProviderRoute) -> Self {
+impl From<&core::provider_catalog::ProviderRoute> for ProviderRoute {
+    fn from(value: &core::provider_catalog::ProviderRoute) -> Self {
         Self {
-            wire: value.wire.into(),
-            kind: value.kind.map(Into::into),
-            default_base_url: value.default_base_url.map(str::to_string),
-            key_required: value.key_required,
-            key_display: value.key_display.map(str::to_string),
-            local_no_key: value.local_no_key,
+            id: value.id.to_string(),
+            name: value.name.to_string(),
+            default_base_url: value.default_base_url.to_string(),
+            key_required: value.key_required(),
+            key_optional: value.credential == core::provider_catalog::Credential::OptionalKey,
+            sign_in: value.sign_in(),
+            base_url_required: value.base_url_required(),
+            supports_model_fetch: value.supports_model_listing(),
             default_api_style: value.default_api_style.map(str::to_string),
         }
     }

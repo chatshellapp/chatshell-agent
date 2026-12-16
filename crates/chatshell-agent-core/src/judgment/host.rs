@@ -76,7 +76,8 @@ pub fn classify_provider_error(message: &str) -> JudgeError {
 /// provider rejects. Wires without a known control get none; the probe's
 /// larger output bound covers them.
 pub fn thinking_candidates(provider_type: &str, api_style: Option<&str>) -> Vec<Value> {
-    use crate::provider_catalog::{self, Wire};
+    use crate::provider_catalog::{self, Backend};
+    use rig::providers::openai::wire::Route;
     const LEVELS: [&str; 3] = ["none", "minimal", "low"];
     let chat = || {
         LEVELS
@@ -90,23 +91,35 @@ pub fn thinking_candidates(provider_type: &str, api_style: Option<&str>) -> Vec<
             .map(|level| serde_json::json!({ "reasoning": { "effort": level } }))
             .collect()
     };
-    match provider_catalog::resolve(provider_type).map(|route| route.wire) {
-        // Custom OpenAI-compatible providers pick their wire by API style.
-        Some(Wire::Responses) if api_style == Some("chat_completions") => chat(),
-        Some(Wire::Responses) => responses(),
-        Some(Wire::OpenAiCompat | Wire::OpenRouter | Wire::Azure) => chat(),
+    let Some(route) = provider_catalog::resolve(provider_type) else {
+        return Vec::new();
+    };
+    match route.backend {
+        // Rows whose user picks the API surface follow the pick.
+        Backend::OpenAi(_) if route.default_api_style.is_some() => {
+            match api_style.or(route.default_api_style) {
+                Some("chat_completions") => chat(),
+                _ => responses(),
+            }
+        }
+        Backend::OpenAi(dialect) => match dialect.quirks.completion_route {
+            Route::Responses => responses(),
+            Route::Chat => chat(),
+        },
+        Backend::Compatible | Backend::Azure => chat(),
+        Backend::ChatGpt => responses(),
         // `disabled` for models that allow it; `between_tools` is how
         // Claude Sonnet 5.5 turns thinking off (it rejects `disabled`);
         // models whose thinking can't be turned off (Claude Opus 5.5, the
         // Fable line) keep it with no visible output, so the judge never
         // falls through to the chat defaults that request summaries.
-        Some(Wire::Anthropic) => vec![
+        Backend::Anthropic(_) => vec![
             serde_json::json!({ "thinking": { "type": "disabled" } }),
             serde_json::json!({ "thinking": { "type": "between_tools" } }),
             serde_json::json!({ "thinking": { "type": "adaptive", "display": "omitted" } }),
         ],
         // Ollama's native API; rig lifts `think` out of the extra fields.
-        Some(Wire::Ollama) => vec![serde_json::json!({ "think": false })],
+        Backend::Ollama => vec![serde_json::json!({ "think": false })],
         _ => Vec::new(),
     }
 }
@@ -416,6 +429,11 @@ mod tests {
             thinking_candidates("ollama", None),
             vec![json!({ "think": false })]
         );
+        assert_eq!(thinking_candidates("deepseek", None), chat);
+        assert_eq!(thinking_candidates("galadriel", None), chat);
+        assert_eq!(thinking_candidates("xai", None), responses);
+        assert_eq!(thinking_candidates("chatgpt", None), responses);
+        assert!(thinking_candidates("copilot", None).is_empty());
         assert!(thinking_candidates("gemini", None).is_empty());
         assert!(thinking_candidates("not-a-provider", None).is_empty());
     }
@@ -425,7 +443,7 @@ mod tests {
         let judge = GenerationJudge {
             provider_type: "openai".to_string(),
             provider: ProviderConfig {
-                kind: crate::types::ProviderKind::OpenAi,
+                provider_type: "openai".into(),
                 api_key: Some("k".to_string()),
                 base_url: None,
                 api_style: None,

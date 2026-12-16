@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::conversation::{TurnEvent, TurnOptions, TurnResult, run_turn};
-use crate::types::{ProviderConfig, ProviderKind, SamplingParameters};
+use crate::types::{ProviderConfig, SamplingParameters};
 
 /// Serves one HTTP request with `events` as an SSE stream; returns the
 /// base URL (`http://127.0.0.1:<port>/v1`).
@@ -67,7 +67,7 @@ fn serve_sse(events: Vec<Value>, done_marker: bool) -> String {
 async fn turn(base_url: String, api_style: Option<&str>) -> (TurnResult, Vec<TurnEvent>) {
     let request = AgentRequest {
         provider: ProviderConfig {
-            kind: ProviderKind::CustomOpenAi,
+            provider_type: "custom_openai".into(),
             api_key: Some("sk-test".into()),
             base_url: Some(base_url),
             api_style: api_style.map(str::to_owned),
@@ -77,6 +77,7 @@ async fn turn(base_url: String, api_style: Option<&str>) -> (TurnResult, Vec<Tur
         parameters: SamplingParameters::default(),
     };
     let agent = create_agent(&request, None, AgentExtras::default())
+        .await
         .expect("the agent builds")
         .agent;
     let mut events = Vec::new();

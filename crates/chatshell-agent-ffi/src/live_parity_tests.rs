@@ -19,10 +19,7 @@ use crate::auto_review::{AutoReviewJudge, AutoReviewTranscriptEntry};
 use crate::mcp_manager::{McpManager, McpSealError, McpTokenSealer};
 use crate::session::*;
 use crate::store::{ChatShellStore, StoredTool, open_chat_shell_store};
-use crate::{
-    ChatMessage, ClientToolDefinition, MessageRole, ProviderConfig, ProviderKind,
-    SamplingParameters,
-};
+use crate::{ChatMessage, ClientToolDefinition, MessageRole, ProviderConfig, SamplingParameters};
 
 const OLLAMA: &str = "http://127.0.0.1:11434";
 const EXAMPLE_SERVER: &str = "https://example-server.modelcontextprotocol.io/mcp";
@@ -35,23 +32,20 @@ fn model() -> String {
     std::env::var("CHATSHELL_LIVE_MODEL").unwrap_or_else(|_| "gemma4:e4b-mlx".into())
 }
 
-/// The local Ollama by default. `CHATSHELL_LIVE_PROVIDER` (`anthropic`,
-/// `openai`, `custom_openai`, `openrouter`) with `CHATSHELL_LIVE_BASE_URL`,
-/// `CHATSHELL_LIVE_API_KEY` and `CHATSHELL_LIVE_API_STYLE` points the suite
-/// at another provider.
+/// The local Ollama by default. `CHATSHELL_LIVE_PROVIDER` (any provider
+/// type, such as `anthropic`, `openai`, `custom_openai`, `deepseek`) with
+/// `CHATSHELL_LIVE_BASE_URL`, `CHATSHELL_LIVE_API_KEY` and
+/// `CHATSHELL_LIVE_API_STYLE` points the suite at another provider.
 fn provider() -> ProviderConfig {
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-    let kind = match env("CHATSHELL_LIVE_PROVIDER").as_deref() {
-        None | Some("ollama") => ProviderKind::Ollama,
-        Some("anthropic") => ProviderKind::Anthropic,
-        Some("openai") => ProviderKind::OpenAi,
-        Some("custom_openai") => ProviderKind::CustomOpenAi,
-        Some("openrouter") => ProviderKind::OpenRouter,
-        Some(other) => panic!("unknown CHATSHELL_LIVE_PROVIDER {other}"),
-    };
-    let ollama = matches!(kind, ProviderKind::Ollama);
+    let provider_type = env("CHATSHELL_LIVE_PROVIDER").unwrap_or_else(|| "ollama".into());
+    assert!(
+        chatshell_agent_core::provider_catalog::resolve(&provider_type).is_some(),
+        "unknown CHATSHELL_LIVE_PROVIDER {provider_type}"
+    );
+    let ollama = provider_type == "ollama";
     ProviderConfig {
-        kind,
+        provider_type,
         api_key: env("CHATSHELL_LIVE_API_KEY"),
         base_url: env("CHATSHELL_LIVE_BASE_URL").or_else(|| ollama.then(|| OLLAMA.into())),
         api_style: env("CHATSHELL_LIVE_API_STYLE"),

@@ -7,9 +7,7 @@ use chatshell_agent_core::conversation::TurnEvent;
 use chatshell_agent_core::conversation::request::{
     RequestEvent, RequestObserver, TurnRequest, run_request,
 };
-use chatshell_agent_core::types::{
-    ChatMessage, MessageRole, ProviderConfig, ProviderKind, SamplingParameters,
-};
+use chatshell_agent_core::types::{ChatMessage, MessageRole, ProviderConfig, SamplingParameters};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
@@ -43,7 +41,7 @@ async fn streams_against_raw_sse_server() {
 
     let request = TurnRequest {
         provider: ProviderConfig {
-            kind: ProviderKind::CustomOpenAi,
+            provider_type: "custom_openai".into(),
             api_key: Some("k".into()),
             base_url: Some(format!("http://127.0.0.1:{port}/v1")),
             api_style: Some("chat_completions".into()),

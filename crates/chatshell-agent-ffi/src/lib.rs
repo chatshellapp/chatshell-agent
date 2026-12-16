@@ -38,18 +38,12 @@ use tokio_util::sync::CancellationToken;
 pub(crate) static RUNTIME: Lazy<Runtime> =
     Lazy::new(|| Runtime::new().expect("ChatShell agent runtime must initialize"));
 
-#[derive(Debug, Clone, Copy, uniffi::Enum)]
-pub enum ProviderKind {
-    OpenAi,
-    Anthropic,
-    OpenRouter,
-    Ollama,
-    CustomOpenAi,
-}
-
+/// A provider to send requests to. The core resolves everything else
+/// about it from the shared provider table.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ProviderConfig {
-    pub kind: ProviderKind,
+    /// The stored provider type (`providers.provider_type`).
+    pub provider_type: String,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub api_style: Option<String>,
@@ -110,6 +104,8 @@ pub struct ClientToolDefinition {
 pub enum AgentError {
     #[error("API key is required: {message}")]
     MissingApiKey { message: String },
+    #[error("Sign in to {provider} in Settings before using it")]
+    SignInRequired { provider: String },
     #[error("No user message was provided")]
     MissingUserMessage,
     #[error("Invalid provider configuration: {message}")]
@@ -128,6 +124,9 @@ pub struct BuiltinProvider {
     pub name: String,
     pub default_base_url: String,
     pub requires_api_key: bool,
+    /// Used by signing in (ChatGPT, GitHub Copilot) instead of a key.
+    pub requires_sign_in: bool,
+    pub supports_model_fetch: bool,
 }
 
 /// Output of thinking-content parsing. Mirrors
@@ -236,30 +235,24 @@ pub struct SearchResult {
     pub snippet: String,
 }
 
-/// Client-construction family a provider routes to. Mirrors
-/// `chatshell_agent_core::provider_catalog::Wire`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
-pub enum Wire {
-    Responses,
-    OpenAiCompat,
-    Anthropic,
-    OpenRouter,
-    Ollama,
-    Azure,
-    Gemini,
-    RigNative,
-}
-
-/// Routing data for one provider type. Mirrors
-/// `chatshell_agent_core::provider_catalog::ProviderRoute`.
+/// What the apps need to know about one provider type. Mirrors
+/// `chatshell_agent_core::provider_catalog::ProviderRoute`; how requests are
+/// built stays in the core.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ProviderRoute {
-    pub wire: Wire,
-    pub kind: Option<ProviderKind>,
-    pub default_base_url: Option<String>,
+    pub id: String,
+    pub name: String,
+    /// Empty when the user must supply one.
+    pub default_base_url: String,
     pub key_required: bool,
-    pub key_display: Option<String>,
-    pub local_no_key: bool,
+    /// A local server that works without a key.
+    pub key_optional: bool,
+    /// Used by signing in instead of with a key.
+    pub sign_in: bool,
+    pub base_url_required: bool,
+    pub supports_model_fetch: bool,
+    /// `responses` / `chat_completions` for rows whose user picks the
+    /// OpenAI API surface, `None` otherwise.
     pub default_api_style: Option<String>,
 }
 

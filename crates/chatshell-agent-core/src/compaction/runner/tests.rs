@@ -273,7 +273,7 @@ async fn a_failed_summary_call_is_an_error_and_records_nothing() {
     let (db, _dir, conversation) = conversation(8, 3_000).await;
     let summarize = model_summarizer(
         crate::types::ProviderConfig {
-            kind: crate::types::ProviderKind::OpenRouter,
+            provider_type: "openrouter".into(),
             api_key: None,
             base_url: None,
             api_style: None,

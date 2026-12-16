@@ -153,7 +153,8 @@ pub async fn run_request_gated(
             progress: Some(hook),
             gate,
         },
-    )?
+    )
+    .await?
     .agent;
     run_with_agent(
         agent,
@@ -309,7 +310,7 @@ mod tests {
     async fn run_request_reports_configuration_errors() {
         let request = TurnRequest {
             provider: ProviderConfig {
-                kind: crate::types::ProviderKind::Anthropic,
+                provider_type: "anthropic".into(),
                 api_key: None,
                 base_url: None,
                 api_style: None,

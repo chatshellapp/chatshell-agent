@@ -267,7 +267,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::types::{ChatMessage, MessageRole, ProviderConfig, ProviderKind};
+    use crate::types::{ChatMessage, MessageRole, ProviderConfig};
 
     #[test]
     fn panic_payloads_become_readable_messages() {
@@ -289,7 +289,7 @@ mod tests {
         let handle = session.start_turn(
             TurnRequest {
                 provider: ProviderConfig {
-                    kind: ProviderKind::OpenRouter,
+                    provider_type: "openrouter".into(),
                     api_key: None,
                     base_url: None,
                     api_style: None,
@@ -365,7 +365,7 @@ mod tests {
         session.start_recorded_turn(
             TurnRequest {
                 provider: ProviderConfig {
-                    kind: ProviderKind::OpenRouter,
+                    provider_type: "openrouter".into(),
                     api_key: None,
                     base_url: None,
                     api_style: None,

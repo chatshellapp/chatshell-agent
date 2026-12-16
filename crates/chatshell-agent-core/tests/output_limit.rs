@@ -9,8 +9,7 @@ use chatshell_agent_core::conversation::platform::{
 };
 use chatshell_agent_core::conversation::request::{RequestObserver, TurnRequest, run_request};
 use chatshell_agent_core::types::{
-    ChatMessage, ClientToolDefinition, MessageRole, ProviderConfig, ProviderKind,
-    SamplingParameters,
+    ChatMessage, ClientToolDefinition, MessageRole, ProviderConfig, SamplingParameters,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -66,7 +65,7 @@ async fn completed_flag(finish_reason: &'static str, with_tools: bool) -> bool {
     };
     let request = TurnRequest {
         provider: ProviderConfig {
-            kind: ProviderKind::CustomOpenAi,
+            provider_type: "custom_openai".into(),
             api_key: Some("k".into()),
             base_url: Some(format!("http://127.0.0.1:{port}/v1")),
             api_style: Some("chat_completions".into()),

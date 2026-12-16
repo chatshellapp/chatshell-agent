@@ -20,7 +20,6 @@ pub mod mcp;
 pub mod mxc_launch;
 pub mod net_policy;
 pub mod office;
-pub mod openai_compat;
 pub mod openui;
 pub mod path_policy;
 pub mod pdf_images;
@@ -29,7 +28,10 @@ pub mod permission;
 pub mod permission_store;
 pub mod powershell_security;
 pub mod process_api;
+pub mod provider_auth;
 pub mod provider_catalog;
+pub mod provider_model;
+pub mod provider_models;
 pub mod provider_registry;
 pub mod sandbox;
 pub mod shell_dialect;
@@ -54,11 +56,11 @@ pub mod visual_output;
 pub mod web_fetch;
 pub mod web_search;
 
-pub use agent::{
-    create_anthropic_completion_model, create_http_client, generation_options, http_transport,
-};
+pub use agent::{create_http_client, generation_options, http_transport};
 pub use history::{HistoryRole, HistoryRow, ToolCallRow, pair_history};
 pub use mcp::{McpConnection, McpHttpConfig, McpToolInfo, McpToolResult};
+pub use provider_model::{ProviderModel, completion_model};
+pub use provider_models::{RemoteModel, format_model_display_name, list_models};
 pub use provider_registry::{
     BuiltinProvider, builtin_providers, custom_provider, is_builtin_provider_type,
     is_supported_fetch_provider, requires_api_key_for_model_fetch,
@@ -68,7 +70,7 @@ pub use tokenizer::{tokenize_for_search, tokenize_query};
 pub use tool_definitions::{builtin_tool_definitions, web_fetch_definition, web_search_definition};
 pub use types::{
     AgentError, AgentRequest, ChatMessage, ChatMessageImage, ChatToolCall, ClientToolDefinition,
-    MessageRole, ProviderConfig, ProviderKind, SamplingParameters,
+    MessageRole, ProviderConfig, SamplingParameters,
 };
 pub use web_fetch::FetchedResource;
 pub use web_search::SearchResult;

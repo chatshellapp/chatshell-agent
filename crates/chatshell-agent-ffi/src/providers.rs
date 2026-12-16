@@ -50,12 +50,178 @@ pub fn parse_thinking_content(text: String) -> ParsedContent {
     core::parse_thinking_content(&text).into()
 }
 
-/// Resolve routing data for a provider type (wire family, kind, default
-/// URL, key rules, string-content quirk, default api_style). `None` for
-/// unknown provider types.
+/// What the apps need to know about a provider type (name, default URL,
+/// credential, API style). `None` for unknown provider types.
 #[uniffi::export]
 pub fn resolve_provider_route(provider_type: String) -> Option<ProviderRoute> {
     core::provider_catalog::resolve(&provider_type).map(Into::into)
+}
+
+/// One model a provider offers. Mirrors `chatshell_agent_core::RemoteModel`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RemoteModel {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub context_length: Option<u32>,
+    /// USD per prompt token, where the provider publishes it.
+    pub prompt_price: Option<f64>,
+    /// USD per completion token, where the provider publishes it.
+    pub completion_price: Option<f64>,
+}
+
+impl From<core::RemoteModel> for RemoteModel {
+    fn from(value: core::RemoteModel) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            description: value.description,
+            context_length: value.context_length,
+            prompt_price: value.prompt_price,
+            completion_price: value.completion_price,
+        }
+    }
+}
+
+/// Run `future` on the shared runtime (reqwest and rig need tokio).
+async fn on_runtime<T: Send + 'static>(
+    future: impl std::future::Future<Output = Result<T, core::AgentError>> + Send + 'static,
+) -> Result<T, AgentError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    RUNTIME.spawn(async move {
+        let _ = tx.send(future.await);
+    });
+    rx.await
+        .unwrap_or(Err(core::AgentError::Cancelled))
+        .map_err(Into::into)
+}
+
+/// Fetch the chat models `provider` offers.
+#[uniffi::export]
+pub async fn list_provider_models(
+    provider: ProviderConfig,
+) -> Result<Vec<RemoteModel>, AgentError> {
+    let provider: core::ProviderConfig = provider.into();
+    let models = on_runtime(async move { core::list_models(&provider).await }).await?;
+    Ok(models.into_iter().map(Into::into).collect())
+}
+
+/// A display name for a model id (`gpt-4o-mini` -> `GPT 4o Mini`).
+#[uniffi::export]
+pub fn format_model_display_name(model_id: String) -> String {
+    core::format_model_display_name(&model_id)
+}
+
+/// Device-local secure storage for provider sign-ins (the keychain, the
+/// Android Keystore). Registered once with [`set_credential_vault`].
+#[uniffi::export(with_foreign)]
+pub trait CredentialVault: Send + Sync {
+    fn load(&self, key: String) -> Option<String>;
+    fn save(&self, key: String, value: String) -> bool;
+    fn delete(&self, key: String) -> bool;
+}
+
+struct ForeignVault(Arc<dyn CredentialVault>);
+
+impl core::provider_auth::CredentialVault for ForeignVault {
+    fn load(&self, key: &str) -> Result<Option<String>, String> {
+        Ok(self.0.load(key.to_string()))
+    }
+    fn save(&self, key: &str, value: &str) -> Result<(), String> {
+        self.0
+            .save(key.to_string(), value.to_string())
+            .then_some(())
+            .ok_or_else(|| "the sign-in could not be saved to secure storage".to_string())
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.0
+            .delete(key.to_string())
+            .then_some(())
+            .ok_or_else(|| "the sign-in could not be removed from secure storage".to_string())
+    }
+}
+
+/// Register the host's secure storage for provider sign-ins. Call once at
+/// startup, before using ChatGPT or GitHub Copilot.
+#[uniffi::export]
+pub fn set_credential_vault(vault: Arc<dyn CredentialVault>) {
+    core::provider_auth::set_credential_vault(Arc::new(ForeignVault(vault)));
+}
+
+/// What the user must do to finish a sign-in: open `url`, and for the
+/// device-code flow enter `user_code` there.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SignInPrompt {
+    pub url: String,
+    pub user_code: Option<String>,
+}
+
+/// Told what the user must do while a sign-in waits.
+#[uniffi::export(with_foreign)]
+pub trait SignInListener: Send + Sync {
+    fn on_prompt(&self, prompt: SignInPrompt);
+}
+
+/// A sign-in in progress. Cancel it to stop waiting.
+#[derive(uniffi::Object)]
+pub struct SignInHandle {
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+#[uniffi::export]
+impl SignInHandle {
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Sign in to `provider_type` (`chatgpt` or `copilot`) with a device code
+/// the user enters on a page. Resolves when the sign-in is stored; cancel
+/// through `handle`.
+#[uniffi::export]
+pub async fn sign_in_provider(
+    provider_type: String,
+    listener: Arc<dyn SignInListener>,
+    handle: Arc<SignInHandle>,
+) -> Result<(), AgentError> {
+    let cancel = handle.cancel.clone();
+    on_runtime(async move {
+        let sign_in = core::provider_auth::sign_in(
+            &provider_type,
+            core::provider_auth::SignInMethod::DeviceCode,
+            move |prompt| {
+                listener.on_prompt(SignInPrompt {
+                    url: prompt.url,
+                    user_code: prompt.user_code,
+                });
+            },
+        );
+        tokio::select! {
+            result = sign_in => result,
+            () = cancel.cancelled() => Err(core::AgentError::Cancelled),
+        }
+    })
+    .await
+}
+
+/// A fresh handle for [`sign_in_provider`].
+#[uniffi::export]
+pub fn new_sign_in_handle() -> Arc<SignInHandle> {
+    Arc::new(SignInHandle {
+        cancel: tokio_util::sync::CancellationToken::new(),
+    })
+}
+
+/// Sign out of `provider_type`, deleting its stored sign-in.
+#[uniffi::export]
+pub async fn sign_out_provider(provider_type: String) -> Result<(), AgentError> {
+    on_runtime(async move { core::provider_auth::sign_out(&provider_type).await }).await
+}
+
+/// Whether a sign-in to `provider_type` is stored on this device.
+#[uniffi::export]
+pub fn is_provider_signed_in(provider_type: String) -> bool {
+    core::provider_auth::is_signed_in(&provider_type).unwrap_or(false)
 }
 
 /// Role of a flattened history row. Mirrors `core::history::HistoryRole`.

@@ -13,7 +13,7 @@ use chatshell_agent_core::conversation::platform::{
 };
 use chatshell_agent_core::conversation::request::{RequestObserver, TurnRequest, run_request};
 use chatshell_agent_core::types::{
-    ChatMessage, ChatToolCall, ClientToolDefinition, MessageRole, ProviderConfig, ProviderKind,
+    ChatMessage, ChatToolCall, ClientToolDefinition, MessageRole, ProviderConfig,
     SamplingParameters,
 };
 use serde_json::Value;
@@ -109,7 +109,7 @@ async fn wire_messages(messages: Vec<ChatMessage>) -> Vec<Value> {
     let (port, body) = serve_capture();
     let request = TurnRequest {
         provider: ProviderConfig {
-            kind: ProviderKind::OpenAi,
+            provider_type: "openai".into(),
             api_key: Some("k".into()),
             base_url: Some(format!("http://127.0.0.1:{port}/v1")),
             api_style: Some("chat_completions".into()),

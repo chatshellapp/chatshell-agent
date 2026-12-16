@@ -5,34 +5,8 @@ use rig::message::{
     AssistantContent, AssistantMessage, CallId, DocumentSourceKind, Image, ImageDetail,
     ImageMediaType, ToolName, UserContent,
 };
-use rig::operation::Completion;
-use rig::providers::anthropic::{AnthropicConfig, Messages};
-use rig::providers::ollama::OllamaConfig;
-use rig::providers::openai::OpenAIConfig;
-use rig::providers::openai::wire::OPENROUTER;
-use rig::{DynModel, Model};
 
-use crate::types::{
-    AgentError, AgentRequest, ChatMessage, MessageRole, ProviderKind, SamplingParameters,
-};
-
-/// Create an Anthropic completion model with prompt caching enabled.
-///
-/// The single construction site shared by core's turn requests and
-/// desktop's `create_anthropic_agent`: same HTTP client (attribution +
-/// explicit Content-Type headers), same default base URL from the provider
-/// catalog, same `with_prompt_caching()` wiring.
-pub fn create_anthropic_completion_model(
-    api_key: &str,
-    base_url: Option<&str>,
-    model_id: &str,
-) -> Result<Model<Messages, DynHttpClient>, AgentError> {
-    let wire = AnthropicConfig::new(api_key.to_string())
-        .with_base_url(base_url.unwrap_or(kind_default_url(ProviderKind::Anthropic)))
-        .completion(model_id)
-        .with_prompt_caching();
-    Ok(Model::new(wire, http_transport()))
-}
+use crate::types::{AgentError, AgentRequest, ChatMessage, MessageRole, SamplingParameters};
 
 /// The sampling parameters of an Anthropic request: the caller's, plus a
 /// model-sized `max_tokens` (required by the API) and a readable-thinking
@@ -79,96 +53,24 @@ pub(crate) struct AgentExtras {
     pub gate: Option<std::sync::Arc<crate::gate::PermissionGate>>,
 }
 
-/// The completion model a request names, erased, and whether its wire
-/// needs tool-result images moved into user content.
-pub fn completion_model(
-    request: &AgentRequest,
-) -> Result<(DynModel<Completion>, bool), AgentError> {
-    let model = request.model.as_str();
-    match request.provider.kind {
-        ProviderKind::OpenAi | ProviderKind::CustomOpenAi => {
-            let key = required_key(request, "OpenAI-compatible")?;
-            let base_url = request
-                .provider
-                .base_url
-                .as_deref()
-                .unwrap_or(kind_default_url(ProviderKind::OpenAi));
-            if request.provider.api_style.as_deref() == Some("chat_completions") {
-                // Chat Completions API - for OpenAI-compatible providers that
-                // do not implement the Responses API (e.g. MiniMax, DeepSeek).
-                let model = crate::openai_compat::completion_model(base_url, key, model);
-                Ok((model.into(), true))
-            } else {
-                // Responses API - default for OpenAI and custom_openai,
-                // matching desktop's `create_openai_agent`.
-                let client = OpenAIConfig::new(key.to_string())
-                    .with_base_url(base_url)
-                    .connect(http_transport());
-                Ok((client.responses(model).into(), false))
-            }
-        }
-        ProviderKind::Anthropic => {
-            let key = required_key(request, "Anthropic")?;
-            let model = create_anthropic_completion_model(
-                key,
-                request.provider.base_url.as_deref(),
-                model,
-            )?;
-            Ok((model.into(), false))
-        }
-        ProviderKind::OpenRouter => {
-            let key = required_key(request, "OpenRouter")?;
-            let base_url = request
-                .provider
-                .base_url
-                .as_deref()
-                .unwrap_or(kind_default_url(ProviderKind::OpenRouter));
-            let config =
-                OpenAIConfig::with_key(&OPENROUTER, key.to_string()).with_base_url(base_url);
-            // Tool results must be text on this wire; images move out.
-            Ok((
-                Model::new(config.chat(model), http_transport()).into(),
-                true,
-            ))
-        }
-        ProviderKind::Ollama => {
-            let base_url = request
-                .provider
-                .base_url
-                .as_deref()
-                .unwrap_or(kind_default_url(ProviderKind::Ollama));
-            let config = OllamaConfig::new().with_base_url(base_url);
-            let wire = rig::providers::ollama::Chat::new(config, model);
-            // Tool results must be text on this wire; images move out.
-            Ok((Model::new(wire, http_transport()).into(), true))
-        }
-    }
-}
-
-pub(crate) fn create_agent(
+pub(crate) async fn create_agent(
     request: &AgentRequest,
     system_prompt: Option<&str>,
     extras: AgentExtras,
 ) -> Result<ProviderAgent, AgentError> {
-    let (model, move_images) = completion_model(request)?;
-    let parameters = match request.provider.kind {
-        ProviderKind::Anthropic => {
-            anthropic_sampling_parameters(&request.model, &request.parameters)?
-        }
-        _ => request.parameters.clone(),
-    };
-    let mut builder = AgentBuilder::new(model);
-    if move_images {
+    let provider =
+        crate::provider_model::completion_model(&request.provider, &request.model).await?;
+    let parameters = provider.parameters(
+        &request.model,
+        &request.parameters,
+        !extras.tools.is_empty(),
+    )?;
+    let mut builder = AgentBuilder::new(provider.model);
+    if provider.move_tool_images {
         builder = builder.add_hook(crate::tool_images::ToolResultImagesAsUserContent);
     }
     let agent = build_agent(builder, system_prompt, &parameters, extras)?;
     Ok(ProviderAgent { agent })
-}
-
-/// Default base URL for a named provider kind, sourced from the shared
-/// provider catalog (single home for URL knowledge).
-fn kind_default_url(kind: ProviderKind) -> &'static str {
-    crate::provider_catalog::default_base_url_for_kind(kind).expect("named kind has default url")
 }
 
 /// Create the shared HTTP client for provider requests.
@@ -203,18 +105,6 @@ pub fn create_http_client() -> reqwest::Client {
 /// client below.
 pub fn http_transport() -> DynHttpClient {
     DynHttpClient::new(ReqwestClient::from(create_http_client()))
-}
-
-fn required_key<'a>(
-    request: &'a AgentRequest,
-    provider_name: &'static str,
-) -> Result<&'a str, AgentError> {
-    request
-        .provider
-        .api_key
-        .as_deref()
-        .filter(|key| !key.is_empty())
-        .ok_or(AgentError::MissingApiKey(provider_name))
 }
 
 /// The typed generation options for a request whose raw provider
@@ -489,57 +379,47 @@ mod tests {
         assert_eq!(system.as_deref(), Some("Be concise"));
     }
 
-    #[test]
-    fn rejects_missing_api_key() {
-        let request = AgentRequest {
-            provider: ProviderConfig {
-                kind: ProviderKind::OpenAi,
-                api_key: None,
-                base_url: None,
-                api_style: None,
-            },
-            model: "test".into(),
+    fn request(provider: ProviderConfig, model: &str) -> AgentRequest {
+        AgentRequest {
+            provider,
+            model: model.into(),
             messages: vec![],
             parameters: SamplingParameters::default(),
-        };
-        assert_eq!(
-            required_key(&request, "OpenAI-compatible"),
-            Err(AgentError::MissingApiKey("OpenAI-compatible"))
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_api_key() {
+        let error = create_agent(
+            &request(ProviderConfig::new("openai", None), "gpt-4o"),
+            None,
+            AgentExtras::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error, AgentError::MissingApiKey("OpenAI"));
+    }
+
+    #[tokio::test]
+    async fn builds_every_api_style_offline() {
+        let mut provider = ProviderConfig::new("custom_openai", Some("sk-test".into()));
+        provider.base_url = Some("https://api.deepseek.com".into());
+        assert!(
+            create_agent(
+                &request(provider.clone(), "m"),
+                None,
+                AgentExtras::default()
+            )
+            .await
+            .is_ok()
         );
-    }
-
-    #[tokio::test]
-    async fn routes_openai_to_responses_by_default() {
-        let request = AgentRequest {
-            provider: ProviderConfig {
-                kind: ProviderKind::OpenAi,
-                api_key: Some("sk-test".into()),
-                base_url: None,
-                api_style: None,
-            },
-            model: "gpt-4o".into(),
-            messages: vec![],
-            parameters: SamplingParameters::default(),
-        };
-        // The Responses route builds without a network call.
-        assert!(create_agent(&request, None, AgentExtras::default()).is_ok());
-    }
-
-    #[tokio::test]
-    async fn routes_chat_completions_style_to_compat_model() {
-        let request = AgentRequest {
-            provider: ProviderConfig {
-                kind: ProviderKind::CustomOpenAi,
-                api_key: Some("sk-test".into()),
-                base_url: Some("https://api.deepseek.com".into()),
-                api_style: Some("chat_completions".into()),
-            },
-            model: "deepseek-chat".into(),
-            messages: vec![],
-            parameters: SamplingParameters::default(),
-        };
-        // The Chat Completions route builds the compat model.
-        assert!(create_agent(&request, None, AgentExtras::default()).is_ok());
+        provider.api_style = Some("chat_completions".into());
+        assert!(
+            create_agent(&request(provider, "m"), None, AgentExtras::default())
+                .await
+                .is_ok()
+        );
     }
 
     #[test]

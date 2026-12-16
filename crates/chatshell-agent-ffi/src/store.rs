@@ -2837,7 +2837,7 @@ mod tests {
         let summarizer = || SummarizerModel {
             // Unreachable: the checks below never call it.
             provider: crate::ProviderConfig {
-                kind: crate::ProviderKind::CustomOpenAi,
+                provider_type: "custom_openai".into(),
                 api_key: Some("k".into()),
                 base_url: Some("http://127.0.0.1:9/v1".into()),
                 api_style: Some("chat_completions".into()),

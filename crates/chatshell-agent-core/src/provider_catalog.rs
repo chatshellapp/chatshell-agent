@@ -1,331 +1,457 @@
-//! Provider routing tables shared across desktop and iOS.
+//! The provider table shared by every platform.
 //!
-//! This module is the single source of truth for provider-type-derived routing
-//! data. [`resolve`] answers "how do I talk to this provider" with a
-//! [`ProviderRoute`] covering every provider type both clients know:
+//! One row per provider type stored in `providers.provider_type`. A row
+//! says how the provider is shown (name, default endpoint, credential), how
+//! its completion model is built ([`Backend`]) and how its models are
+//! listed ([`ModelListing`]). Desktop, iOS and Android read it through
+//! [`resolve`], [`crate::provider_registry`] and the FFI exports; nothing
+//! about a provider lives anywhere else.
 //!
-//! - which constructor family ([`Wire`]) builds the client,
-//! - which core [`ProviderKind`] the provider maps to,
-//! - the default base URL (where one exists),
-//! - whether an API key is required and its display name for errors,
-//! - the default OpenAI API surface (`responses` vs `chat_completions`).
-//!
-//! Desktop consumes this table from `llm/agent_builder.rs` to dispatch
-//! construction; iOS consumes it through the `resolve_provider_route` FFI
-//! lookup exported by `chatshell-agent-ffi`.
-//!
-//! The legacy helper [`default_base_url`] remains as a thin query over the table.
+//! Every provider rig ships a client or dialect for is built from rig's own
+//! code. Only endpoints rig has no dialect for go through
+//! [`Backend::Compatible`], a plain OpenAI Chat Completions gateway.
 
-use crate::types::ProviderKind;
+use rig::providers::anthropic::wire as anthropic_wire;
+use rig::providers::openai::wire::{self as openai_wire, Dialect};
 
-/// Which client-construction family a provider routes to.
+/// How a provider authenticates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Wire {
-    /// rig native OpenAI client - Responses API.
-    Responses,
-    /// `openai_compat::CompletionModel` - Chat Completions API.
-    OpenAiCompat,
-    /// rig native Anthropic Messages client.
-    Anthropic,
-    /// rig native OpenRouter client.
-    OpenRouter,
-    /// rig native Ollama client (no API key).
-    Ollama,
-    /// Azure OpenAI (endpoint + deployment auth). Constructor is desktop-side.
-    Azure,
-    /// Google Gemini native API. Constructor is desktop-side.
-    Gemini,
-    /// rig native per-provider clients (cohere/deepseek/groq/...).
-    /// Constructors are desktop-side; URLs stay in the rig provider crates.
-    RigNative,
+pub enum Credential {
+    /// An API key the user enters.
+    ApiKey,
+    /// An API key a local server may do without.
+    OptionalKey,
+    /// An OAuth sign-in kept by [`crate::provider_auth`].
+    SignIn,
 }
 
-/// Routing data for one provider type.
+/// How a provider's completion model is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// An OpenAI-shaped API rig has a dialect for. The dialect's own
+    /// completion route (Responses or Chat Completions) is used unless the
+    /// row lets the user choose ([`ProviderRoute::default_api_style`]).
+    OpenAi(&'static Dialect),
+    /// An OpenAI Chat Completions endpoint rig has no dialect for.
+    Compatible,
+    /// Anthropic's Messages API, or a Messages-format gateway.
+    Anthropic(&'static anthropic_wire::Dialect),
+    /// Google Gemini's native API.
+    Gemini,
+    /// Ollama's native chat API.
+    Ollama,
+    /// Cohere's native chat API.
+    Cohere,
+    /// Azure OpenAI (deployment in the URL, `api-version` query).
+    Azure,
+    /// A ChatGPT subscription, signed in with OAuth.
+    ChatGpt,
+    /// GitHub Copilot, signed in with OAuth.
+    Copilot,
+}
+
+/// How a provider's model list is fetched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelListing {
+    /// The backend's own model listing through rig.
+    Rig,
+    /// OpenRouter's `/models`, which also carries prices and context sizes.
+    OpenRouter,
+    /// The provider offers no listing; models are entered by hand.
+    None,
+}
+
+/// Everything known about one provider type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderRoute {
-    /// Constructor family this provider belongs to.
-    pub wire: Wire,
-    /// The core [`ProviderKind`] this provider maps onto. `Some` only when
-    /// core itself can construct the client (`Responses` / `OpenAiCompat` /
-    /// `Anthropic` / `OpenRouter` / `Ollama` wires). Desktop-only wires
-    /// (`Azure` / `Gemini` / `RigNative`) carry `None`: core cannot route
-    /// them, so clients construct locally or apply their own fallback.
-    pub kind: Option<ProviderKind>,
-    /// Default API endpoint. `None` when the caller must supply one
-    /// (custom providers) or when the default lives in the rig provider
-    /// crate constant (named `RigNative` / `OpenAiCompat` providers).
-    pub default_base_url: Option<&'static str>,
-    /// Whether an API key is required.
-    pub key_required: bool,
-    /// Display name for the "X API key required" error. `None` falls back
-    /// to the raw provider type string.
-    pub key_display: Option<&'static str>,
-    /// Local endpoints accept a missing key (placeholder `no-key`).
-    pub local_no_key: bool,
-    /// Default OpenAI API surface. `Some("responses")` or
-    /// `Some("chat_completions")` for OpenAI-wire providers, `None` otherwise.
+    /// Stable identifier stored in `providers.provider_type`.
+    pub id: &'static str,
+    /// Name shown in the UI.
+    pub name: &'static str,
+    /// Default API endpoint. Empty when the user must supply one.
+    pub default_base_url: &'static str,
+    /// How the provider authenticates.
+    pub credential: Credential,
+    /// How its completion model is built.
+    pub backend: Backend,
+    /// How its models are listed.
+    pub listing: ModelListing,
+    /// `Some("responses")` / `Some("chat_completions")` for rows whose
+    /// OpenAI API surface the user picks; `None` when the backend decides.
     pub default_api_style: Option<&'static str>,
+    /// Shown in the built-in provider picker. Custom endpoints are created
+    /// through the "custom" sentinel instead.
+    pub builtin: bool,
 }
 
-const fn route(wire: Wire) -> ProviderRoute {
-    ProviderRoute {
-        wire,
-        kind: None,
-        default_base_url: None,
-        key_required: true,
-        key_display: None,
-        local_no_key: false,
-        default_api_style: None,
+impl ProviderRoute {
+    /// Whether a request needs an API key.
+    pub fn key_required(&self) -> bool {
+        self.credential == Credential::ApiKey
+    }
+
+    /// Whether the provider is signed in to rather than given a key.
+    pub fn sign_in(&self) -> bool {
+        self.credential == Credential::SignIn
+    }
+
+    /// Whether the user must supply the base URL.
+    pub fn base_url_required(&self) -> bool {
+        self.default_base_url.is_empty() && !self.sign_in()
+    }
+
+    /// Whether the model list can be fetched.
+    pub fn supports_model_listing(&self) -> bool {
+        self.listing != ModelListing::None
     }
 }
 
-/// Named-provider rows. Default URLs here were relocated from the literals
-/// previously hardcoded in `agent.rs::create_agent`; `RigNative` and named
-/// `OpenAiCompat` providers keep their URLs in the rig provider crates and
-/// therefore carry `None`.
-const NAMED_ROUTES: &[(&str, ProviderRoute)] = &[
-    (
-        "openai",
-        ProviderRoute {
-            kind: Some(ProviderKind::OpenAi),
-            default_base_url: Some("https://api.openai.com/v1"),
-            key_display: Some("OpenAI"),
-            default_api_style: Some("responses"),
-            ..route(Wire::Responses)
-        },
-    ),
-    (
-        "custom_openai",
-        ProviderRoute {
-            kind: Some(ProviderKind::CustomOpenAi),
-            key_display: Some("Custom OpenAI-compatible"),
-            default_api_style: Some("responses"),
-            ..route(Wire::Responses)
-        },
-    ),
-    (
-        "anthropic",
-        ProviderRoute {
-            kind: Some(ProviderKind::Anthropic),
-            default_base_url: Some("https://api.anthropic.com/v1"),
-            key_display: Some("Anthropic"),
-            ..route(Wire::Anthropic)
-        },
-    ),
-    (
-        "custom_anthropic",
-        ProviderRoute {
-            kind: Some(ProviderKind::Anthropic),
-            key_display: Some("Custom Anthropic-compatible"),
-            ..route(Wire::Anthropic)
-        },
-    ),
-    (
-        "openrouter",
-        ProviderRoute {
-            kind: Some(ProviderKind::OpenRouter),
-            default_base_url: Some("https://openrouter.ai/api/v1"),
-            key_display: Some("OpenRouter"),
-            ..route(Wire::OpenRouter)
-        },
-    ),
-    (
-        "ollama",
-        ProviderRoute {
-            kind: Some(ProviderKind::Ollama),
-            default_base_url: Some("http://127.0.0.1:11434"),
-            key_required: false,
-            ..route(Wire::Ollama)
-        },
-    ),
-    (
-        "azure",
-        ProviderRoute {
-            key_display: Some("Azure OpenAI"),
-            ..route(Wire::Azure)
-        },
-    ),
-    (
-        "gemini",
-        ProviderRoute {
-            key_display: Some("Google Gemini"),
-            ..route(Wire::Gemini)
-        },
-    ),
-    // openai_compat-family named providers (chat completions wire).
-    (
-        "galadriel",
-        ProviderRoute {
-            kind: Some(ProviderKind::CustomOpenAi),
-            key_display: Some("Galadriel"),
-            default_api_style: Some("chat_completions"),
-            ..route(Wire::OpenAiCompat)
-        },
-    ),
-    (
-        "minimax",
-        ProviderRoute {
-            kind: Some(ProviderKind::CustomOpenAi),
-            key_display: Some("MiniMax"),
-            default_api_style: Some("chat_completions"),
-            ..route(Wire::OpenAiCompat)
-        },
-    ),
-    (
-        "minimax_cn",
-        ProviderRoute {
-            kind: Some(ProviderKind::CustomOpenAi),
-            key_display: Some("MiniMax CN"),
-            default_api_style: Some("chat_completions"),
-            ..route(Wire::OpenAiCompat)
-        },
-    ),
-    // rig native per-provider clients.
-    (
-        "cohere",
-        ProviderRoute {
-            key_display: Some("Cohere"),
-            ..route(Wire::RigNative)
-        },
-    ),
-    (
-        "deepseek",
-        ProviderRoute {
-            key_display: Some("DeepSeek"),
-            ..route(Wire::RigNative)
-        },
-    ),
-    (
-        "groq",
-        ProviderRoute {
-            key_display: Some("Groq"),
-            ..route(Wire::RigNative)
-        },
-    ),
-    (
-        "hyperbolic",
-        ProviderRoute {
-            key_display: Some("Hyperbolic"),
-            ..route(Wire::RigNative)
-        },
-    ),
-    (
-        "mira",
-        ProviderRoute {
-            key_display: Some("Mira"),
-            ..route(Wire::RigNative)
-        },
-    ),
-    (
-        "mistral",
-        ProviderRoute {
-            key_display: Some("Mistral"),
-            ..route(Wire::RigNative)
-        },
-    ),
-    (
-        "moonshot",
-        ProviderRoute {
-            key_display: Some("Moonshot"),
-            ..route(Wire::RigNative)
-        },
-    ),
-    (
-        "perplexity",
-        ProviderRoute {
-            key_display: Some("Perplexity"),
-            ..route(Wire::RigNative)
-        },
-    ),
-    (
-        "together",
-        ProviderRoute {
-            key_display: Some("Together AI"),
-            ..route(Wire::RigNative)
-        },
-    ),
-    (
-        "xai",
-        ProviderRoute {
-            key_display: Some("xAI"),
-            ..route(Wire::RigNative)
-        },
-    ),
-];
+const fn row(
+    id: &'static str,
+    name: &'static str,
+    default_base_url: &'static str,
+    backend: Backend,
+) -> ProviderRoute {
+    ProviderRoute {
+        id,
+        name,
+        default_base_url,
+        credential: Credential::ApiKey,
+        backend,
+        listing: ModelListing::Rig,
+        default_api_style: None,
+        builtin: true,
+    }
+}
 
-/// Catch-all OpenAI-compatible providers routed through
-/// `openai_compat::CompletionModel`. Values are unchanged from the previous
-/// inline desktop table (`openai_compat_default_url`).
-const CATCH_ALL_ROUTES: &[(&str, &str)] = &[
+const fn compatible(id: &'static str, name: &'static str, url: &'static str) -> ProviderRoute {
+    row(id, name, url, Backend::Compatible)
+}
+
+const fn local(id: &'static str, name: &'static str, url: &'static str) -> ProviderRoute {
+    ProviderRoute {
+        credential: Credential::OptionalKey,
+        ..compatible(id, name, url)
+    }
+}
+
+/// Anthropic-format gateways (custom endpoints): the gateway contract -
+/// no strict tool schemas - under Anthropic's name, so the catalog still
+/// knows the Claude models a proxy forwards to.
+pub static ANTHROPIC_GATEWAY: anthropic_wire::Dialect = anthropic_wire::Dialect {
+    quirks: anthropic_wire::Quirks::gateway(),
+    ..anthropic_wire::ANTHROPIC
+};
+
+/// Every provider, in picker order.
+pub static PROVIDERS: &[ProviderRoute] = &[
+    ProviderRoute {
+        default_api_style: Some("responses"),
+        ..row(
+            "openai",
+            "OpenAI",
+            "https://api.openai.com/v1",
+            Backend::OpenAi(&openai_wire::OPENAI),
+        )
+    },
+    row(
+        "anthropic",
+        "Anthropic",
+        "https://api.anthropic.com",
+        Backend::Anthropic(&anthropic_wire::ANTHROPIC),
+    ),
+    row(
+        "gemini",
+        "Google Gemini",
+        "https://generativelanguage.googleapis.com",
+        Backend::Gemini,
+    ),
+    ProviderRoute {
+        listing: ModelListing::OpenRouter,
+        ..row(
+            "openrouter",
+            "OpenRouter",
+            "https://openrouter.ai/api/v1",
+            Backend::OpenAi(&openai_wire::OPENROUTER),
+        )
+    },
+    ProviderRoute {
+        credential: Credential::SignIn,
+        ..row(
+            "chatgpt",
+            "ChatGPT",
+            rig::providers::chatgpt::DIALECT.base_url,
+            Backend::ChatGpt,
+        )
+    },
+    ProviderRoute {
+        credential: Credential::SignIn,
+        ..row(
+            "copilot",
+            "GitHub Copilot",
+            rig::providers::copilot::wire::DIALECT.base_url,
+            Backend::Copilot,
+        )
+    },
+    ProviderRoute {
+        listing: ModelListing::None,
+        ..row("azure", "Azure OpenAI", "", Backend::Azure)
+    },
+    row(
+        "deepseek",
+        "DeepSeek",
+        "https://api.deepseek.com",
+        Backend::OpenAi(&openai_wire::DEEPSEEK),
+    ),
+    row(
+        "groq",
+        "Groq",
+        "https://api.groq.com/openai/v1",
+        Backend::OpenAi(&openai_wire::GROQ),
+    ),
+    row(
+        "mistral",
+        "Mistral",
+        "https://api.mistral.ai",
+        Backend::OpenAi(&openai_wire::MISTRAL),
+    ),
+    row(
+        "perplexity",
+        "Perplexity",
+        "https://api.perplexity.ai",
+        Backend::OpenAi(&openai_wire::PERPLEXITY),
+    ),
+    row(
+        "together",
+        "Together AI",
+        "https://api.together.xyz",
+        Backend::OpenAi(&openai_wire::TOGETHER),
+    ),
+    row(
+        "xai",
+        "xAI",
+        "https://api.x.ai",
+        Backend::OpenAi(&rig::providers::xai::DIALECT),
+    ),
+    row("cohere", "Cohere", "https://api.cohere.ai", Backend::Cohere),
+    row(
+        "moonshot",
+        "Moonshot",
+        "https://api.moonshot.cn/v1",
+        Backend::OpenAi(&openai_wire::MOONSHOT_CHINA),
+    ),
+    row(
+        "hyperbolic",
+        "Hyperbolic",
+        "https://api.hyperbolic.xyz",
+        Backend::OpenAi(&openai_wire::HYPERBOLIC),
+    ),
+    compatible(
+        "galadriel",
+        "Galadriel",
+        "https://api.galadriel.com/v1/verified",
+    ),
+    row(
+        "minimax",
+        "MiniMax",
+        "https://api.minimax.io/v1",
+        Backend::OpenAi(&openai_wire::MINIMAX),
+    ),
+    row(
+        "minimax_cn",
+        "MiniMax CN",
+        "https://api.minimaxi.com/v1",
+        Backend::OpenAi(&openai_wire::MINIMAX_CHINA),
+    ),
+    row(
+        "mira",
+        "Mira",
+        "https://api.mira.network",
+        Backend::OpenAi(&openai_wire::MIRA),
+    ),
+    row(
+        "venice",
+        "Venice",
+        "https://api.venice.ai/api/v1",
+        Backend::OpenAi(&openai_wire::VENICE),
+    ),
+    row(
+        "doubleword",
+        "Doubleword",
+        "https://api.doubleword.ai/v1",
+        Backend::OpenAi(&openai_wire::DOUBLEWORD),
+    ),
+    row(
+        "opencode",
+        "OpenCode Zen",
+        "https://opencode.ai/inference",
+        Backend::OpenAi(&openai_wire::OPENCODE),
+    ),
+    row(
+        "opencode_go",
+        "OpenCode Go",
+        "https://opencode.ai/inference/go",
+        Backend::OpenAi(&openai_wire::OPENCODE_GO),
+    ),
     // International
-    ("github_models", "https://models.inference.ai.azure.com"),
-    ("fireworks", "https://api.fireworks.ai/inference/v1"),
-    ("nvidia", "https://integrate.api.nvidia.com/v1"),
-    ("huggingface", "https://api-inference.huggingface.co/v1"),
-    ("cerebras", "https://api.cerebras.ai/v1"),
-    ("lmstudio", "http://localhost:1234/v1"),
-    ("gpustack", "http://localhost:80/v1"),
-    ("ovms", "http://localhost:8000/v1"),
+    compatible(
+        "github_models",
+        "GitHub Models",
+        "https://models.inference.ai.azure.com",
+    ),
+    compatible(
+        "fireworks",
+        "Fireworks AI",
+        "https://api.fireworks.ai/inference/v1",
+    ),
+    compatible(
+        "nvidia",
+        "NVIDIA NIM",
+        "https://integrate.api.nvidia.com/v1",
+    ),
+    row(
+        "huggingface",
+        "Hugging Face",
+        "https://router.huggingface.co",
+        Backend::OpenAi(&openai_wire::HUGGINGFACE),
+    ),
+    compatible("cerebras", "Cerebras", "https://api.cerebras.ai/v1"),
+    compatible("zenmux", "ZenMux", "https://zenmux.ai/api/v1"),
+    row(
+        "zai",
+        "Z.ai",
+        "https://api.z.ai/api/paas/v4",
+        Backend::OpenAi(&openai_wire::ZAI),
+    ),
+    row(
+        "zai_coding",
+        "Z.ai Coding Plan",
+        "https://api.z.ai/api/coding/paas/v4",
+        Backend::OpenAi(&openai_wire::ZAI_CODING),
+    ),
     // Chinese AI
-    ("zhipu", "https://open.bigmodel.cn/api/paas/v4"),
-    ("yi", "https://api.lingyiwanwu.com/v1"),
-    ("baichuan", "https://api.baichuan-ai.com/v1"),
-    (
+    row(
+        "zhipu",
+        "Zhipu AI",
+        "https://open.bigmodel.cn/api/paas/v4",
+        Backend::OpenAi(&openai_wire::ZAI),
+    ),
+    compatible("yi", "01.AI", "https://api.lingyiwanwu.com/v1"),
+    compatible("baichuan", "Baichuan", "https://api.baichuan-ai.com/v1"),
+    compatible(
         "dashscope",
+        "Alibaba Cloud Bailian",
         "https://dashscope.aliyuncs.com/compatible-mode/v1",
     ),
-    ("stepfun", "https://api.stepfun.com/v1"),
-    ("doubao", "https://ark.cn-beijing.volces.com/api/v3"),
-    ("hunyuan", "https://api.hunyuan.cloud.tencent.com/v1"),
-    ("tencent_cloud_ti", "https://api.lkeap.cloud.tencent.com/v1"),
-    ("baidu_cloud", "https://qianfan.baidubce.com/v2"),
-    ("siliconflow", "https://api.siliconflow.cn/v1"),
-    ("modelscope", "https://api-inference.modelscope.cn/v1"),
-    ("xirang", "https://wishub-x1.ctyun.cn/v1"),
-    ("mimo", "https://api.xiaomimimo.com/v1"),
+    compatible("stepfun", "StepFun", "https://api.stepfun.com/v1"),
+    compatible(
+        "doubao",
+        "Volcengine",
+        "https://ark.cn-beijing.volces.com/api/v3",
+    ),
+    compatible(
+        "tokenhub",
+        "Tencent Cloud TokenHub",
+        "https://tokenhub.tencentmaas.com/v1",
+    ),
+    compatible(
+        "baidu_cloud",
+        "Baidu Cloud",
+        "https://qianfan.baidubce.com/v2",
+    ),
+    compatible(
+        "siliconflow",
+        "SiliconFlow",
+        "https://api.siliconflow.cn/v1",
+    ),
+    compatible(
+        "modelscope",
+        "ModelScope",
+        "https://api-inference.modelscope.cn/v1",
+    ),
+    compatible("xirang", "Xirang", "https://wishub-x1.ctyun.cn/v1"),
+    row(
+        "mimo",
+        "Xiaomi MiMo",
+        "https://api.xiaomimimo.com/v1",
+        Backend::OpenAi(&openai_wire::XIAOMIMIMO),
+    ),
+    // Local
+    ProviderRoute {
+        credential: Credential::OptionalKey,
+        ..row(
+            "ollama",
+            "Ollama",
+            "http://127.0.0.1:11434",
+            Backend::Ollama,
+        )
+    },
+    ProviderRoute {
+        credential: Credential::OptionalKey,
+        ..row(
+            "llamacpp",
+            "llama.cpp",
+            "http://127.0.0.1:8080/v1",
+            Backend::OpenAi(&openai_wire::LLAMACPP),
+        )
+    },
+    local("lmstudio", "LM Studio", "http://127.0.0.1:1234/v1"),
+    local("gpustack", "GPUStack", "http://127.0.0.1:80/v1"),
+    local("ovms", "OVMS", "http://127.0.0.1:8000/v1"),
+    // Retired platforms (2026-09-30), kept so stored rows still resolve.
+    ProviderRoute {
+        builtin: false,
+        ..compatible(
+            "hunyuan",
+            "Tencent Hunyuan",
+            "https://api.hunyuan.cloud.tencent.com/v1",
+        )
+    },
+    ProviderRoute {
+        builtin: false,
+        ..compatible(
+            "tencent_cloud_ti",
+            "Tencent Cloud TI",
+            "https://api.lkeap.cloud.tencent.com/v1",
+        )
+    },
+    // Custom endpoints, created through the "custom" sentinel.
+    ProviderRoute {
+        default_api_style: Some("responses"),
+        builtin: false,
+        ..row(
+            "custom_openai",
+            "Custom OpenAI-compatible",
+            "",
+            Backend::OpenAi(&openai_wire::OPENAI),
+        )
+    },
+    ProviderRoute {
+        builtin: false,
+        ..row(
+            "custom_anthropic",
+            "Custom Anthropic-compatible",
+            "",
+            Backend::Anthropic(&ANTHROPIC_GATEWAY),
+        )
+    },
 ];
 
-/// Local catch-all endpoints that run without an API key.
-const LOCAL_NO_KEY: &[&str] = &["lmstudio", "gpustack", "ovms"];
-
-/// Resolve routing data for a provider type. Returns `None` for unknown
-/// provider types.
-pub fn resolve(provider_type: &str) -> Option<ProviderRoute> {
-    if let Some((_, route)) = NAMED_ROUTES.iter().find(|(name, _)| *name == provider_type) {
-        return Some(*route);
-    }
-    let (url, is_local) = CATCH_ALL_ROUTES
-        .iter()
-        .find(|(name, _)| *name == provider_type)
-        .map(|(_, url)| (*url, LOCAL_NO_KEY.contains(&provider_type)))?;
-    Some(ProviderRoute {
-        kind: Some(ProviderKind::CustomOpenAi),
-        default_base_url: Some(url),
-        key_required: !is_local,
-        local_no_key: is_local,
-        default_api_style: Some("chat_completions"),
-        ..route(Wire::OpenAiCompat)
-    })
-}
-
-/// Default base URL for a provider type, if one is known here. Named
-/// providers whose defaults live in rig provider crate constants
-/// (`cohere`, `deepseek`, `groq`, ...) return `None`.
-pub fn default_base_url(provider_type: &str) -> Option<&'static str> {
-    resolve(provider_type)?.default_base_url
-}
-
-/// Default base URL for a core [`ProviderKind`], sourcing the named rows.
-/// Used by `agent.rs::create_agent` so URL knowledge lives only in this table.
-pub fn default_base_url_for_kind(kind: ProviderKind) -> Option<&'static str> {
-    let name = match kind {
-        ProviderKind::OpenAi => "openai",
-        ProviderKind::Anthropic => "anthropic",
-        ProviderKind::OpenRouter => "openrouter",
-        ProviderKind::Ollama => "ollama",
-        ProviderKind::CustomOpenAi => return None,
+/// The row for `provider_type`. `custom` (the picker's sentinel, stored by
+/// older rows) reads as `custom_openai`. `None` for unknown types.
+pub fn resolve(provider_type: &str) -> Option<&'static ProviderRoute> {
+    let provider_type = match provider_type {
+        "custom" => "custom_openai",
+        other => other,
     };
-    default_base_url(name)
+    PROVIDERS.iter().find(|route| route.id == provider_type)
+}
+
+/// Default base URL for a provider type, when it has one.
+pub fn default_base_url(provider_type: &str) -> Option<&'static str> {
+    resolve(provider_type)
+        .map(|route| route.default_base_url)
+        .filter(|url| !url.is_empty())
 }
 
 #[cfg(test)]
@@ -333,129 +459,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catch_all_providers_resolve_urls() {
-        assert_eq!(
-            default_base_url("github_models"),
-            Some("https://models.inference.ai.azure.com")
-        );
-        assert_eq!(
-            default_base_url("zhipu"),
-            Some("https://open.bigmodel.cn/api/paas/v4")
-        );
-        assert_eq!(
-            default_base_url("lmstudio"),
-            Some("http://localhost:1234/v1")
-        );
+    fn ids_are_unique() {
+        let mut ids: Vec<_> = PROVIDERS.iter().map(|route| route.id).collect();
+        ids.sort_unstable();
+        let before = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), before);
     }
 
     #[test]
-    fn named_providers_have_no_catch_all_url() {
-        // Named providers whose defaults live in rig crates.
-        assert_eq!(default_base_url("cohere"), None);
-        assert_eq!(default_base_url("deepseek"), None);
-        assert_eq!(default_base_url("galadriel"), None);
+    fn custom_reads_as_custom_openai() {
+        assert_eq!(resolve("custom").unwrap().id, "custom_openai");
+        assert!(resolve("nope").is_none());
     }
 
     #[test]
-    fn unknown_providers_return_none() {
-        assert_eq!(default_base_url("not_a_real_provider"), None);
-        assert!(resolve("not_a_real_provider").is_none());
-    }
-
-    #[test]
-    fn named_routes_golden() {
-        let openai = resolve("openai").unwrap();
-        assert_eq!(openai.wire, Wire::Responses);
-        assert_eq!(openai.kind, Some(ProviderKind::OpenAi));
-        assert_eq!(openai.default_base_url, Some("https://api.openai.com/v1"));
-        assert_eq!(openai.key_display, Some("OpenAI"));
-        assert_eq!(openai.default_api_style, Some("responses"));
-
-        let anthropic = resolve("anthropic").unwrap();
-        assert_eq!(anthropic.wire, Wire::Anthropic);
-        assert_eq!(
-            anthropic.default_base_url,
-            Some("https://api.anthropic.com/v1")
-        );
-        assert_eq!(anthropic.default_api_style, None);
-
-        let openrouter = resolve("openrouter").unwrap();
-        assert_eq!(openrouter.wire, Wire::OpenRouter);
-        assert_eq!(
-            openrouter.default_base_url,
-            Some("https://openrouter.ai/api/v1")
-        );
-
-        let ollama = resolve("ollama").unwrap();
-        assert_eq!(ollama.wire, Wire::Ollama);
-        assert!(!ollama.key_required);
-        assert_eq!(ollama.default_base_url, Some("http://127.0.0.1:11434"));
-
-        let custom = resolve("custom_openai").unwrap();
-        assert_eq!(custom.wire, Wire::Responses);
-        assert_eq!(custom.kind, Some(ProviderKind::CustomOpenAi));
-        assert_eq!(custom.default_base_url, None);
-        assert_eq!(custom.default_api_style, Some("responses"));
-
-        let azure = resolve("azure").unwrap();
-        assert_eq!(azure.wire, Wire::Azure);
-        assert_eq!(azure.default_base_url, None);
-        assert_eq!(azure.key_display, Some("Azure OpenAI"));
-        assert_eq!(azure.kind, None);
-
-        let gemini = resolve("gemini").unwrap();
-        assert_eq!(gemini.wire, Wire::Gemini);
-        assert_eq!(gemini.kind, None);
-        let groq = resolve("groq").unwrap();
-        assert_eq!(groq.wire, Wire::RigNative);
-        assert_eq!(groq.default_base_url, None);
-        assert_eq!(groq.key_display, Some("Groq"));
-        assert_eq!(groq.kind, None);
-
-        let minimax = resolve("minimax").unwrap();
-        assert_eq!(minimax.wire, Wire::OpenAiCompat);
-        assert_eq!(minimax.default_api_style, Some("chat_completions"));
-    }
-
-    #[test]
-    fn catch_all_routes_golden() {
-        let zhipu = resolve("zhipu").unwrap();
-        assert_eq!(zhipu.wire, Wire::OpenAiCompat);
-        assert_eq!(zhipu.kind, Some(ProviderKind::CustomOpenAi));
-        assert!(zhipu.key_required);
-        assert_eq!(zhipu.key_display, None);
-        assert_eq!(zhipu.default_api_style, Some("chat_completions"));
-
-        let lmstudio = resolve("lmstudio").unwrap();
-        assert!(!lmstudio.key_required);
-        assert!(lmstudio.local_no_key);
-        assert_eq!(lmstudio.default_base_url, Some("http://localhost:1234/v1"));
-    }
-
-    #[test]
-    fn kind_default_urls_match_named_rows() {
-        assert_eq!(
-            default_base_url_for_kind(ProviderKind::OpenAi),
-            Some("https://api.openai.com/v1")
-        );
-        assert_eq!(
-            default_base_url_for_kind(ProviderKind::Ollama),
-            Some("http://127.0.0.1:11434")
-        );
-        assert_eq!(default_base_url_for_kind(ProviderKind::CustomOpenAi), None);
-    }
-
-    #[test]
-    fn every_table_entry_resolves_consistently() {
-        for (name, route) in NAMED_ROUTES {
-            assert_eq!(&resolve(name).unwrap(), route, "{name}");
+    fn only_custom_rows_need_a_base_url() {
+        for route in PROVIDERS {
+            let custom = matches!(route.id, "custom_openai" | "custom_anthropic" | "azure");
+            assert_eq!(route.base_url_required(), custom, "{}", route.id);
         }
-        for (name, url) in CATCH_ALL_ROUTES {
-            assert_eq!(
-                resolve(name).unwrap().default_base_url,
-                Some(*url),
-                "{name}"
-            );
+    }
+
+    #[test]
+    fn rig_dialect_rows_use_rig_dialects() {
+        let dialect = |id: &str| match resolve(id).unwrap().backend {
+            Backend::OpenAi(dialect) => dialect.name,
+            other => panic!("{id} is {other:?}"),
+        };
+        assert_eq!(dialect("minimax"), "minimax");
+        assert_eq!(dialect("minimax_cn"), "minimax");
+        assert_eq!(dialect("zhipu"), "zai");
+        assert_eq!(dialect("mimo"), "xiaomimimo");
+        assert_eq!(dialect("huggingface"), "huggingface");
+        assert_eq!(dialect("llamacpp"), "llamacpp");
+        assert_eq!(dialect("xai"), "xai");
+    }
+
+    #[test]
+    fn sign_in_rows_take_no_key() {
+        for id in ["chatgpt", "copilot"] {
+            let route = resolve(id).unwrap();
+            assert!(route.sign_in());
+            assert!(!route.key_required());
         }
+    }
+
+    #[test]
+    fn local_rows_take_an_optional_key() {
+        for id in ["ollama", "llamacpp", "lmstudio", "gpustack", "ovms"] {
+            assert_eq!(resolve(id).unwrap().credential, Credential::OptionalKey);
+        }
+    }
+
+    #[test]
+    fn custom_anthropic_uses_the_gateway_contract() {
+        let Backend::Anthropic(dialect) = resolve("custom_anthropic").unwrap().backend else {
+            panic!("custom_anthropic is not Anthropic-format");
+        };
+        assert!(!dialect.quirks.strict_tool_schemas);
+        assert_eq!(dialect.name, anthropic_wire::ANTHROPIC.name);
     }
 }

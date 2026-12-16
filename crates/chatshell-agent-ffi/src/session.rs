@@ -271,6 +271,9 @@ fn gate_event(event: GateEvent) -> Option<TurnEvent> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum TurnFailureKind {
     MissingApiKey,
+    /// A signed-in provider (ChatGPT, GitHub Copilot) has no sign-in. The
+    /// failure's `message` is the provider's name, for the host's own text.
+    SignInRequired,
     MissingUserMessage,
     InvalidProvider,
     Provider,
@@ -399,6 +402,7 @@ pub trait TurnListener: Send + Sync {
 fn failure(error: core::AgentError) -> TurnEvent {
     let kind = match &error {
         core::AgentError::MissingApiKey(_) => TurnFailureKind::MissingApiKey,
+        core::AgentError::SignInRequired(_) => TurnFailureKind::SignInRequired,
         core::AgentError::MissingUserMessage => TurnFailureKind::MissingUserMessage,
         core::AgentError::InvalidProvider(_) => TurnFailureKind::InvalidProvider,
         core::AgentError::Provider(_) => TurnFailureKind::Provider,
@@ -407,6 +411,7 @@ fn failure(error: core::AgentError) -> TurnEvent {
     };
     let message = match error {
         core::AgentError::Provider(message) | core::AgentError::InvalidProvider(message) => message,
+        core::AgentError::SignInRequired(provider) => provider.to_string(),
         other => other.to_string(),
     };
     TurnEvent::Failed { kind, message }
@@ -761,7 +766,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{MessageRole, ProviderKind};
+    use crate::MessageRole;
 
     struct NoTools;
     impl PlatformTools for NoTools {
@@ -889,7 +894,7 @@ mod tests {
         let handle = session.start_turn(
             TurnRequest {
                 provider: ProviderConfig {
-                    kind: ProviderKind::CustomOpenAi,
+                    provider_type: "custom_openai".into(),
                     api_key: Some("test-key".into()),
                     base_url: Some(url),
                     api_style: Some("chat_completions".into()),
@@ -1040,7 +1045,7 @@ mod tests {
         let handle = session.start_turn(
             TurnRequest {
                 provider: ProviderConfig {
-                    kind: ProviderKind::CustomOpenAi,
+                    provider_type: "custom_openai".into(),
                     api_key: Some("test-key".into()),
                     base_url: Some(url),
                     api_style: Some("chat_completions".into()),
@@ -1132,7 +1137,7 @@ mod tests {
         let handle = session.start_turn(
             TurnRequest {
                 provider: ProviderConfig {
-                    kind: ProviderKind::Anthropic,
+                    provider_type: "anthropic".into(),
                     api_key: None,
                     base_url: None,
                     api_style: None,
@@ -1246,7 +1251,7 @@ mod tests {
         let handle = session.start_turn(
             TurnRequest {
                 provider: ProviderConfig {
-                    kind: ProviderKind::CustomOpenAi,
+                    provider_type: "custom_openai".into(),
                     api_key: Some("test-key".into()),
                     base_url: Some(url),
                     api_style: Some("chat_completions".into()),
@@ -1491,7 +1496,7 @@ mod tests {
         let handle = session.start_turn(
             TurnRequest {
                 provider: ProviderConfig {
-                    kind: ProviderKind::CustomOpenAi,
+                    provider_type: "custom_openai".into(),
                     api_key: Some("test-key".into()),
                     base_url: Some(url),
                     api_style: Some("chat_completions".into()),
@@ -1665,7 +1670,7 @@ mod tests {
         let handle = session.start_turn(
             TurnRequest {
                 provider: ProviderConfig {
-                    kind: ProviderKind::CustomOpenAi,
+                    provider_type: "custom_openai".into(),
                     api_key: Some("test-key".into()),
                     base_url: Some(url),
                     api_style: Some("chat_completions".into()),

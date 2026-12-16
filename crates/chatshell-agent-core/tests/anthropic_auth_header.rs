@@ -11,7 +11,7 @@
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
-use chatshell_agent_core::create_anthropic_completion_model;
+use chatshell_agent_core::{ProviderConfig, completion_model};
 use rig::completion::{CompletionRequest, Message};
 
 #[tokio::test]
@@ -50,12 +50,16 @@ async fn anthropic_wire_carries_x_api_key_header() {
         }
     });
 
-    let model = create_anthropic_completion_model(
-        "probe-key",
-        Some(&format!("http://127.0.0.1:{port}/probe")),
-        "claude-probe",
-    )
-    .unwrap();
+    let provider = ProviderConfig {
+        provider_type: "custom_anthropic".into(),
+        api_key: Some("probe-key".into()),
+        base_url: Some(format!("http://127.0.0.1:{port}/probe")),
+        api_style: None,
+    };
+    let model = completion_model(&provider, "claude-probe")
+        .await
+        .unwrap()
+        .model;
 
     let response = model
         .call(CompletionRequest::new(Message::user("hi")).max_tokens(64))
