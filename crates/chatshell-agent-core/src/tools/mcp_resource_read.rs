@@ -19,21 +19,22 @@ use serde_json::json;
 
 use super::mcp_tool_use::McpClientEntry;
 
+/// Each message starts with "Error: ", which hosts save as a failed call.
 #[derive(Debug, thiserror::Error)]
 pub enum McpResourceReadError {
-    #[error("Unknown MCP server: {0}. Check the servers listed in mcp_schema.")]
+    #[error("Error: Unknown MCP server: {0}. Check the servers listed in mcp_schema.")]
     UnknownServer(String),
-    #[error("MCP resource read blocked: {0}")]
+    #[error("Error: MCP resource read blocked: {0}")]
     Blocked(String),
     #[error(
-        "Reading '{uri}' from MCP server '{server}' timed out after {secs} s without a response."
+        "Error: Reading '{uri}' from MCP server '{server}' timed out after {secs} s without a response."
     )]
     TimedOut {
         server: String,
         uri: String,
         secs: u64,
     },
-    #[error("MCP resource read failed: {0}")]
+    #[error("Error: MCP resource read failed: {0}")]
     ReadFailed(String),
 }
 

@@ -29,6 +29,7 @@ pub mod recorder;
 pub mod request;
 pub mod session;
 pub mod skills;
+pub mod unknown_tool;
 
 use futures::StreamExt;
 use rig::agent::{Agent, MultiTurnStreamItem};
@@ -235,6 +236,8 @@ pub async fn run_turn(
     if let Some(hook) = limit::FinalCallHook::for_budget(options.max_turns) {
         request = request.add_hook(hook);
     }
+    // After the final-call hook, which ends the turn on any call it rejects.
+    request = request.add_hook(unknown_tool::UnknownToolHook::default());
     let mut stream = request.stream();
 
     let mut full_content = String::new();

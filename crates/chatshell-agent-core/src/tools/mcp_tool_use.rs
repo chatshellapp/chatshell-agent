@@ -25,16 +25,17 @@ use tokio::sync::RwLock;
 use crate::bash_security::{self, SecurityContext, SecurityVerdict};
 use crate::path_policy;
 
+/// Each message starts with "Error: ", which hosts save as a failed call.
 #[derive(Debug, thiserror::Error)]
 pub enum McpToolUseError {
-    #[error("Unknown MCP tool: {0}. Check the available tools via mcp_schema.")]
+    #[error("Error: Unknown MCP tool: {0}. Check the available tools via mcp_schema.")]
     UnknownTool(String),
-    #[error("MCP tool call failed: {0}")]
+    #[error("Error: MCP tool call failed: {0}")]
     CallFailed(String),
-    #[error("MCP tool call blocked: {0}")]
+    #[error("Error: MCP tool call blocked: {0}")]
     Blocked(String),
     #[error(
-        "MCP tool '{tool}' on server '{server}' timed out after {secs} s without a response. \
+        "Error: MCP tool '{tool}' on server '{server}' timed out after {secs} s without a response. \
          The server may still be working; do not assume the call had no effect."
     )]
     TimedOut {
@@ -43,7 +44,7 @@ pub enum McpToolUseError {
         secs: u64,
     },
     #[error(
-        "MCP server '{server}' rejected ChatShell's credentials; the user must sign in to it \
+        "Error: MCP server '{server}' rejected ChatShell's credentials; the user must sign in to it \
          again in ChatShell. Do not retry this call. ({detail})"
     )]
     AuthRequired { server: String, detail: String },
@@ -418,5 +419,39 @@ mod tests {
             &json!({"message": "Tell me about the > operator in Python"}),
         );
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn every_failure_reads_as_an_error_output() {
+        let failures = [
+            McpToolUseError::UnknownTool("missing".into()),
+            McpToolUseError::CallFailed("boom".into()),
+            McpToolUseError::Blocked("path".into()),
+            McpToolUseError::TimedOut {
+                server: "s".into(),
+                tool: "t".into(),
+                secs: 30,
+            },
+            McpToolUseError::AuthRequired {
+                server: "s".into(),
+                detail: "401".into(),
+            },
+        ]
+        .map(|failure| failure.to_string());
+        use super::super::mcp_resource_read::McpResourceReadError;
+        let reads = [
+            McpResourceReadError::UnknownServer("s".into()),
+            McpResourceReadError::Blocked("path".into()),
+            McpResourceReadError::TimedOut {
+                server: "s".into(),
+                uri: "u".into(),
+                secs: 30,
+            },
+            McpResourceReadError::ReadFailed("boom".into()),
+        ]
+        .map(|failure| failure.to_string());
+        for failure in failures.iter().chain(&reads) {
+            assert!(failure.starts_with("Error: "), "{failure}");
+        }
     }
 }

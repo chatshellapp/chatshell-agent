@@ -443,20 +443,61 @@ async fn empty_stream_completes_with_empty_result() {
 }
 
 #[tokio::test]
-async fn a_call_to_an_unregistered_tool_fails_the_turn() {
-    // rig rejects unknown tool names before running anything; every host
-    // shares this (desktop always did).
-    let (result, events) = record(
-        vec![vec![
-            tool_call_event("call-1", "nope", json!({})),
-            final_event(),
-        ]],
-        true,
-    )
-    .await;
-    let error = result.expect_err("unknown tool ends the turn");
+async fn a_call_to_an_unregistered_tool_is_answered_with_an_error() {
+    let model = scripted_model(vec![
+        vec![tool_call_event("call-1", "nope", json!({})), final_event()],
+        vec![text_event("recovered"), final_event()],
+    ]);
+    let (result, events) =
+        record_agent(AgentBuilder::new(model.clone()).tool(EchoTool).build()).await;
+    let result = result.expect("the turn continues after an unknown tool");
+    assert_eq!(result.content, "recovered");
+
+    let message = unknown_tool::unknown_tool_message("nope", &["echo".to_string()]);
+    assert!(
+        message.starts_with("Error: unknown tool 'nope'"),
+        "{message}"
+    );
+    assert_eq!(
+        events,
+        vec![
+            TurnEvent::ToolCallQueued {
+                id: "call-1".into(),
+                call_id: None,
+                name: "nope".into(),
+                arguments_json: "{}".into(),
+            },
+            completed("call-1", &message),
+            text("recovered"),
+        ]
+    );
+
+    // The model's next call carries the error as the call's result.
+    let history = &model.requests()[1].chat_history;
+    let answered = history.iter().any(|message| match &**message {
+        Message::User { content } => content.iter().any(
+            |part| matches!(part, rig::message::UserContent::ToolResult(result) if result.is_error),
+        ),
+        _ => false,
+    });
+    assert!(answered, "{history:?}");
+}
+
+#[tokio::test]
+async fn repeated_calls_to_unregistered_tools_end_the_turn() {
+    let unknown = |id: &str| vec![tool_call_event(id, "nope", json!({})), final_event()];
+    let mut calls: Vec<Vec<MockEvent>> = (0..unknown_tool::MAX_UNKNOWN_TOOL_CALLS)
+        .map(|i| unknown(&format!("call-{i}")))
+        .collect();
+    calls.push(unknown("call-last"));
+    let (result, events) = record(calls, true).await;
+    let error = result.expect_err("the cap ends the turn");
     assert!(error.to_string().contains("nope"), "{error}");
-    assert!(events.is_empty(), "{events:?}");
+    let answered = events
+        .iter()
+        .filter(|event| matches!(event, TurnEvent::ToolCallCompleted { .. }))
+        .count();
+    assert_eq!(answered, unknown_tool::MAX_UNKNOWN_TOOL_CALLS);
 }
 
 #[tokio::test]
