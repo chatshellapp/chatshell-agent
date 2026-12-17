@@ -34,7 +34,7 @@ pub use call::{
     DEFAULT_CALL_TIMEOUT_SECS, DEFAULT_MAX_TOTAL_TIMEOUT_SECS, MAX_INPUT_ROUNDS, McpCallOptions,
     call_tool_with_options, read_resource_with_options,
 };
-pub use connection::{McpClientService, McpConnection, McpHttpConfig, connect_http_service};
+pub use connection::{McpClientService, McpHttpConfig, connect_http_service, test_http_server};
 pub use elicitation::{
     ELICITATION_TIMEOUT, McpElicitationAnswer, McpElicitationPrompter, McpElicitationRequest,
     scan_answer, validate_form_content,
@@ -64,4 +64,4 @@ pub use resource::{
 };
 pub use result::{MAX_STRUCTURED_CHARS, RenderedToolResult, render_call_tool_result};
 pub use shell_path::resolve_shell_path;
-pub use types::{McpResourceInfo, McpResourceTemplateInfo, McpToolInfo, McpToolResult};
+pub use types::{McpResourceInfo, McpResourceTemplateInfo, McpToolInfo};

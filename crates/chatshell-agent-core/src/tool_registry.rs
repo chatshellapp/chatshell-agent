@@ -360,3 +360,200 @@ mod tests {
         );
     }
 }
+
+/// The local tools a turn offers (bash and its `kill_shell`, read, edit,
+/// write, grep, glob) and how each is set up. Today only desktop has a
+/// workspace to offer them on.
+#[derive(Clone, Default)]
+pub struct LocalTools {
+    pub bash: bool,
+    /// Offered only with `bash`, whose session it shares.
+    pub kill_shell: bool,
+    pub read: bool,
+    pub edit: bool,
+    pub write: bool,
+    pub grep: bool,
+    pub glob: bool,
+    /// Confines file tools to the project; bash records it for path checks.
+    pub project_root: Option<std::path::PathBuf>,
+    pub bash_working_directory: Option<String>,
+    /// The conversation's shared shell session.
+    pub bash_session: Option<crate::tools::SharedBashSession>,
+    pub bash_abort_notify: Option<Arc<tokio::sync::Notify>>,
+    pub bash_temp_files: Option<crate::tools::TempFileList>,
+    pub bash_env_passthrough: Option<Vec<String>>,
+    pub bash_spill_target: Option<crate::tools::SpillTarget>,
+    pub bash_sandbox: Option<crate::tools::bash_sandbox::BashSandbox>,
+    pub bash_shell: Option<crate::shell_resolver::ShellProfile>,
+    pub read_image_question: Option<Arc<dyn crate::tools::ImageQuestionResponder>>,
+    pub read_main_model_vision: Option<bool>,
+    pub read_url_fetcher: Option<Arc<dyn crate::tools::UrlByteFetcher>>,
+    pub read_references: Option<Arc<dyn crate::tools::ReferenceResolver>>,
+    pub grep_working_directory: Option<String>,
+    pub glob_working_directory: Option<String>,
+    /// Snapshots edit and write take before changing a file.
+    pub file_history: Option<Arc<crate::file_history::FileHistory>>,
+}
+
+impl LocalTools {
+    pub fn any(&self) -> bool {
+        self.bash || self.read || self.edit || self.write || self.grep || self.glob
+    }
+}
+
+/// The enabled local tools, in the order the model sees them.
+pub fn local_tools(config: &LocalTools) -> Vec<DynamicTool> {
+    use crate::tools::{
+        BashTool, EditTool, GlobTool, GrepTool, KillShellTool, ReadTool, WriteTool,
+    };
+    let mut tools = Vec::new();
+    if config.bash {
+        let mut bash = match (&config.bash_session, &config.bash_working_directory) {
+            (Some(session), dir) => BashTool::<crate::process_api::TokioSpawner>::with_session(
+                session.clone(),
+                dir.clone(),
+            ),
+            (None, Some(dir)) => BashTool::with_working_directory(dir.clone()),
+            (None, None) => BashTool::new(),
+        };
+        if let Some(notify) = &config.bash_abort_notify {
+            bash = bash.with_abort_notify(notify.clone());
+        }
+        if let Some(tracker) = &config.bash_temp_files {
+            bash = bash.with_temp_file_tracker(tracker.clone());
+        }
+        if let Some(root) = &config.project_root {
+            bash = bash.with_project_root(root.clone());
+        }
+        if let Some(passthrough) = &config.bash_env_passthrough {
+            bash = bash.with_env_passthrough(passthrough.clone());
+        }
+        if let Some(sandbox) = &config.bash_sandbox {
+            bash = bash.with_sandbox(sandbox.clone());
+        }
+        if let Some(target) = &config.bash_spill_target {
+            bash = bash.with_spill_target(target.clone());
+        }
+        if let Some(shell) = &config.bash_shell {
+            bash = bash.with_shell(shell.clone());
+        }
+        let session = bash.session_handle();
+        tools.push(dynamic_tool(bash));
+        if config.kill_shell {
+            let powershell = config
+                .bash_shell
+                .as_ref()
+                .is_some_and(|shell| shell.dialect().is_powershell());
+            tools.push(dynamic_tool(
+                KillShellTool::new(session).for_powershell(powershell),
+            ));
+        }
+    }
+    if config.read {
+        let mut read = match &config.project_root {
+            Some(root) => ReadTool::with_project_root(root.clone()),
+            None => ReadTool::new(),
+        };
+        if let Some(responder) = &config.read_image_question {
+            read = read.with_image_question(responder.clone());
+        }
+        if let Some(supports) = config.read_main_model_vision {
+            read = read.with_main_model_vision(supports);
+        }
+        if let Some(fetcher) = &config.read_url_fetcher {
+            read = read.with_url_fetcher(fetcher.clone());
+        }
+        if let Some(references) = &config.read_references {
+            read = read.with_reference_resolver(references.clone());
+        }
+        tools.push(dynamic_tool(read));
+    }
+    if config.edit {
+        let mut edit = match &config.project_root {
+            Some(root) => EditTool::with_project_root(root.clone()),
+            None => EditTool::new(),
+        };
+        if let Some(history) = &config.file_history {
+            edit = edit.with_file_history(history.clone());
+        }
+        tools.push(dynamic_tool(edit));
+    }
+    if config.write {
+        let mut write = match &config.project_root {
+            Some(root) => WriteTool::with_project_root(root.clone()),
+            None => WriteTool::new(),
+        };
+        if let Some(history) = &config.file_history {
+            write = write.with_file_history(history.clone());
+        }
+        tools.push(dynamic_tool(write));
+    }
+    if config.grep {
+        let mut grep = match &config.grep_working_directory {
+            Some(dir) => GrepTool::with_working_directory(dir.clone()),
+            None => GrepTool::new(),
+        };
+        if let Some(root) = &config.project_root {
+            grep = grep.with_project_root(root.clone());
+        }
+        tools.push(dynamic_tool(grep));
+    }
+    if config.glob {
+        let mut glob = match &config.glob_working_directory {
+            Some(dir) => GlobTool::with_working_directory(dir.clone()),
+            None => GlobTool::new(),
+        };
+        if let Some(root) = &config.project_root {
+            glob = glob.with_project_root(root.clone());
+        }
+        tools.push(dynamic_tool(glob));
+    }
+    tools
+}
+
+#[cfg(test)]
+mod local_tools_tests {
+    use super::*;
+
+    fn names(config: &LocalTools) -> Vec<String> {
+        local_tools(config)
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn local_tools_come_in_model_order_with_kill_shell_after_bash() {
+        let all = LocalTools {
+            bash: true,
+            kill_shell: true,
+            read: true,
+            edit: true,
+            write: true,
+            grep: true,
+            glob: true,
+            ..LocalTools::default()
+        };
+        assert_eq!(
+            names(&all),
+            [
+                "bash",
+                "kill_shell",
+                "read",
+                "edit",
+                "write",
+                "grep",
+                "glob"
+            ]
+        );
+        // kill_shell needs bash's session.
+        let without_bash = LocalTools {
+            kill_shell: true,
+            read: true,
+            ..LocalTools::default()
+        };
+        assert_eq!(names(&without_bash), ["read"]);
+        assert!(without_bash.any());
+        assert!(names(&LocalTools::default()).is_empty());
+    }
+}

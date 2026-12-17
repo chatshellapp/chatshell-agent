@@ -145,11 +145,17 @@ impl From<core::McpToolInfo> for McpToolInfo {
     }
 }
 
-impl From<core::McpToolResult> for McpToolResult {
-    fn from(value: core::McpToolResult) -> Self {
+impl From<FetchedResource> for core::FetchedResource {
+    fn from(value: FetchedResource) -> Self {
         Self {
+            url: value.url,
+            title: value.title,
+            description: value.description,
             content: value.content,
-            is_error: value.is_error,
+            mime_type: value.mime_type,
+            content_format: value.content_format,
+            extraction_error: value.extraction_error,
+            needs_browser: value.needs_browser,
         }
     }
 }

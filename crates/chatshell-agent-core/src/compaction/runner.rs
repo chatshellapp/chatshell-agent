@@ -69,6 +69,8 @@ pub fn model_summarizer(provider: crate::types::ProviderConfig, model: String) -
                 platform_tools: vec![],
                 max_turns: 1,
                 stream_errors: crate::conversation::StreamErrors::Caller,
+                ask_user: false,
+                web: Default::default(),
             };
             let result = crate::conversation::request::run_request(
                 request,

@@ -12,7 +12,7 @@ use rig::completion::Message;
 use rig::tool::DynamicTool;
 use tokio_util::sync::CancellationToken;
 
-use super::platform::{CurrentToolCall, PlatformToolExecutor, platform_tools};
+use super::platform::{CurrentToolCall, PlatformProgress, PlatformToolExecutor, platform_tools};
 use super::progress::{ToolProgressEvent, ToolProgressHook};
 use super::{StreamErrors, TurnEvent, TurnOptions, TurnResult, run_turn};
 use crate::agent::{AgentExtras, build_messages, create_agent};
@@ -35,10 +35,15 @@ pub struct TurnRequest {
     pub max_turns: usize,
     /// Who logs stream errors: chat turns log them, probes report them.
     pub stream_errors: StreamErrors,
+    /// Offer core's `ask_user` tool: a person can answer. Requests reach
+    /// the host as [`SessionEvent::AskUser`](super::session::SessionEvent).
+    pub ask_user: bool,
+    /// Core's `web_search` and `web_fetch` tools, over the host's browser.
+    pub web: crate::tools::web::WebTools,
 }
 
 /// Everything a host observes during a request turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RequestEvent {
     Turn(TurnEvent),
     /// A tool call starts executing (after the batch was queued).
@@ -49,6 +54,13 @@ pub enum RequestEvent {
     ToolCallFinished {
         id: String,
         duration_ms: Option<u64>,
+    },
+    /// A running host tool reported progress (see
+    /// [`ToolCompletion::progress`](super::platform::ToolCompletion::progress)).
+    ToolCallProgress {
+        id: String,
+        message: Option<String>,
+        fraction: Option<f64>,
     },
 }
 
@@ -63,21 +75,31 @@ pub(crate) fn turn_tooling(
 ) -> (ToolProgressHook, Vec<DynamicTool>) {
     let current = CurrentToolCall::default();
     let hook_current = current.clone();
+    let hook_observer = observer.clone();
     let hook = ToolProgressHook::new(Arc::new(move |event| match event {
         ToolProgressEvent::Running { tool_call_id } => {
             hook_current.set(&tool_call_id);
-            observer(RequestEvent::ToolCallRunning { id: tool_call_id });
+            hook_observer(RequestEvent::ToolCallRunning { id: tool_call_id });
         }
         ToolProgressEvent::Finished {
             tool_call_id,
             duration_ms,
-        } => observer(RequestEvent::ToolCallFinished {
+        } => hook_observer(RequestEvent::ToolCallFinished {
             id: tool_call_id,
             duration_ms,
         }),
     }));
     let tools = match executor {
-        Some(executor) if !definitions.is_empty() => platform_tools(definitions, executor, current),
+        Some(executor) if !definitions.is_empty() => {
+            let on_progress: PlatformProgress = Arc::new(move |id, message, fraction| {
+                observer(RequestEvent::ToolCallProgress {
+                    id: id.to_string(),
+                    message,
+                    fraction,
+                })
+            });
+            platform_tools(definitions, executor, current, Some(on_progress))
+        }
         _ => Vec::new(),
     };
     (hook, tools)
@@ -186,6 +208,7 @@ mod tests {
             let text = args["text"].as_str().unwrap_or_default().to_uppercase();
             // Complete from another thread, as a host would.
             std::thread::spawn(move || {
+                completion.progress(Some("Shouting".into()), Some(0.5));
                 completion.succeed(format!("{}:{}", call.id, text));
             });
         }
@@ -205,7 +228,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn platform_tools_run_inside_the_loop_with_their_call_ids() {
+    async fn platform_tools_run_inside_the_loop_with_their_call_ids_and_progress() {
         let events: Arc<Mutex<Vec<RequestEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let recorded = events.clone();
         let observer: RequestObserver = Arc::new(move |event| {
@@ -245,6 +268,13 @@ mod tests {
             .iter()
             .position(|e| matches!(e, RequestEvent::ToolCallRunning { id } if id == "call-1"))
             .expect("running reported");
+        let progress = events
+            .iter()
+            .position(|e| {
+                matches!(e, RequestEvent::ToolCallProgress { id, message: Some(m), fraction: Some(f) }
+                    if id == "call-1" && m == "Shouting" && *f == 0.5)
+            })
+            .expect("progress carries the call id");
         let finished = events
             .iter()
             .position(|e| matches!(e, RequestEvent::ToolCallFinished { id, duration_ms: Some(_) } if id == "call-1"))
@@ -256,7 +286,10 @@ mod tests {
                     if id == "call-1" && output == "call-1:HI")
             })
             .expect("tool output carries the call id and result");
-        assert!(running < finished && finished < completed, "{events:?}");
+        assert!(
+            running < progress && progress < finished && finished < completed,
+            "{events:?}"
+        );
     }
 
     #[tokio::test]
@@ -329,6 +362,8 @@ mod tests {
             platform_tools: vec![],
             max_turns: 8,
             stream_errors: StreamErrors::Log,
+            ask_user: false,
+            web: Default::default(),
         };
         let observer: RequestObserver = Arc::new(|_| {});
         let error = run_request(request, None, &CancellationToken::new(), observer)

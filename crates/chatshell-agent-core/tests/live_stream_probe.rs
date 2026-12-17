@@ -60,6 +60,8 @@ async fn streams_against_raw_sse_server() {
         platform_tools: vec![],
         max_turns: 8,
         stream_errors: StreamErrors::Log,
+        ask_user: false,
+        web: Default::default(),
     };
     let deltas: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let recorded = deltas.clone();

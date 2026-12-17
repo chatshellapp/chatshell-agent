@@ -1,26 +1,18 @@
-//! MCP HTTP connection - connect, list tools, call tools.
+//! MCP HTTP transport construction, shared by the connection manager and
+//! the settings screens' connection test.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use rmcp::RoleClient;
-use rmcp::model::CallToolRequestParams;
-use rmcp::service::{Peer, RunningService};
+use rmcp::service::RunningService;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
 
-use super::call::read_resource_with_options;
-use super::call::{McpCallOptions, call_tool_with_options};
 use super::handler::ChatShellClientHandler;
-use super::listing::{
-    list_all_resource_templates_bounded, list_all_resources_bounded, list_all_tools_bounded,
-    supports_resources,
-};
-use super::resource::{render_read_resource_result, scan_resource_uri};
-use super::result::render_call_tool_result;
-use super::types::{McpResourceInfo, McpResourceTemplateInfo, McpToolInfo, McpToolResult};
+use super::listing::list_all_tools_bounded;
+use super::types::McpToolInfo;
 
 /// A running MCP client session with ChatShell's notification handler.
 pub type McpClientService = RunningService<RoleClient, ChatShellClientHandler>;
@@ -38,160 +30,24 @@ pub struct McpHttpConfig {
     pub protocol: super::handler::McpProtocolMode,
 }
 
-/// An active connection to an MCP server. Clone is cheap (Arc-based) -
-/// all clones share the same underlying transport and background task.
-/// Dropping the last clone disconnects.
-#[derive(Clone)]
-pub struct McpConnection {
-    client: Peer<RoleClient>,
-    running_service: Arc<McpClientService>,
-    label: Arc<str>,
-}
-
-impl McpConnection {
-    /// Connect to an MCP server via Streamable HTTP transport.
-    pub async fn connect(config: McpHttpConfig) -> Result<Self> {
-        Self::connect_with_elicitation(config, None).await
-    }
-
-    /// Connect, showing the server's elicitation requests with `prompter`
-    /// (the capability is advertised only when one is given).
-    pub async fn connect_with_elicitation(
-        config: McpHttpConfig,
-        prompter: Option<std::sync::Arc<dyn super::elicitation::McpElicitationPrompter>>,
-    ) -> Result<Self> {
-        tracing::info!("Connecting to MCP server via HTTP: {}", config.endpoint);
-
-        let mut handler = ChatShellClientHandler::new(&config.endpoint, None);
-        if let Some(prompter) = prompter {
-            handler = handler.with_elicitation(prompter);
-        }
-        let running_service = connect_http_service(&config, handler).await?;
-        let client = running_service.peer().clone();
-
-        tracing::info!("Connected to MCP server");
-
-        Ok(Self {
-            client,
-            label: Arc::from(config.endpoint.as_str()),
-            running_service: Arc::new(running_service),
-        })
-    }
-
-    /// List all tools exposed by the connected MCP server, following
-    /// pagination (bounded, see [`super::listing`]).
-    pub async fn list_tools(&self) -> Result<Vec<McpToolInfo>> {
-        let tools = list_all_tools_bounded(&self.client, &self.label).await?;
-        Ok(tools.iter().map(McpToolInfo::from_tool).collect())
-    }
-
-    /// List the server's resources and resource templates (bounded). Empty
-    /// when the server does not advertise the `resources` capability; a
-    /// failing template listing yields no templates.
-    pub async fn list_resources(
-        &self,
-    ) -> Result<(Vec<McpResourceInfo>, Vec<McpResourceTemplateInfo>)> {
-        if !supports_resources(&self.client) {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let resources = list_all_resources_bounded(&self.client, &self.label)
-            .await?
-            .into_iter()
-            .map(|r| McpResourceInfo {
-                uri: r.uri.clone(),
-                name: r.name.clone(),
-                description: r.description.clone(),
-                mime_type: r.mime_type.clone(),
-            })
-            .collect();
-        let templates = list_all_resource_templates_bounded(&self.client, &self.label)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|t| McpResourceTemplateInfo {
-                uri_template: t.uri_template.clone(),
-                name: t.name.clone(),
-                description: t.description.clone(),
-                mime_type: t.mime_type.clone(),
-            })
-            .collect();
-        Ok((resources, templates))
-    }
-
-    /// Read a resource with the default deadline. The URI is scanned first
-    /// ([`scan_resource_uri`]); binary contents are described, not inlined
-    /// (this host has no spill store).
-    pub async fn read_resource(&self, uri: &str) -> Result<String> {
-        scan_resource_uri(uri).map_err(|reason| anyhow::anyhow!("Blocked: {reason}"))?;
-        let result = read_resource_with_options(
-            &self.client,
-            uri,
-            McpCallOptions::default(),
-            Some(self.running_service.service()),
-        )
-        .await
-        .context("MCP resource read failed")?;
-        Ok(render_read_resource_result(&result, None))
-    }
-
-    /// List the server's prompts (bounded; empty without the capability).
-    pub async fn list_prompts(&self) -> Result<Vec<super::prompt::McpPromptInfo>> {
-        super::prompt::list_all_prompts_bounded(&self.client, &self.label).await
-    }
-
-    /// Fetch one prompt rendered for the composer. Arguments are scanned
-    /// first.
-    pub async fn get_prompt(
-        &self,
-        name: &str,
-        arguments: std::collections::BTreeMap<String, String>,
-    ) -> Result<String> {
-        super::prompt::get_prompt_text(
-            &self.client,
-            name,
-            arguments,
-            Some(self.running_service.service()),
-        )
-        .await
-    }
-
-    /// Call a tool on the connected MCP server with the default deadline.
-    ///
-    /// `arguments_json` is a JSON object string (e.g. `{"query":"hello"}`).
-    /// The result is rendered by [`render_call_tool_result`] (content blocks
-    /// plus `structuredContent`).
-    pub async fn call_tool(&self, name: &str, arguments_json: &str) -> Result<McpToolResult> {
-        let arguments: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_str(arguments_json).unwrap_or_default();
-
-        tracing::info!("Calling MCP tool: {}", name);
-
-        let mut params = CallToolRequestParams::new(name.to_string());
-        params.arguments = Some(arguments);
-        let result = call_tool_with_options(
-            &self.client,
-            params,
-            McpCallOptions::default(),
-            Some(self.running_service.service().progress_dispatcher()),
-            Some(self.running_service.service()),
-            |_| {},
-        )
-        .await
-        .context("MCP tool call failed")?;
-
-        let rendered = render_call_tool_result(&result);
-        Ok(McpToolResult {
-            content: rendered.text,
-            is_error: rendered.is_error,
-        })
-    }
+/// Connect to the server `config` describes, list its tools and
+/// disconnect: the settings screens' "Test" button. The handshake is the
+/// one a chat makes (same token, headers and protocol), so a passing test
+/// means a turn can reach the server.
+pub async fn test_http_server(config: &McpHttpConfig) -> Result<Vec<McpToolInfo>> {
+    tracing::info!("Testing MCP server over HTTP: {}", config.endpoint);
+    let handler = ChatShellClientHandler::new(&config.endpoint, None)
+        .with_client_version(env!("CARGO_PKG_VERSION"));
+    let running_service = connect_http_service(config, handler).await?;
+    let tools = list_all_tools_bounded(running_service.peer(), &config.endpoint).await;
+    let _ = running_service.cancel().await;
+    Ok(tools?.iter().map(McpToolInfo::from_tool).collect())
 }
 
 /// Establish a Streamable HTTP MCP session and return the raw running
 /// service. This is the shared transport-construction layer: the
-/// higher-level [`McpConnection`] wraps it for iOS, and desktop's
-/// `mcp/manager.rs` uses it directly so both platforms build identical
-/// clients, headers, auth, and client identity.
+/// connection manager and [`test_http_server`] both use it, so every app
+/// builds identical clients, headers, auth, and client identity.
 pub async fn connect_http_service(
     config: &McpHttpConfig,
     handler: ChatShellClientHandler,
@@ -229,4 +85,130 @@ pub async fn connect_http_service(
     super::handler::start_subscriptions(&running_service).await;
 
     Ok(running_service)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A minimal Streamable HTTP MCP server answering with plain JSON.
+    /// Returns its endpoint and the request heads it has seen.
+    async fn scripted_server() -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let heads: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = heads.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 8192];
+                        let (head, body) = loop {
+                            let n = socket.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            let text = String::from_utf8_lossy(&buf).to_string();
+                            if let Some(split) = text.find("\r\n\r\n") {
+                                let head = text[..split].to_string();
+                                let length = head
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())?
+                                    })
+                                    .unwrap_or(0);
+                                if buf.len() >= split + 4 + length {
+                                    let body = text[split + 4..split + 4 + length].to_string();
+                                    break (head, body);
+                                }
+                            }
+                        };
+                        seen.lock().unwrap().push(head.clone());
+                        let request: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or_default();
+                        let reply = match request["method"].as_str() {
+                            _ if !head.starts_with("POST") => None,
+                            Some("initialize") => Some(serde_json::json!({
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "scripted", "version": "1"}
+                            })),
+                            Some("tools/list") => Some(serde_json::json!({"tools": [
+                                {"name": "alpha", "inputSchema": {"type": "object"}},
+                                {"name": "beta", "description": "b", "inputSchema": {"type": "object"}}
+                            ]})),
+                            Some(_) if request.get("id").is_some() => Some(serde_json::json!({})),
+                            _ => None,
+                        };
+                        let response = match (head.starts_with("POST"), reply) {
+                            (true, Some(result)) => {
+                                let body = serde_json::json!({
+                                    "jsonrpc": "2.0", "id": request["id"], "result": result
+                                })
+                                .to_string();
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            (true, None) => {
+                                "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n".into()
+                            }
+                            (false, _) => {
+                                "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n"
+                                    .into()
+                            }
+                        };
+                        if socket.write_all(response.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (endpoint, heads)
+    }
+
+    #[tokio::test]
+    async fn test_http_server_lists_tools_with_the_configured_auth_and_headers() {
+        let (endpoint, heads) = scripted_server().await;
+        let config = McpHttpConfig {
+            endpoint,
+            auth_token: Some("secret-token".into()),
+            custom_headers: HashMap::from([("X-Team".to_string(), "blue".to_string())]),
+            protocol: super::super::McpProtocolMode::Legacy,
+        };
+        let tools = test_http_server(&config).await.unwrap();
+        let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "beta"]);
+        assert_eq!(tools[1].description.as_deref(), Some("b"));
+
+        let heads = heads.lock().unwrap().join("\n").to_ascii_lowercase();
+        assert!(
+            heads.contains("authorization: bearer secret-token"),
+            "{heads}"
+        );
+        assert!(heads.contains("x-team: blue"), "{heads}");
+    }
+
+    #[tokio::test]
+    async fn test_http_server_reports_an_unreachable_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        drop(listener);
+        let config = McpHttpConfig {
+            endpoint,
+            auth_token: None,
+            custom_headers: HashMap::new(),
+            protocol: super::super::McpProtocolMode::Legacy,
+        };
+        assert!(test_http_server(&config).await.is_err());
+    }
 }

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use chatshell_agent_core as core;
 use chatshell_agent_core::conversation::TurnEvent as CoreTurnEvent;
+use chatshell_agent_core::conversation::ask_user::AskUserEvent;
 use chatshell_agent_core::conversation::permission::{
     AutoModeResolution, GateEvent, TurnPermission as CoreTurnPermission,
 };
@@ -65,6 +66,14 @@ impl ToolCompletion {
         self.inner.fail(message)
     }
 
+    /// Report how far a slow call got: a short status line and/or the
+    /// completed fraction (`0.0..=1.0`). It reaches the turn's listener as
+    /// `ToolCallProgress`. `false` once the call completed or the turn
+    /// stopped waiting.
+    pub fn progress(&self, message: Option<String>, fraction: Option<f64>) -> bool {
+        self.inner.progress(message, fraction)
+    }
+
     /// The turn was cancelled; the host may abandon the work.
     pub fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
@@ -113,6 +122,10 @@ pub struct TurnRequest {
     /// `skill` tool, read through the `SkillLibrary` passed to `start_turn`.
     #[uniffi(default)]
     pub skill_ids: Vec<String>,
+    /// Offer core's `ask_user` tool (a person can answer): requests arrive
+    /// as `AskUserRequested`, answers go to `answer_ask_user`.
+    #[uniffi(default)]
+    pub ask_user: bool,
 }
 
 /// A conversation's tool-approval mode (desktop `PermissionMode`).
@@ -304,6 +317,12 @@ pub enum TurnEvent {
         id: String,
         duration_ms: Option<u64>,
     },
+    /// A running platform tool reported progress (`ToolCompletion.progress`).
+    ToolCallProgress {
+        id: String,
+        message: Option<String>,
+        fraction: Option<f64>,
+    },
     ToolCallCompleted {
         id: String,
         output: String,
@@ -383,6 +402,17 @@ pub enum TurnEvent {
         total: Option<f64>,
         message: Option<String>,
     },
+    /// The model asked the user (`ask_user`): show `request` and answer
+    /// through `ChatShellSession::answer_ask_user` with `request_id`.
+    AskUserRequested {
+        request_id: String,
+        request: crate::ask_user::AskUserRequest,
+    },
+    /// The request is over (answered, or the turn stopped waiting); drop
+    /// its sheet if it is still shown.
+    AskUserClosed {
+        request_id: String,
+    },
 }
 
 /// An MCP server by id and name.
@@ -452,6 +482,15 @@ impl TurnEvent {
             Self::ToolCallFinished { id, duration_ms } => {
                 RequestEvent::ToolCallFinished { id, duration_ms }
             }
+            Self::ToolCallProgress {
+                id,
+                message,
+                fraction,
+            } => RequestEvent::ToolCallProgress {
+                id,
+                message,
+                fraction,
+            },
             Self::ToolCallCompleted { id, output } => {
                 RequestEvent::Turn(CoreTurnEvent::ToolCallCompleted { id, output })
             }
@@ -526,6 +565,15 @@ impl From<SessionEvent> for TurnEvent {
             SessionEvent::Request(RequestEvent::ToolCallFinished { id, duration_ms }) => {
                 Self::ToolCallFinished { id, duration_ms }
             }
+            SessionEvent::Request(RequestEvent::ToolCallProgress {
+                id,
+                message,
+                fraction,
+            }) => Self::ToolCallProgress {
+                id,
+                message,
+                fraction,
+            },
             SessionEvent::Finished(result) => Self::Finished {
                 content: result.content,
                 reasoning: result.reasoning,
@@ -542,6 +590,16 @@ impl From<SessionEvent> for TurnEvent {
                 error: recorded.error,
             },
             SessionEvent::Mcp(event) => mcp_event(event),
+            SessionEvent::AskUser(AskUserEvent::Requested {
+                request_id,
+                request,
+            }) => Self::AskUserRequested {
+                request_id,
+                request: request.into(),
+            },
+            SessionEvent::AskUser(AskUserEvent::Closed { request_id }) => {
+                Self::AskUserClosed { request_id }
+            }
         }
     }
 }
@@ -603,6 +661,8 @@ impl From<TurnRequest> for CoreTurnRequest {
                 .collect(),
             max_turns: (value.max_turns as usize).max(1),
             stream_errors: chatshell_agent_core::conversation::StreamErrors::Log,
+            ask_user: value.ask_user,
+            web: Default::default(),
         }
     }
 }
@@ -626,9 +686,13 @@ impl ChatShellSession {
 
     /// Start a turn; `platform_tools` runs the request's platform tools,
     /// `mcp` connects the request's MCP servers (core runs their tools),
-    /// `skills` serves the request's skills, and events arrive on `listener`. With `reply`, the turn saves its reply
-    /// as it runs and reports `ReplyRecorded` before its terminal event.
+    /// `skills` serves the request's skills, `web` offers core's
+    /// `web_search` and `web_fetch` tools, and events arrive on `listener`
+    /// (text and reasoning deltas joined per frame, see `delta_batch`). With
+    /// `reply`, the turn saves its reply as it runs and reports
+    /// `ReplyRecorded` before its terminal event.
     /// Returns immediately.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_turn(
         &self,
         request: TurnRequest,
@@ -636,6 +700,7 @@ impl ChatShellSession {
         mcp: Option<Arc<crate::mcp_manager::McpManager>>,
         skills: Option<Arc<crate::skills::SkillLibrary>>,
         reply: Option<Arc<crate::store::ReplyRecording>>,
+        web: Option<Arc<crate::web::WebTools>>,
         listener: Arc<dyn TurnListener>,
     ) -> Arc<TurnHandle> {
         let permission = request.permission.clone().map(Into::into);
@@ -652,8 +717,17 @@ impl ChatShellSession {
             }
             _ => None,
         };
+        let events = crate::delta_batch::DeltaBatcher::new(
+            listener,
+            self.inner.runtime().clone(),
+            crate::delta_batch::DELTA_WINDOW,
+        );
+        let mut request: CoreTurnRequest = request.into();
+        if let Some(web) = &web {
+            request.web = web.turn_tools();
+        }
         let handle = self.inner.start_recorded_turn(
-            request.into(),
+            request,
             permission,
             Some(Arc::new(ForeignExecutor(platform_tools))),
             recorder,
@@ -681,11 +755,21 @@ impl ChatShellSession {
                     }
                 }
                 if let Some(event) = TurnEvent::from_session(event) {
-                    listener.on_event(event);
+                    events.push(event);
                 }
             }),
         );
         Arc::new(TurnHandle { inner: handle })
+    }
+
+    /// Answer an `ask_user` request (`AskUserRequested`). `false` when it is
+    /// unknown or already closed.
+    pub fn answer_ask_user(
+        &self,
+        request_id: String,
+        outcome: crate::ask_user::AskUserOutcome,
+    ) -> bool {
+        self.inner.answer_ask_user(&request_id, outcome.into())
     }
 
     /// Answer a prompt. `false` when it is unknown or already closed.
@@ -844,6 +928,7 @@ mod tests {
             std::thread::spawn(move || {
                 let args: serde_json::Value = serde_json::from_str(&call.arguments_json).unwrap();
                 let text = args["text"].as_str().unwrap_or_default().to_uppercase();
+                assert!(completion.progress(Some("Shouting".into()), None));
                 assert!(completion.succeed(format!("{}={}", call.id, text)));
             });
         }
@@ -924,8 +1009,10 @@ mod tests {
                 permission: None,
                 mcp_server_ids: vec![],
                 skill_ids: vec![],
+                ask_user: false,
             },
             Arc::new(Upper),
+            None,
             None,
             None,
             None,
@@ -943,6 +1030,7 @@ mod tests {
                 TurnEvent::ToolCallQueued { .. } => "queued",
                 TurnEvent::ToolCallRunning { .. } => "running",
                 TurnEvent::ToolCallFinished { .. } => "finished-call",
+                TurnEvent::ToolCallProgress { .. } => "progress",
                 TurnEvent::ToolCallCompleted { .. } => "completed",
                 TurnEvent::Image { .. } => "image",
                 TurnEvent::AutoModeResolved { .. } => "auto-mode",
@@ -958,6 +1046,8 @@ mod tests {
                 TurnEvent::McpServersConnected { .. } => "mcp-connected",
                 TurnEvent::McpAuthFailed { .. } => "mcp-auth-failed",
                 TurnEvent::McpProgress { .. } => "mcp-progress",
+                TurnEvent::AskUserRequested { .. } => "ask-user",
+                TurnEvent::AskUserClosed { .. } => "ask-user-closed",
             })
             .collect();
         assert_eq!(
@@ -965,6 +1055,7 @@ mod tests {
             vec![
                 "queued",
                 "running",
+                "progress",
                 "finished-call",
                 "completed",
                 "text",
@@ -1075,11 +1166,13 @@ mod tests {
                 permission: None,
                 mcp_server_ids: vec![],
                 skill_ids: vec![],
+                ask_user: false,
             },
             Arc::new(Upper),
             None,
             None,
             Some(store.record_reply(reply.id.clone())),
+            None,
             listener.clone(),
         );
         wait_finished(&handle, &listener);
@@ -1111,11 +1204,18 @@ mod tests {
         let row_id = calls[0].id.clone();
         assert_ne!(row_id, "call_1");
         assert_eq!(calls[0].tool_output, Some(format!("{row_id}=HI")));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TurnEvent::ToolCallProgress { .. })),
+            "{events:?}"
+        );
         for event in events.iter() {
             match event {
                 TurnEvent::ToolCallQueued { id, .. }
                 | TurnEvent::ToolCallRunning { id }
                 | TurnEvent::ToolCallFinished { id, .. }
+                | TurnEvent::ToolCallProgress { id, .. }
                 | TurnEvent::ToolCallCompleted { id, .. } => assert_eq!(id, &row_id),
                 _ => {}
             }
@@ -1162,8 +1262,10 @@ mod tests {
                 permission: None,
                 mcp_server_ids: vec![],
                 skill_ids: vec![],
+                ask_user: false,
             },
             Arc::new(NoTools),
+            None,
             None,
             None,
             None,
@@ -1287,8 +1389,10 @@ mod tests {
                 }),
                 mcp_server_ids: vec![],
                 skill_ids: vec![],
+                ask_user: false,
             },
             tools.clone(),
+            None,
             None,
             None,
             None,
@@ -1312,6 +1416,292 @@ mod tests {
         let events = listener.events.lock().unwrap().clone();
         let ran = tools.0.lock().unwrap().clone();
         (events, ran, requests)
+    }
+
+    /// Answers every `ask_user` request with option `o2` through the session.
+    struct AnsweringQuestions {
+        session: Mutex<Option<Arc<ChatShellSession>>>,
+        events: Mutex<Vec<TurnEvent>>,
+    }
+    impl TurnListener for AnsweringQuestions {
+        fn on_event(&self, event: TurnEvent) {
+            if let TurnEvent::AskUserRequested {
+                request_id,
+                request,
+            } = &event
+            {
+                let session = self.session.lock().unwrap().clone().unwrap();
+                let id = request_id.clone();
+                let question_id = request.questions[0].id.clone();
+                // Answer from another thread, as a UI would.
+                std::thread::spawn(move || {
+                    assert!(session.answer_ask_user(
+                        id,
+                        crate::ask_user::AskUserOutcome::Answered {
+                            answers: vec![crate::ask_user::AskUserAnswer {
+                                question_id,
+                                selected: vec!["o2".into()],
+                                text: None,
+                            }],
+                        },
+                    ))
+                });
+            }
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    #[test]
+    fn core_asks_the_user_and_hands_the_answer_to_the_model() {
+        let ask = serde_json::json!({
+            "questions": [{ "id": "color", "question": "Which color?",
+                "options": [{ "label": "Red" }, { "label": "Blue" }] }]
+        })
+        .to_string();
+        let (url, server) = mock_chat_server(vec![
+            sse(&[
+                chunk(
+                    serde_json::json!({
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "index": 0, "id": "call_1", "type": "function",
+                            "function": { "name": "ask_user", "arguments": ask }
+                        }]
+                    }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("tool_calls")),
+            ]),
+            sse(&[
+                chunk(
+                    serde_json::json!({ "role": "assistant", "content": "Blue it is" }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("stop")),
+            ]),
+        ]);
+        let session = ChatShellSession::new();
+        let listener = Arc::new(AnsweringQuestions {
+            session: Mutex::new(Some(session.clone())),
+            events: Mutex::new(Vec::new()),
+        });
+        let handle = session.start_turn(
+            TurnRequest {
+                provider: ProviderConfig {
+                    provider_type: "custom_openai".into(),
+                    api_key: Some("test-key".into()),
+                    base_url: Some(url),
+                    api_style: Some("chat_completions".into()),
+                },
+                model: "m".into(),
+                messages: vec![ChatMessage {
+                    role: MessageRole::User,
+                    content: "pick a color with me".into(),
+                    reasoning_content: None,
+                    images: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                    tool_result_call_id: None,
+                }],
+                parameters: SamplingParameters {
+                    temperature: None,
+                    max_tokens: None,
+                    additional_params_json: None,
+                },
+                platform_tools: vec![],
+                max_turns: 8,
+                permission: Some(TurnPermission {
+                    conversation_id: "conv-ask".into(),
+                    mode: ApprovalMode::Ask,
+                    mcp_tool_hints: vec![],
+                    mcp_servers: vec![],
+                    judge: None,
+                    history: vec![],
+                }),
+                mcp_server_ids: vec![],
+                skill_ids: vec![],
+                ask_user: true,
+            },
+            Arc::new(Recording(Mutex::new(Vec::new()))),
+            None,
+            None,
+            None,
+            None,
+            listener.clone(),
+        );
+        for _ in 0..1000 {
+            let done = listener
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::Finished { .. } | TurnEvent::Failed { .. }));
+            if handle.is_finished() && done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        listener.session.lock().unwrap().take();
+        let requests = server.join().unwrap();
+        let events = listener.events.lock().unwrap().clone();
+
+        let (request_id, request) = events
+            .iter()
+            .find_map(|e| match e {
+                TurnEvent::AskUserRequested {
+                    request_id,
+                    request,
+                } => Some((request_id.clone(), request.clone())),
+                _ => None,
+            })
+            .expect("the user was asked");
+        assert_eq!(request.questions[0].options[1].label, "Blue");
+        assert!(
+            events.iter().any(
+                |e| matches!(e, TurnEvent::AskUserClosed { request_id: id } if *id == request_id)
+            ),
+            "{events:?}"
+        );
+        // Never gated: no approval prompt in Ask mode.
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, TurnEvent::ApprovalRequested { .. })),
+            "{events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(TurnEvent::Finished { content, .. }) if content == "Blue it is"
+        ));
+        // The first request offered the tool; the follow-up carries the answer.
+        assert!(requests[0].contains("\"ask_user\""), "{}", requests[0]);
+        assert!(requests[1].contains("Blue"), "{}", requests[1]);
+        assert!(requests[1].contains("answered"), "{}", requests[1]);
+    }
+
+    /// Serves every results page from another thread, as a WebView would.
+    struct DuckDuckGoPages(Mutex<Vec<String>>);
+    impl crate::web::ResultsPageLoader for DuckDuckGoPages {
+        fn load(
+            &self,
+            url: String,
+            _timeout_secs: u64,
+            completion: Arc<crate::web::ResultsPageCompletion>,
+        ) {
+            self.0.lock().unwrap().push(url);
+            std::thread::spawn(move || {
+                completion.succeed(
+                    r#"<div class="result"><h2 class="result__title"><a class="result__a"
+                    href="https://www.rust-lang.org/">Rust</a></h2>
+                    <a class="result__snippet">A language.</a></div>"#
+                        .into(),
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn core_runs_web_search_through_the_app_loader() {
+        let (url, server) = mock_chat_server(vec![
+            sse(&[
+                chunk(
+                    serde_json::json!({
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "index": 0, "id": "call_1", "type": "function",
+                            "function": { "name": "web_search",
+                                "arguments": "{\"query\":\"rust\"}" }
+                        }]
+                    }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("tool_calls")),
+            ]),
+            sse(&[
+                chunk(
+                    serde_json::json!({ "role": "assistant", "content": "Found it" }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("stop")),
+            ]),
+        ]);
+        let loader = Arc::new(DuckDuckGoPages(Mutex::new(Vec::new())));
+        let web = crate::web::WebTools::new(
+            Some(crate::web::WebSearchSettings {
+                preferred: crate::web::SearchEngine::DuckDuckGo,
+                max_results: 5,
+                timeout_secs: 5,
+            }),
+            Some(loader.clone()),
+            None,
+            None,
+        );
+        let listener = Arc::new(Collect(Mutex::new(Vec::new())));
+        let session = ChatShellSession::new();
+        let handle = session.start_turn(
+            TurnRequest {
+                provider: ProviderConfig {
+                    provider_type: "custom_openai".into(),
+                    api_key: Some("test-key".into()),
+                    base_url: Some(url),
+                    api_style: Some("chat_completions".into()),
+                },
+                model: "m".into(),
+                messages: vec![ChatMessage {
+                    role: MessageRole::User,
+                    content: "search rust".into(),
+                    reasoning_content: None,
+                    images: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                    tool_result_call_id: None,
+                }],
+                parameters: SamplingParameters {
+                    temperature: None,
+                    max_tokens: None,
+                    additional_params_json: None,
+                },
+                platform_tools: vec![],
+                max_turns: 8,
+                permission: None,
+                mcp_server_ids: vec![],
+                skill_ids: vec![],
+                ask_user: false,
+            },
+            Arc::new(NoTools),
+            None,
+            None,
+            None,
+            Some(web),
+            listener.clone(),
+        );
+        for _ in 0..1000 {
+            if handle.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let requests = server.join().unwrap();
+        let events = listener.0.lock().unwrap().clone();
+        assert!(
+            matches!(
+                events.last(),
+                Some(TurnEvent::Finished { content, .. }) if content == "Found it"
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            loader.0.lock().unwrap().as_slice(),
+            ["https://html.duckduckgo.com/html/?q=rust"]
+        );
+        // Core offered the tool and handed the formatted results back.
+        assert!(requests[0].contains("\"web_search\""), "{}", requests[0]);
+        assert!(!requests[0].contains("\"web_fetch\""), "{}", requests[0]);
+        assert!(
+            requests[1].contains("https://www.rust-lang.org/"),
+            "{}",
+            requests[1]
+        );
     }
 
     #[test]
@@ -1528,9 +1918,11 @@ mod tests {
                 }),
                 mcp_server_ids: vec!["srv-docs".into()],
                 skill_ids: vec![],
+                ask_user: false,
             },
             Arc::new(Recording(Mutex::new(Vec::new()))),
             Some(manager),
+            None,
             None,
             None,
             listener.clone(),
@@ -1702,10 +2094,12 @@ mod tests {
                 }),
                 mcp_server_ids: vec![],
                 skill_ids: resolved.skill_ids,
+                ask_user: false,
             },
             Arc::new(Recording(Mutex::new(Vec::new()))),
             None,
             Some(library),
+            None,
             None,
             listener.clone(),
         );

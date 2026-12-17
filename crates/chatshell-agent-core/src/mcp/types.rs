@@ -64,13 +64,3 @@ pub struct McpResourceTemplateInfo {
     pub description: Option<String>,
     pub mime_type: Option<String>,
 }
-
-/// Result of calling a tool on an MCP server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpToolResult {
-    /// Rendered tool output: content blocks (text, data URIs for images and
-    /// blobs) followed by the `structuredContent` JSON block when no text
-    /// block already mirrors it.
-    pub content: String,
-    pub is_error: bool,
-}

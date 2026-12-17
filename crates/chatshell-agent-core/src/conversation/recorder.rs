@@ -334,6 +334,8 @@ impl TurnRecorder {
                     self.save_tool(&call).await;
                 }
             }
+            // Progress is live status only; the saved call keeps its result.
+            RequestEvent::ToolCallProgress { .. } => {}
             RequestEvent::ToolCallFinished { id, duration_ms } => {
                 if let Some(ms) = duration_ms {
                     self.durations
@@ -691,6 +693,15 @@ impl RowIds {
             RequestEvent::ToolCallFinished { id, duration_ms } => RequestEvent::ToolCallFinished {
                 id: self.assign(&id),
                 duration_ms,
+            },
+            RequestEvent::ToolCallProgress {
+                id,
+                message,
+                fraction,
+            } => RequestEvent::ToolCallProgress {
+                id: self.assign(&id),
+                message,
+                fraction,
             },
             other => other,
         }

@@ -44,7 +44,7 @@ pub(crate) struct ProviderAgent {
 
 /// Tools and hooks attached to a provider agent beyond its model settings.
 #[derive(Default)]
-pub(crate) struct AgentExtras {
+pub struct AgentExtras {
     /// Server-side tools rig executes inside the multi-turn loop.
     pub tools: Vec<rig::tool::DynamicTool>,
     /// Per-tool progress reporting.
@@ -130,7 +130,10 @@ pub fn generation_options(additional: Option<&serde_json::Value>) -> GenerationO
     }
 }
 
-fn build_agent(
+/// Finish a provider agent: generation options, the system prompt, the
+/// sampling settings, the gate and progress hooks, and the tools. Shared by
+/// core's turns and desktop's agent builder.
+pub fn build_agent(
     mut builder: AgentBuilder,
     system_prompt: Option<&str>,
     parameters: &SamplingParameters,

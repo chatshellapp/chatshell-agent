@@ -5,7 +5,8 @@
 //!
 //! The browser tiers stay platform-specific (desktop: headless Chrome,
 //! Obscura, system WebView; mobile: the platform WebView); their rendered
-//! HTML goes through [`process::process_browser_html`] like desktop's.
+//! HTML goes through [`process::process_browser_html`] like desktop's. The
+//! mobile chain that decides between the tiers is [`crate::web_fetch_chain`].
 
 pub mod extract;
 pub mod process;
@@ -41,7 +42,7 @@ pub struct FetchedResource {
 }
 
 impl FetchedResource {
-    fn error(url: &str, mime_type: &str, error: &str) -> Self {
+    pub fn error(url: &str, mime_type: &str, error: &str) -> Self {
         Self {
             url: url.to_string(),
             title: None,
@@ -92,10 +93,47 @@ const JINA_READER_BASE_URL: &str = "https://r.jina.ai/";
 /// ([`process::process_body`]). Returns an error result if the fetch fails;
 /// `needs_browser` asks the caller to escalate to a browser tier.
 pub async fn fetch_http(url: &str, max_chars: Option<usize>) -> FetchedResource {
+    probe_http(url, max_chars).await.resource
+}
+
+/// What plain HTTP made of a page, for the fetch chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpVerdict {
+    /// Usable as is.
+    Done,
+    /// The request failed or the server refused (network error, non-2xx):
+    /// a browser may still get the page.
+    Failed,
+    /// A 200 HTML page whose content is built client-side (JS shell, a
+    /// JS-gate notice, navigation only): a browser should render it; the
+    /// extracted text is kept as a partial fallback.
+    JsShell,
+}
+
+/// [`fetch_http`] with the verdict the fetch chain escalates on.
+#[derive(Debug, Clone)]
+pub struct HttpProbe {
+    pub resource: FetchedResource,
+    pub verdict: HttpVerdict,
+}
+
+pub async fn probe_http(url: &str, max_chars: Option<usize>) -> HttpProbe {
     tracing::info!("Fetching via HTTP: {}", url);
+    let done = |resource| HttpProbe {
+        resource,
+        verdict: HttpVerdict::Done,
+    };
+    let failed = |resource| HttpProbe {
+        resource,
+        verdict: HttpVerdict::Failed,
+    };
 
     if Url::parse(url).is_err() {
-        return FetchedResource::error(url, "", &format!("Invalid URL: {url}"));
+        return done(FetchedResource::error(
+            url,
+            "",
+            &format!("Invalid URL: {url}"),
+        ));
     }
 
     let response = match HTTP_CLIENT
@@ -106,12 +144,20 @@ pub async fn fetch_http(url: &str, max_chars: Option<usize>) -> FetchedResource 
     {
         Ok(r) => r,
         Err(e) => {
-            return FetchedResource::error(url, "", &format!("HTTP request failed: {e}"));
+            return failed(FetchedResource::error(
+                url,
+                "",
+                &format!("HTTP request failed: {e}"),
+            ));
         }
     };
 
     if !response.status().is_success() {
-        return FetchedResource::error(url, "", &format!("HTTP error: {}", response.status()));
+        return failed(FetchedResource::error(
+            url,
+            "",
+            &format!("HTTP error: {}", response.status()),
+        ));
     }
 
     let content_type = response
@@ -131,14 +177,25 @@ pub async fn fetch_http(url: &str, max_chars: Option<usize>) -> FetchedResource 
     let raw = match response.bytes().await {
         Ok(c) => c,
         Err(e) => {
-            return FetchedResource::error(url, &mime_type, &format!("Failed to read body: {e}"));
+            return done(FetchedResource::error(
+                url,
+                &mime_type,
+                &format!("Failed to read body: {e}"),
+            ));
         }
     };
     let body = decode_body_bytes(&raw, &content_type);
     let processed = process::process_body(url, &body, &mime_type, max_chars);
-    FetchedResource {
-        needs_browser: processed.needs_browser,
-        ..processed.resource.into()
+    HttpProbe {
+        verdict: if processed.needs_browser {
+            HttpVerdict::JsShell
+        } else {
+            HttpVerdict::Done
+        },
+        resource: FetchedResource {
+            needs_browser: processed.needs_browser,
+            ..processed.resource.into()
+        },
     }
 }
 

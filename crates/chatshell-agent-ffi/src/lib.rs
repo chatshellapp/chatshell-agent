@@ -6,6 +6,7 @@ mod attachment_projection;
 mod auto_review;
 mod conversation_title;
 mod conversions;
+mod delta_batch;
 mod documents;
 mod language_detect;
 #[cfg(test)]
@@ -27,6 +28,7 @@ mod visual;
 mod web;
 
 pub use mcp::*;
+pub use model_capabilities::*;
 pub use providers::*;
 pub use store::*;
 pub use sync::*;
@@ -213,13 +215,6 @@ pub struct McpPromptInfo {
 pub struct McpResourceCatalog {
     pub resources: Vec<McpResourceInfo>,
     pub templates: Vec<McpResourceTemplateInfo>,
-}
-
-/// Result of calling a tool on an MCP server.
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct McpToolResult {
-    pub content: String,
-    pub is_error: bool,
 }
 
 /// A fetched web resource with extracted content. Mirrors

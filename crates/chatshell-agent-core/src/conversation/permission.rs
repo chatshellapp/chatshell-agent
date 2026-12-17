@@ -89,6 +89,22 @@ impl SessionGate {
         &self.review
     }
 
+    /// Pending approval prompts, for a host that builds its own gates
+    /// (desktop's `PermissionGate::with_environment`).
+    pub fn registry(&self) -> &Arc<ApprovalRegistry> {
+        &self.registry
+    }
+
+    /// Chat grants per conversation, for a host that builds its own gates.
+    pub fn grants(&self) -> &GrantStore {
+        &self.grants
+    }
+
+    /// Forget a conversation's chat grants (its approval mode changed).
+    pub fn forget_grants(&self, conversation_id: &str) {
+        crate::gate::forget_conversation_grants(&self.grants, conversation_id);
+    }
+
     /// Deliver the user's answer to a pending prompt. False when the
     /// request is unknown or already answered.
     pub fn answer(&self, request_id: &str, answer: ApprovalAnswer) -> bool {
@@ -213,6 +229,17 @@ impl SessionGate {
                 ..GateEnvironment::default()
             },
         )
+    }
+
+    /// Count a turn whose gate the host built itself (desktop) as active
+    /// for `conversation_id`; pair with [`SessionGate::finish`].
+    pub fn begin(&self, conversation_id: &str) {
+        *self
+            .active
+            .lock()
+            .unwrap()
+            .entry(conversation_id.to_string())
+            .or_default() += 1;
     }
 
     /// A turn of `conversation_id` ended: close its open prompts (reported
