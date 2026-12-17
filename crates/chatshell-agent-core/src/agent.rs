@@ -1,10 +1,7 @@
 use rig::agent::{Agent, AgentBuilder};
 use rig::completion::{GenerationOptions, Message, OnUnsupported};
 use rig::http_client::{DynHttpClient, ReqwestClient};
-use rig::message::{
-    AssistantContent, AssistantMessage, CallId, DocumentSourceKind, Image, ImageDetail,
-    ImageMediaType, ToolName, UserContent,
-};
+use rig::message::{DocumentSourceKind, Image, ImageDetail, ImageMediaType, UserContent};
 
 use crate::types::{AgentError, AgentRequest, ChatMessage, MessageRole, SamplingParameters};
 
@@ -181,43 +178,36 @@ pub(crate) fn build_messages(
         .find(|message| message.role == MessageRole::System)
         .map(|message| message.content.clone());
 
-    // Consecutive tool-role messages answer one assistant turn, so they merge
-    // into a single rig message holding every tool result - the shape rig's
-    // own multi-turn loop produces. Kept apart, each result converts on its
-    // own, and anything a wire moves out of a result (tool-result images
-    // become user content on Chat Completions) lands between the results:
-    // strict endpoints (MiniMax, DeepSeek) reject an assistant `tool_calls`
-    // message not followed by all of its tool messages.
-    let mut converted: Vec<Message> = Vec::new();
-    let mut previous_was_tool = false;
-    // A tool-role message does not carry its tool's name, which rig needs
-    // on every result: it is the name of the call the result answers.
-    let mut call_names: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    let mut replay = crate::replay::Replay::new();
     for message in messages {
-        if message.role == MessageRole::System {
-            continue;
-        }
-        for call in &message.tool_calls {
-            call_names.insert(call.id.clone(), call.name.clone());
-            if let Some(call_id) = &call.call_id {
-                call_names.insert(call_id.clone(), call.name.clone());
+        match message.role {
+            MessageRole::System => {}
+            MessageRole::User => replay.push(user_message(message)),
+            MessageRole::Assistant => {
+                let calls: Vec<_> = message
+                    .tool_calls
+                    .iter()
+                    .map(|tc| crate::replay::ReplayedCall {
+                        id: &tc.id,
+                        call_id: tc.call_id.as_deref(),
+                        name: &tc.name,
+                        arguments_json: &tc.arguments_json,
+                    })
+                    .collect();
+                replay.assistant(
+                    &message.content,
+                    message.reasoning_content.as_deref(),
+                    &calls,
+                );
             }
+            MessageRole::Tool => replay.tool_result(
+                message.tool_call_id.as_deref().unwrap_or_default(),
+                message.tool_result_call_id.as_deref(),
+                &message.content,
+            ),
         }
-        let is_tool = message.role == MessageRole::Tool;
-        let rig_message = to_rig_message(message, &call_names);
-        match (
-            previous_was_tool && is_tool,
-            converted.last_mut(),
-            rig_message,
-        ) {
-            (true, Some(Message::User { content: group }), Message::User { content }) => {
-                group.extend(content);
-            }
-            (_, _, rig_message) => converted.push(rig_message),
-        }
-        previous_was_tool = is_tool;
     }
+    let mut converted = replay.finish();
 
     // The last message is the prompt; everything before it becomes history.
     // This supports both the normal path (last message is the user's input)
@@ -226,96 +216,24 @@ pub(crate) fn build_messages(
     Ok((prompt, converted, system_prompt))
 }
 
-/// The one id a call and the result answering it share: the replay
-/// correlator (`call_id`, OpenAI Responses) when the provider issued one,
-/// else the call's id.
-fn call_identity(id: &str, call_id: Option<&str>) -> CallId {
-    CallId::from_wire(call_id.filter(|call_id| !call_id.is_empty()).unwrap_or(id))
-}
-
-/// Stand-in for a result whose call is not in the history.
-const UNKNOWN_TOOL_NAME: &str = "tool";
-
-fn tool_name(name: &str) -> ToolName {
-    ToolName::new(name)
-        .or_else(|_| ToolName::new(UNKNOWN_TOOL_NAME))
-        .expect("the stand-in name is not empty")
-}
-
-fn to_rig_message(
-    message: &ChatMessage,
-    call_names: &std::collections::HashMap<String, String>,
-) -> Message {
-    match message.role {
-        MessageRole::User | MessageRole::System => {
-            let mut contents: Vec<UserContent> = Vec::new();
-            contents.push(UserContent::text(message.content.clone()));
-            for image in &message.images {
-                if let Some(media_type) = mime_to_image_media_type(&image.media_type) {
-                    contents.push(UserContent::Image(Image {
-                        data: DocumentSourceKind::Base64(image.base64.clone()),
-                        media_type: Some(media_type),
-                        // MiniMax rejects `"auto"` (error 2013) and accepts
-                        // only `low` / `default` / `high`; `High` satisfies
-                        // both OpenAI and MiniMax, so every provider gets it.
-                        detail: Some(ImageDetail::High),
-                        native: None,
-                    }));
-                }
-            }
-            Message::User { content: contents }
-        }
-        MessageRole::Assistant => {
-            let mut content = Vec::new();
-            if let Some(reasoning) = message.reasoning_content.as_deref()
-                && !reasoning.is_empty()
-            {
-                content.push(AssistantContent::reasoning(reasoning));
-            }
-            if !message.content.is_empty() {
-                content.push(AssistantContent::text(message.content.clone()));
-            }
-            for tc in &message.tool_calls {
-                let arguments = serde_json::from_str(&tc.arguments_json)
-                    .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-                let function = rig::message::ToolFunction::new(tool_name(&tc.name), arguments);
-                content.push(AssistantContent::ToolCall(rig::message::ToolCall::new(
-                    call_identity(&tc.id, tc.call_id.as_deref()),
-                    function,
-                )));
-            }
-            if content.is_empty() {
-                content.push(AssistantContent::text(message.content.clone()));
-            }
-            Message::Assistant(AssistantMessage::new(content))
-        }
-        MessageRole::Tool => {
-            let id = message.tool_call_id.clone().unwrap_or_default();
-            let call = call_identity(&id, message.tool_result_call_id.as_deref());
-            let name = call_names
-                .get(&id)
-                .or_else(|| {
-                    message
-                        .tool_result_call_id
-                        .as_ref()
-                        .and_then(|call_id| call_names.get(call_id))
-                })
-                .map(String::as_str)
-                .unwrap_or(UNKNOWN_TOOL_NAME);
-            // Hosts executing tools client-side return images as
-            // `data:image/...;base64,` lines (read tool pages, video
-            // frames); send those as image blocks, not base64 text.
-            let content =
-                crate::tool_images::tool_result_content(&message.content).unwrap_or_else(|| {
-                    vec![rig::message::ToolResultContent::text(
-                        message.content.clone(),
-                    )]
-                });
-            Message::User {
-                content: vec![UserContent::tool_result(call, tool_name(name), content)],
-            }
+/// A user message with its images.
+fn user_message(message: &ChatMessage) -> Message {
+    let mut contents: Vec<UserContent> = Vec::new();
+    contents.push(UserContent::text(message.content.clone()));
+    for image in &message.images {
+        if let Some(media_type) = mime_to_image_media_type(&image.media_type) {
+            contents.push(UserContent::Image(Image {
+                data: DocumentSourceKind::Base64(image.base64.clone()),
+                media_type: Some(media_type),
+                // MiniMax rejects `"auto"` (error 2013) and accepts
+                // only `low` / `default` / `high`; `High` satisfies
+                // both OpenAI and MiniMax, so every provider gets it.
+                detail: Some(ImageDetail::High),
+                native: None,
+            }));
         }
     }
+    Message::User { content: contents }
 }
 
 /// Convert a MIME string (e.g. `image/png`) to rig's `ImageMediaType`.
@@ -335,6 +253,12 @@ fn mime_to_image_media_type(mime: &str) -> Option<ImageMediaType> {
 mod tests {
     use super::*;
     use crate::types::ProviderConfig;
+    use rig::message::AssistantContent;
+
+    /// One message as the replayed prompt.
+    fn convert(message: &ChatMessage) -> Message {
+        build_messages(std::slice::from_ref(message)).unwrap().0
+    }
 
     #[test]
     fn selects_last_user_message_as_prompt() {
@@ -436,7 +360,7 @@ mod tests {
             tool_call_id: Some("call_1".into()),
             tool_result_call_id: Some("call_1".into()),
         };
-        let rig_message = to_rig_message(&message, &Default::default());
+        let rig_message = convert(&message);
         assert!(
             matches!(rig_message, Message::User { .. }),
             "tool result should map to a User message"
@@ -454,7 +378,7 @@ mod tests {
             tool_call_id: Some("call_1".into()),
             tool_result_call_id: Some("call_1".into()),
         };
-        let Message::User { content } = to_rig_message(&message, &Default::default()) else {
+        let Message::User { content } = convert(&message) else {
             panic!("tool result should map to a User message");
         };
         let Some(UserContent::ToolResult(result)) = content.first() else {
@@ -484,7 +408,7 @@ mod tests {
             tool_call_id: None,
             tool_result_call_id: None,
         };
-        let rig_message = to_rig_message(&message, &Default::default());
+        let rig_message = convert(&message);
         match rig_message {
             Message::Assistant(assistant) => {
                 let content = &assistant.content;
@@ -516,7 +440,7 @@ mod tests {
             tool_call_id: None,
             tool_result_call_id: None,
         };
-        let rig_message = to_rig_message(&message, &Default::default());
+        let rig_message = convert(&message);
         match rig_message {
             Message::Assistant(assistant) => {
                 let content = &assistant.content;
