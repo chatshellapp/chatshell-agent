@@ -510,3 +510,50 @@ pub fn local_tools(config: &LocalTools) -> Vec<DynamicTool> {
     }
     tools
 }
+
+#[cfg(test)]
+mod local_tools_tests {
+    use super::*;
+
+    fn names(config: &LocalTools) -> Vec<String> {
+        local_tools(config)
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn local_tools_come_in_model_order_with_kill_shell_after_bash() {
+        let all = LocalTools {
+            bash: true,
+            kill_shell: true,
+            read: true,
+            edit: true,
+            write: true,
+            grep: true,
+            glob: true,
+            ..LocalTools::default()
+        };
+        assert_eq!(
+            names(&all),
+            [
+                "bash",
+                "kill_shell",
+                "read",
+                "edit",
+                "write",
+                "grep",
+                "glob"
+            ]
+        );
+        // kill_shell needs bash's session.
+        let without_bash = LocalTools {
+            kill_shell: true,
+            read: true,
+            ..LocalTools::default()
+        };
+        assert_eq!(names(&without_bash), ["read"]);
+        assert!(without_bash.any());
+        assert!(names(&LocalTools::default()).is_empty());
+    }
+}
