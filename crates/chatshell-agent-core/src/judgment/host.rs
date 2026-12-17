@@ -254,6 +254,7 @@ impl GenerationJudge {
             // rejected; the engine reports judge failures itself.
             stream_errors: StreamErrors::Caller,
             ask_user: false,
+            web: Default::default(),
         }
     }
 }

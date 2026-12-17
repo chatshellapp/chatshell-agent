@@ -22,6 +22,7 @@ pub mod powershell_driver;
 pub mod read;
 pub mod reference;
 pub mod skill;
+pub mod web;
 pub mod write;
 
 pub use ask_user::{

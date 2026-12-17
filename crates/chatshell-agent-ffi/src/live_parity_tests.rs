@@ -257,6 +257,7 @@ impl Fixture {
             (!servers.is_empty()).then(|| self.manager.clone()),
             Some(self.skills.clone()),
             None,
+            None,
             recorder.clone(),
         );
         let deadline = Instant::now() + Duration::from_secs(600);

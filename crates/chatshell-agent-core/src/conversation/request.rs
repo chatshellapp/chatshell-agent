@@ -38,6 +38,8 @@ pub struct TurnRequest {
     /// Offer core's `ask_user` tool: a person can answer. Requests reach
     /// the host as [`SessionEvent::AskUser`](super::session::SessionEvent).
     pub ask_user: bool,
+    /// Core's `web_search` and `web_fetch` tools, over the host's browser.
+    pub web: crate::tools::web::WebTools,
 }
 
 /// Everything a host observes during a request turn.
@@ -361,6 +363,7 @@ mod tests {
             max_turns: 8,
             stream_errors: StreamErrors::Log,
             ask_user: false,
+            web: Default::default(),
         };
         let observer: RequestObserver = Arc::new(|_| {});
         let error = run_request(request, None, &CancellationToken::new(), observer)

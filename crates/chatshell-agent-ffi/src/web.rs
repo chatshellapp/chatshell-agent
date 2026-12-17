@@ -379,6 +379,79 @@ pub async fn search_web(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Core's `web_search` and `web_fetch` tools over the app's browser.
+// ---------------------------------------------------------------------------
+
+/// `web_search` settings: the user's engine (the model may name another),
+/// results per search, and the budget for loading one results page.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct WebSearchSettings {
+    pub preferred: SearchEngine,
+    pub max_results: u32,
+    pub timeout_secs: u64,
+}
+
+/// `web_fetch` settings: the tiers, the content cap (the model may ask
+/// for another) and the Jina Reader key.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct WebFetchSettings {
+    pub mode: WebFetchMode,
+    pub max_chars: Option<u64>,
+    pub jina_api_key: Option<String>,
+}
+
+/// The web tools core runs in a turn (pass it to `start_turn`). A tool
+/// whose settings are absent is not offered; leave both tools out of the
+/// turn's `platform_tools`.
+#[derive(uniffi::Object)]
+pub struct WebTools {
+    tools: core::tools::web::WebTools,
+}
+
+#[uniffi::export]
+impl WebTools {
+    /// `web_search` needs `search` and the `loader` for results pages;
+    /// `web_fetch` needs `fetch`, and uses `renderer` (when given) for
+    /// pages plain HTTP cannot read.
+    #[uniffi::constructor]
+    pub fn new(
+        search: Option<WebSearchSettings>,
+        loader: Option<Arc<dyn ResultsPageLoader>>,
+        fetch: Option<WebFetchSettings>,
+        renderer: Option<Arc<dyn PageRenderer>>,
+    ) -> Arc<Self> {
+        use core::tools::web::{WebFetchTool, WebSearchTool};
+        let search = search.zip(loader).map(|(settings, loader)| {
+            WebSearchTool::new(
+                settings.preferred.into(),
+                core::web_search_chain::SearchOptions {
+                    max_results: (settings.max_results as usize).max(1),
+                    timeout_secs: settings.timeout_secs.max(1),
+                },
+                Arc::new(ForeignLoader(loader)),
+            )
+        });
+        let fetch = fetch.map(|settings| {
+            WebFetchTool::new(
+                fetch_options(settings.mode, settings.max_chars, settings.jina_api_key),
+                renderer.map(|r| {
+                    Arc::new(ForeignRenderer(r)) as Arc<dyn core::web_fetch_chain::PageRenderer>
+                }),
+            )
+        });
+        Arc::new(Self {
+            tools: core::tools::web::WebTools { search, fetch },
+        })
+    }
+}
+
+impl WebTools {
+    pub(crate) fn turn_tools(&self) -> core::tools::web::WebTools {
+        self.tools.clone()
+    }
+}
+
 /// Tokenize text for a local FTS message index (jieba search mode,
 /// space-joined). Pure function - callers persist the result in their
 /// platform-local `messages_fts` table.

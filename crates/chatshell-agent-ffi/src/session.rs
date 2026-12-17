@@ -662,6 +662,7 @@ impl From<TurnRequest> for CoreTurnRequest {
             max_turns: (value.max_turns as usize).max(1),
             stream_errors: chatshell_agent_core::conversation::StreamErrors::Log,
             ask_user: value.ask_user,
+            web: Default::default(),
         }
     }
 }
@@ -685,10 +686,13 @@ impl ChatShellSession {
 
     /// Start a turn; `platform_tools` runs the request's platform tools,
     /// `mcp` connects the request's MCP servers (core runs their tools),
-    /// `skills` serves the request's skills, and events arrive on `listener`
-    /// (text and reasoning deltas joined per frame, see `delta_batch`). With `reply`, the turn saves its reply
-    /// as it runs and reports `ReplyRecorded` before its terminal event.
+    /// `skills` serves the request's skills, `web` offers core's
+    /// `web_search` and `web_fetch` tools, and events arrive on `listener`
+    /// (text and reasoning deltas joined per frame, see `delta_batch`). With
+    /// `reply`, the turn saves its reply as it runs and reports
+    /// `ReplyRecorded` before its terminal event.
     /// Returns immediately.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_turn(
         &self,
         request: TurnRequest,
@@ -696,6 +700,7 @@ impl ChatShellSession {
         mcp: Option<Arc<crate::mcp_manager::McpManager>>,
         skills: Option<Arc<crate::skills::SkillLibrary>>,
         reply: Option<Arc<crate::store::ReplyRecording>>,
+        web: Option<Arc<crate::web::WebTools>>,
         listener: Arc<dyn TurnListener>,
     ) -> Arc<TurnHandle> {
         let permission = request.permission.clone().map(Into::into);
@@ -717,8 +722,12 @@ impl ChatShellSession {
             self.inner.runtime().clone(),
             crate::delta_batch::DELTA_WINDOW,
         );
+        let mut request: CoreTurnRequest = request.into();
+        if let Some(web) = &web {
+            request.web = web.turn_tools();
+        }
         let handle = self.inner.start_recorded_turn(
-            request.into(),
+            request,
             permission,
             Some(Arc::new(ForeignExecutor(platform_tools))),
             recorder,
@@ -1006,6 +1015,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             listener.clone(),
         );
         wait_finished(&handle, &listener);
@@ -1162,6 +1172,7 @@ mod tests {
             None,
             None,
             Some(store.record_reply(reply.id.clone())),
+            None,
             listener.clone(),
         );
         wait_finished(&handle, &listener);
@@ -1254,6 +1265,7 @@ mod tests {
                 ask_user: false,
             },
             Arc::new(NoTools),
+            None,
             None,
             None,
             None,
@@ -1380,6 +1392,7 @@ mod tests {
                 ask_user: false,
             },
             tools.clone(),
+            None,
             None,
             None,
             None,
@@ -1513,6 +1526,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             listener.clone(),
         );
         for _ in 0..1000 {
@@ -1563,6 +1577,131 @@ mod tests {
         assert!(requests[0].contains("\"ask_user\""), "{}", requests[0]);
         assert!(requests[1].contains("Blue"), "{}", requests[1]);
         assert!(requests[1].contains("answered"), "{}", requests[1]);
+    }
+
+    /// Serves every results page from another thread, as a WebView would.
+    struct DuckDuckGoPages(Mutex<Vec<String>>);
+    impl crate::web::ResultsPageLoader for DuckDuckGoPages {
+        fn load(
+            &self,
+            url: String,
+            _timeout_secs: u64,
+            completion: Arc<crate::web::ResultsPageCompletion>,
+        ) {
+            self.0.lock().unwrap().push(url);
+            std::thread::spawn(move || {
+                completion.succeed(
+                    r#"<div class="result"><h2 class="result__title"><a class="result__a"
+                    href="https://www.rust-lang.org/">Rust</a></h2>
+                    <a class="result__snippet">A language.</a></div>"#
+                        .into(),
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn core_runs_web_search_through_the_app_loader() {
+        let (url, server) = mock_chat_server(vec![
+            sse(&[
+                chunk(
+                    serde_json::json!({
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "index": 0, "id": "call_1", "type": "function",
+                            "function": { "name": "web_search",
+                                "arguments": "{\"query\":\"rust\"}" }
+                        }]
+                    }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("tool_calls")),
+            ]),
+            sse(&[
+                chunk(
+                    serde_json::json!({ "role": "assistant", "content": "Found it" }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("stop")),
+            ]),
+        ]);
+        let loader = Arc::new(DuckDuckGoPages(Mutex::new(Vec::new())));
+        let web = crate::web::WebTools::new(
+            Some(crate::web::WebSearchSettings {
+                preferred: crate::web::SearchEngine::DuckDuckGo,
+                max_results: 5,
+                timeout_secs: 5,
+            }),
+            Some(loader.clone()),
+            None,
+            None,
+        );
+        let listener = Arc::new(Collect(Mutex::new(Vec::new())));
+        let session = ChatShellSession::new();
+        let handle = session.start_turn(
+            TurnRequest {
+                provider: ProviderConfig {
+                    provider_type: "custom_openai".into(),
+                    api_key: Some("test-key".into()),
+                    base_url: Some(url),
+                    api_style: Some("chat_completions".into()),
+                },
+                model: "m".into(),
+                messages: vec![ChatMessage {
+                    role: MessageRole::User,
+                    content: "search rust".into(),
+                    reasoning_content: None,
+                    images: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                    tool_result_call_id: None,
+                }],
+                parameters: SamplingParameters {
+                    temperature: None,
+                    max_tokens: None,
+                    additional_params_json: None,
+                },
+                platform_tools: vec![],
+                max_turns: 8,
+                permission: None,
+                mcp_server_ids: vec![],
+                skill_ids: vec![],
+                ask_user: false,
+            },
+            Arc::new(NoTools),
+            None,
+            None,
+            None,
+            Some(web),
+            listener.clone(),
+        );
+        for _ in 0..1000 {
+            if handle.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let requests = server.join().unwrap();
+        let events = listener.0.lock().unwrap().clone();
+        assert!(
+            matches!(
+                events.last(),
+                Some(TurnEvent::Finished { content, .. }) if content == "Found it"
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            loader.0.lock().unwrap().as_slice(),
+            ["https://html.duckduckgo.com/html/?q=rust"]
+        );
+        // Core offered the tool and handed the formatted results back.
+        assert!(requests[0].contains("\"web_search\""), "{}", requests[0]);
+        assert!(!requests[0].contains("\"web_fetch\""), "{}", requests[0]);
+        assert!(
+            requests[1].contains("https://www.rust-lang.org/"),
+            "{}",
+            requests[1]
+        );
     }
 
     #[test]
@@ -1785,6 +1924,7 @@ mod tests {
             Some(manager),
             None,
             None,
+            None,
             listener.clone(),
         );
         for _ in 0..1000 {
@@ -1959,6 +2099,7 @@ mod tests {
             Arc::new(Recording(Mutex::new(Vec::new()))),
             None,
             Some(library),
+            None,
             None,
             listener.clone(),
         );
