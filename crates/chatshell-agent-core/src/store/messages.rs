@@ -810,11 +810,7 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<MessageSearchResult>> {
-        let tokenized_query = tokenizer::tokenize_query(query);
-        let query_terms: Vec<String> = tokenized_query
-            .split_whitespace()
-            .map(String::from)
-            .collect();
+        let query_terms = snippet::query_terms(query);
         let rows = self.search_message_rows(query, limit, offset).await?;
         Ok(rows
             .into_iter()

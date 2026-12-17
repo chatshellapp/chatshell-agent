@@ -138,7 +138,48 @@ pub struct MessageSearchHit {
     pub conversation_title: Option<String>,
     pub sender_type: String,
     pub content: String,
+    /// The content cut to the windows around the query's terms, matches
+    /// split out (desktop's `<mark>` snippet).
+    pub snippet: Vec<SnippetSegment>,
     pub created_at: String,
+}
+
+/// One run of a search-result snippet: a matched query term (`is_match`)
+/// or the text around one.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SnippetSegment {
+    pub text: String,
+    pub is_match: bool,
+}
+
+impl From<chatshell_agent_core::store::snippet::SnippetSegment> for SnippetSegment {
+    fn from(s: chatshell_agent_core::store::snippet::SnippetSegment) -> Self {
+        Self {
+            text: s.text,
+            is_match: s.is_match,
+        }
+    }
+}
+
+/// The search snippet of `content` for `query_terms`, as desktop builds it
+/// (at most six lines, one line of context, lines of at most 120 bytes).
+#[uniffi::export]
+pub fn build_snippet_segments(content: String, query_terms: Vec<String>) -> Vec<SnippetSegment> {
+    snippet_segments(&content, &query_terms)
+}
+
+fn snippet_segments(content: &str, query_terms: &[String]) -> Vec<SnippetSegment> {
+    use chatshell_agent_core::store::snippet;
+    snippet::build_snippet_segments(
+        content,
+        query_terms,
+        snippet::DEFAULT_MAX_LINES,
+        snippet::DEFAULT_CONTEXT_LINES,
+        snippet::DEFAULT_MAX_LINE_LENGTH,
+    )
+    .into_iter()
+    .map(Into::into)
+    .collect()
 }
 
 /// A conversation whose title matches a search.
@@ -2182,10 +2223,12 @@ impl ChatShellStore {
         limit: u32,
     ) -> Result<Vec<MessageSearchHit>, StoreError> {
         let db = self.db.clone();
+        let terms = chatshell_agent_core::store::snippet::query_terms(&query);
         Ok(
             blocking(async move { db.search_message_rows(&query, i64::from(limit), 0).await })?
                 .into_iter()
                 .map(|row| MessageSearchHit {
+                    snippet: snippet_segments(&row.content, &terms),
                     message_id: row.message_id,
                     conversation_id: row.conversation_id,
                     conversation_title: row.conversation_title,
@@ -3040,6 +3083,14 @@ mod tests {
         let hits = store.search_messages("zebra".into(), 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].content, "the zebra crossing");
+        assert_eq!(
+            hits[0].snippet,
+            vec![
+                SnippetSegment { text: "the ".into(), is_match: false },
+                SnippetSegment { text: "zebra".into(), is_match: true },
+                SnippetSegment { text: " crossing".into(), is_match: false },
+            ]
+        );
         let titles = store.search_conversations("Zeb".into(), 5).unwrap();
         assert_eq!(titles[0].id, conversation.id);
         store.reconcile_search_index().unwrap();

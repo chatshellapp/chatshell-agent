@@ -1,3 +1,8 @@
+//! Search-result snippets: the lines of a message around the query's
+//! terms, long lines cut to the windows around their matches. Desktop
+//! renders them as HTML with `<mark>` tags ([`build_snippet`]); the mobile
+//! apps render [`SnippetSegment`] runs natively ([`build_snippet_segments`]).
+
 use regex::Regex;
 
 const SNIPPET_CONTEXT_LINES: usize = 1;
@@ -28,7 +33,38 @@ fn ceil_char_boundary(s: &str, index: usize) -> usize {
     i
 }
 
+/// Defaults every caller uses: at most six lines, one line of context
+/// around a match, lines of at most 120 bytes.
+pub const DEFAULT_MAX_LINES: usize = SNIPPET_MAX_LINES;
+pub const DEFAULT_CONTEXT_LINES: usize = SNIPPET_CONTEXT_LINES;
+pub const DEFAULT_MAX_LINE_LENGTH: usize = SNIPPET_MAX_LINE_LENGTH;
+
+/// One run of a snippet: a matched query term (`is_match`) or the text
+/// around one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnippetSegment {
+    pub text: String,
+    pub is_match: bool,
+}
+
+/// The highlight terms of a search query: its tokenized terms, the same
+/// segmentation the search index uses.
+pub fn query_terms(query: &str) -> Vec<String> {
+    crate::tokenizer::tokenize_query(query)
+        .split_whitespace()
+        .map(String::from)
+        .collect()
+}
+
 fn strip_markdown(text: &str) -> String {
+    escape_angle_brackets(&strip_markdown_syntax(text))
+}
+
+fn escape_angle_brackets(text: &str) -> String {
+    text.replace("<", "&lt;").replace(">", "&gt;")
+}
+
+fn strip_markdown_syntax(text: &str) -> String {
     let t = text
         .replace("```", "\n")
         .replace("**", "")
@@ -49,11 +85,10 @@ fn strip_markdown(text: &str) -> String {
     };
     // Remove # headings
     let headings = Regex::new(r"^#+\s*").ok();
-    let t = match &headings {
+    match &headings {
         Some(re) => re.replace_all(&t, "").to_string(),
         None => t,
-    };
-    t.replace("<", "&lt;").replace(">", "&gt;")
+    }
 }
 
 fn normalize_text(text: &str) -> String {
@@ -83,21 +118,65 @@ pub fn build_snippet(
     context_lines: usize,
     max_line_length: usize,
 ) -> String {
+    let terms = non_empty_terms(query_terms);
+    let plain = snippet_text(
+        &strip_markdown(content),
+        &terms,
+        max_lines,
+        context_lines,
+        max_line_length,
+    );
+    highlight_terms(&plain, &terms)
+}
+
+/// The same snippet as [`build_snippet`], as plain-text runs with the
+/// matches split out instead of HTML. Matches keep the content's own case.
+pub fn build_snippet_segments(
+    content: &str,
+    query_terms: &[String],
+    max_lines: usize,
+    context_lines: usize,
+    max_line_length: usize,
+) -> Vec<SnippetSegment> {
+    let terms = non_empty_terms(query_terms);
+    let plain = snippet_text(
+        &strip_markdown_syntax(content),
+        &terms,
+        max_lines,
+        context_lines,
+        max_line_length,
+    );
+    if plain.is_empty() {
+        return Vec::new();
+    }
+    segments(&plain, &terms)
+}
+
+fn non_empty_terms(query_terms: &[String]) -> Vec<&str> {
+    query_terms
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .collect()
+}
+
+/// The snippet lines of already-stripped `stripped`, joined, unhighlighted.
+fn snippet_text(
+    stripped: &str,
+    non_empty_terms: &[&str],
+    max_lines: usize,
+    context_lines: usize,
+    max_line_length: usize,
+) -> String {
     let max_lines = max_lines.min(SNIPPET_MAX_LINES);
     let context_lines = context_lines.min(SNIPPET_CONTEXT_LINES);
     let max_line_length = max_line_length.min(SNIPPET_MAX_LINE_LENGTH);
 
-    let normalized = normalize_text(&strip_markdown(content));
+    let normalized = normalize_text(stripped);
     let lines: Vec<&str> = normalized.lines().collect();
     if lines.is_empty() {
         return String::new();
     }
-
-    let non_empty_terms: Vec<&str> = query_terms
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .collect();
 
     let mut matched_line_indexes: Vec<usize> = Vec::new();
     if !non_empty_terms.is_empty() {
@@ -144,7 +223,7 @@ pub fn build_snippet(
                 break;
             }
             let line = lines.get(i).copied().unwrap_or("");
-            let snippet_line = build_line_snippet(line, &non_empty_terms, max_line_length);
+            let snippet_line = build_line_snippet(line, non_empty_terms, max_line_length);
             output_lines.push(snippet_line);
         }
     }
@@ -156,8 +235,7 @@ pub fn build_snippet(
         output_lines.push("...".to_string());
     }
 
-    let plain = output_lines.join("\n");
-    highlight_terms(&plain, &non_empty_terms)
+    output_lines.join("\n")
 }
 
 fn build_line_snippet(line: &str, terms: &[&str], max_len: usize) -> String {
@@ -229,6 +307,82 @@ fn highlight_terms(text: &str, terms: &[&str]) -> String {
     for term in terms {
         let replacement = format!("<mark>{}</mark>", escape_html(term));
         out = replace_ignore_case(&out, term, &replacement);
+    }
+    out
+}
+
+/// Byte ranges of every case-insensitive match of `term` in `text`,
+/// non-overlapping per term, on character boundaries of `text`.
+fn match_ranges(text: &str, term: &str) -> Vec<(usize, usize)> {
+    let needle: Vec<char> = term.to_lowercase().chars().collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    'outer: while i < chars.len() {
+        // Walk text characters, lowercased, against the needle; a match
+        // must end on a character boundary of the original text.
+        let mut matched = 0;
+        let mut j = i;
+        while matched < needle.len() {
+            let Some(&(_, c)) = chars.get(j) else {
+                i += 1;
+                continue 'outer;
+            };
+            for lower in c.to_lowercase() {
+                if needle.get(matched) != Some(&lower) {
+                    i += 1;
+                    continue 'outer;
+                }
+                matched += 1;
+            }
+            j += 1;
+        }
+        let start = chars[i].0;
+        let end = chars.get(j).map_or(text.len(), |&(at, _)| at);
+        ranges.push((start, end));
+        i = j;
+    }
+    ranges
+}
+
+/// `text` split into plain runs and the matches of `terms`; overlapping or
+/// touching matches form one run.
+fn segments(text: &str, terms: &[&str]) -> Vec<SnippetSegment> {
+    let mut ranges: Vec<(usize, usize)> = terms.iter().flat_map(|t| match_ranges(text, t)).collect();
+    ranges.sort_by_key(|r| r.0);
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    for (start, end) in merged {
+        if cursor < start {
+            out.push(SnippetSegment {
+                text: text[cursor..start].to_string(),
+                is_match: false,
+            });
+        }
+        out.push(SnippetSegment {
+            text: text[start..end].to_string(),
+            is_match: true,
+        });
+        cursor = end;
+    }
+    if cursor < text.len() {
+        out.push(SnippetSegment {
+            text: text[cursor..].to_string(),
+            is_match: false,
+        });
     }
     out
 }
@@ -528,6 +682,43 @@ mod tests {
             highlight_terms("x A&B y", &["a&b"]),
             "x <mark>a&amp;b</mark> y"
         );
+    }
+
+    fn seg(text: &str, is_match: bool) -> SnippetSegment {
+        SnippetSegment {
+            text: text.to_string(),
+            is_match,
+        }
+    }
+
+    #[test]
+    fn segments_split_matches_keeping_the_content_case() {
+        let out = build_snippet_segments("one MATCH two\nx\ny\nz\nanother match end", &terms(&["match"]), 6, 1, 120);
+        assert_eq!(
+            out,
+            vec![
+                seg("one ", false),
+                seg("MATCH", true),
+                seg(" two\nx\n...\nz\nanother ", false),
+                seg("match", true),
+                seg(" end", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn segments_keep_angle_brackets_and_merge_overlaps() {
+        let out = build_snippet_segments("a <b> **bold**", &terms(&["bo", "old"]), 6, 1, 120);
+        assert_eq!(out, vec![seg("a <b> ", false), seg("bold", true)]);
+        assert!(build_snippet_segments("", &terms(&["x"]), 6, 1, 120).is_empty());
+        assert_eq!(build_snippet_segments("plain", &[], 6, 1, 120), vec![seg("plain", false)]);
+    }
+
+    #[test]
+    fn match_ranges_follow_character_boundaries() {
+        assert_eq!(match_ranges("\u{C7}A va \u{E7}a", "\u{E7}a"), vec![(0, 3), (7, 10)]);
+        assert_eq!(match_ranges("abc", "abcd"), vec![]);
+        assert_eq!(match_ranges("aaa", "aa"), vec![(0, 2)]);
     }
 
     #[test]
