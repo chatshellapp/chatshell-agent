@@ -89,6 +89,22 @@ impl SessionGate {
         &self.review
     }
 
+    /// Pending approval prompts, for a host that builds its own gates
+    /// (desktop's `PermissionGate::with_environment`).
+    pub fn registry(&self) -> &Arc<ApprovalRegistry> {
+        &self.registry
+    }
+
+    /// Chat grants per conversation, for a host that builds its own gates.
+    pub fn grants(&self) -> &GrantStore {
+        &self.grants
+    }
+
+    /// Forget a conversation's chat grants (its approval mode changed).
+    pub fn forget_grants(&self, conversation_id: &str) {
+        crate::gate::forget_conversation_grants(&self.grants, conversation_id);
+    }
+
     /// Deliver the user's answer to a pending prompt. False when the
     /// request is unknown or already answered.
     pub fn answer(&self, request_id: &str, answer: ApprovalAnswer) -> bool {
