@@ -1,8 +1,9 @@
 //! Web fetch - HTTP + Jina Reader, shared across desktop and iOS.
 //!
-//! Extracted from desktop's `src-tauri/src/web_fetch/`. Only the HTTP and
-//! Jina paths are shared; the headless-browser / WebView path stays
-//! platform-specific (desktop uses headless Chrome, iOS uses WKWebView).
+//! Extracted from desktop's `src-tauri/src/web_fetch/`. The HTTP and Jina
+//! paths are shared; rendering in a browser stays with the app (desktop
+//! uses headless Chrome, the mobile apps a WebView), and the mobile chain
+//! that decides between them is [`crate::web_fetch_chain`].
 //!
 //! The extraction pipeline uses the same crates as desktop:
 //! - `scraper` for HTML parsing (CSS selectors)
@@ -32,7 +33,7 @@ pub struct FetchedResource {
 }
 
 impl FetchedResource {
-    fn error(url: &str, mime_type: &str, error: &str) -> Self {
+    pub fn error(url: &str, mime_type: &str, error: &str) -> Self {
         Self {
             url: url.to_string(),
             title: None,
@@ -71,10 +72,47 @@ const JINA_READER_BASE_URL: &str = "https://r.jina.ai/";
 /// and converts it to markdown. For JSON/XML/text, formats as a code block.
 /// Returns an error result if the fetch fails.
 pub async fn fetch_http(url: &str, max_chars: Option<usize>) -> FetchedResource {
+    probe_http(url, max_chars).await.resource
+}
+
+/// What plain HTTP made of a page, for the fetch chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpVerdict {
+    /// Usable as is.
+    Done,
+    /// The request failed or the server refused (network error, non-2xx):
+    /// a browser may still get the page.
+    Failed,
+    /// A 200 HTML page whose content is built client-side (JS shell, a
+    /// JS-gate notice, navigation only): a browser should render it; the
+    /// extracted text is kept as a partial fallback.
+    JsShell,
+}
+
+/// [`fetch_http`] with the verdict the fetch chain escalates on.
+#[derive(Debug, Clone)]
+pub struct HttpProbe {
+    pub resource: FetchedResource,
+    pub verdict: HttpVerdict,
+}
+
+pub async fn probe_http(url: &str, max_chars: Option<usize>) -> HttpProbe {
     tracing::info!("Fetching via HTTP: {}", url);
+    let done = |resource| HttpProbe {
+        resource,
+        verdict: HttpVerdict::Done,
+    };
+    let failed = |resource| HttpProbe {
+        resource,
+        verdict: HttpVerdict::Failed,
+    };
 
     if Url::parse(url).is_err() {
-        return FetchedResource::error(url, "", &format!("Invalid URL: {url}"));
+        return done(FetchedResource::error(
+            url,
+            "",
+            &format!("Invalid URL: {url}"),
+        ));
     }
 
     let response = match HTTP_CLIENT
@@ -85,12 +123,20 @@ pub async fn fetch_http(url: &str, max_chars: Option<usize>) -> FetchedResource 
     {
         Ok(r) => r,
         Err(e) => {
-            return FetchedResource::error(url, "", &format!("HTTP request failed: {e}"));
+            return failed(FetchedResource::error(
+                url,
+                "",
+                &format!("HTTP request failed: {e}"),
+            ));
         }
     };
 
     if !response.status().is_success() {
-        return FetchedResource::error(url, "", &format!("HTTP error: {}", response.status()));
+        return failed(FetchedResource::error(
+            url,
+            "",
+            &format!("HTTP error: {}", response.status()),
+        ));
     }
 
     let content_type = response
@@ -110,17 +156,33 @@ pub async fn fetch_http(url: &str, max_chars: Option<usize>) -> FetchedResource 
     let raw = match response.bytes().await {
         Ok(c) => c,
         Err(e) => {
-            return FetchedResource::error(url, &mime_type, &format!("Failed to read body: {e}"));
+            return done(FetchedResource::error(
+                url,
+                &mime_type,
+                &format!("Failed to read body: {e}"),
+            ));
         }
     };
     let body = decode_body_bytes(&raw, &content_type);
 
     if mime_type.contains("html") {
-        process_html(url, &body, &mime_type, max_chars)
+        let resource = process_html(url, &body, &mime_type, max_chars);
+        let extracted = resource.content.chars().count();
+        let shell = resource.extraction_error.is_none()
+            && (crate::spa_detect::looks_like_js_shell(&body, extracted)
+                || crate::spa_detect::has_low_quality_text(&resource.content));
+        HttpProbe {
+            resource,
+            verdict: if shell {
+                HttpVerdict::JsShell
+            } else {
+                HttpVerdict::Done
+            },
+        }
     } else {
         // JSON is pretty-printed; XML and everything else pass through as text.
         let is_json = mime_type.contains("json");
-        process_text(url, &body, &mime_type, max_chars, is_json)
+        done(process_text(url, &body, &mime_type, max_chars, is_json))
     }
 }
 

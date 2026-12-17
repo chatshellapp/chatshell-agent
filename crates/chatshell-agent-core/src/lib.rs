@@ -39,6 +39,7 @@ pub mod shell_dialect;
 pub mod shell_env;
 pub mod shell_resolver;
 pub mod snapcompact;
+pub mod spa_detect;
 pub mod store;
 pub mod svg_figure;
 pub mod sync;
@@ -55,6 +56,7 @@ pub mod types;
 pub mod video;
 pub mod visual_output;
 pub mod web_fetch;
+pub mod web_fetch_chain;
 pub mod web_search;
 
 pub use agent::{create_http_client, generation_options, http_transport};

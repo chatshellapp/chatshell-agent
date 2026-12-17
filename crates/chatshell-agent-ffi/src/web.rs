@@ -71,6 +71,145 @@ pub fn resolve_duckduckgo_redirect_url(href: String) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// The fetch chain (core `web_fetch_chain`): HTTP, the app's browser, Jina.
+// ---------------------------------------------------------------------------
+
+/// Which tiers `fetch_web` may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum WebFetchMode {
+    /// HTTP, then the app's renderer (a refused page or a JS shell), then
+    /// Jina Reader when a key is given.
+    Auto,
+    HttpOnly,
+    RendererOnly,
+    JinaOnly,
+}
+
+/// Renders a page in the app's browser (a WebView) and extracts it. Must
+/// answer through `completion` exactly once, from any thread.
+#[uniffi::export(with_foreign)]
+pub trait PageRenderer: Send + Sync {
+    fn render(&self, url: String, max_chars: Option<u64>, completion: Arc<PageRenderCompletion>);
+}
+
+/// The reply channel for one `PageRenderer::render` call.
+#[derive(uniffi::Object)]
+pub struct PageRenderCompletion {
+    url: String,
+    sender: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<core::FetchedResource>>>,
+}
+
+#[uniffi::export]
+impl PageRenderCompletion {
+    /// The rendered page (an `extraction_error` counts as a failure).
+    /// `false` when already answered.
+    pub fn succeed(&self, resource: FetchedResource) -> bool {
+        self.send(resource.into())
+    }
+
+    /// The page could not be rendered. `false` when already answered.
+    pub fn fail(&self, message: String) -> bool {
+        self.send(core::FetchedResource::error(&self.url, "", &message))
+    }
+}
+
+impl PageRenderCompletion {
+    fn send(&self, resource: core::FetchedResource) -> bool {
+        self.sender
+            .lock()
+            .take()
+            .is_some_and(|sender| sender.send(resource).is_ok())
+    }
+}
+
+struct ForeignRenderer(Arc<dyn PageRenderer>);
+
+impl core::web_fetch_chain::PageRenderer for ForeignRenderer {
+    fn render(
+        &self,
+        url: String,
+        max_chars: Option<usize>,
+    ) -> futures::future::BoxFuture<'static, core::FetchedResource> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let completion = Arc::new(PageRenderCompletion {
+            url: url.clone(),
+            sender: parking_lot::Mutex::new(Some(tx)),
+        });
+        self.0
+            .render(url.clone(), max_chars.map(|n| n as u64), completion);
+        Box::pin(async move {
+            rx.await.unwrap_or_else(|_| {
+                core::FetchedResource::error(&url, "", "The browser closed without a result")
+            })
+        })
+    }
+}
+
+fn fetch_options(
+    mode: WebFetchMode,
+    max_chars: Option<u64>,
+    jina_api_key: Option<String>,
+) -> core::web_fetch_chain::FetchOptions {
+    use core::web_fetch_chain::FetchMode;
+    core::web_fetch_chain::FetchOptions {
+        mode: match mode {
+            WebFetchMode::Auto => FetchMode::Auto,
+            WebFetchMode::HttpOnly => FetchMode::HttpOnly,
+            WebFetchMode::RendererOnly => FetchMode::RendererOnly,
+            WebFetchMode::JinaOnly => FetchMode::JinaOnly,
+        },
+        max_chars: max_chars.map(|n| n as usize),
+        jina_api_key: jina_api_key.filter(|key| !key.trim().is_empty()),
+    }
+}
+
+/// Fetch one page through the shared chain; `renderer` is the app's
+/// browser (none: the browser tier is skipped).
+#[uniffi::export]
+pub async fn fetch_web(
+    url: String,
+    mode: WebFetchMode,
+    max_chars: Option<u64>,
+    jina_api_key: Option<String>,
+    renderer: Option<Arc<dyn PageRenderer>>,
+) -> FetchedResource {
+    let mut pages =
+        fetch_web_pages(vec![url.clone()], mode, max_chars, jina_api_key, renderer).await;
+    pages
+        .pop()
+        .unwrap_or_else(|| core::FetchedResource::error(&url, "", "Runtime dropped").into())
+}
+
+/// Fetch several pages, four at a time; the results keep the order of
+/// `urls`.
+#[uniffi::export]
+pub async fn fetch_web_pages(
+    urls: Vec<String>,
+    mode: WebFetchMode,
+    max_chars: Option<u64>,
+    jina_api_key: Option<String>,
+    renderer: Option<Arc<dyn PageRenderer>>,
+) -> Vec<FetchedResource> {
+    let options = fetch_options(mode, max_chars, jina_api_key);
+    let renderer = renderer
+        .map(|r| Arc::new(ForeignRenderer(r)) as Arc<dyn core::web_fetch_chain::PageRenderer>);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let count = urls.len();
+    let requested = urls.clone();
+    RUNTIME.spawn(async move {
+        let pages = core::web_fetch_chain::fetch_pages(urls, options, renderer).await;
+        let _ = tx.send(pages);
+    });
+    match rx.await {
+        Ok(pages) if pages.len() == count => pages.into_iter().map(Into::into).collect(),
+        _ => requested
+            .iter()
+            .map(|url| core::FetchedResource::error(url, "", "Runtime dropped").into())
+            .collect(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Web search - Yahoo/Bing parsing (sync, pure functions).
 // ---------------------------------------------------------------------------
 
@@ -117,4 +256,70 @@ pub fn tokenize_for_search(text: String) -> String {
 #[uniffi::export]
 pub fn tokenize_query(query: String) -> String {
     core::tokenizer::tokenize_query(&query)
+}
+
+#[cfg(test)]
+mod fetch_chain_tests {
+    use super::*;
+
+    /// Renders every page from another thread, as a WebView would.
+    struct Threaded;
+
+    impl PageRenderer for Threaded {
+        fn render(&self, url: String, _max: Option<u64>, completion: Arc<PageRenderCompletion>) {
+            std::thread::spawn(move || {
+                assert!(completion.succeed(FetchedResource {
+                    url,
+                    title: None,
+                    description: None,
+                    content: "rendered".into(),
+                    mime_type: "text/markdown".into(),
+                    extraction_error: None,
+                }));
+                assert!(!completion.fail("late".into()), "answered once");
+            });
+        }
+    }
+
+    /// Never answers: the completion is dropped.
+    struct Dropping;
+
+    impl PageRenderer for Dropping {
+        fn render(&self, _url: String, _max: Option<u64>, _completion: Arc<PageRenderCompletion>) {}
+    }
+
+    fn unreachable_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/page", listener.local_addr().unwrap());
+        drop(listener);
+        url
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_page_comes_from_the_app_browser() {
+        let url = unreachable_url();
+        let page = fetch_web(
+            url.clone(),
+            WebFetchMode::Auto,
+            None,
+            None,
+            Some(Arc::new(Threaded)),
+        )
+        .await;
+        assert_eq!(page.content, "rendered");
+
+        let pages = fetch_web_pages(
+            vec![url.clone(), url.clone()],
+            WebFetchMode::Auto,
+            None,
+            None,
+            Some(Arc::new(Dropping)),
+        )
+        .await;
+        assert_eq!(pages.len(), 2);
+        assert_eq!(
+            pages[0].extraction_error.as_deref(),
+            Some("The browser closed without a result")
+        );
+    }
 }
