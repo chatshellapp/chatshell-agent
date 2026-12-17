@@ -28,6 +28,7 @@ pub mod pdf_text;
 pub mod permission;
 pub mod permission_store;
 pub mod powershell_security;
+pub mod process_model;
 pub mod process_api;
 pub mod provider_auth;
 pub mod provider_catalog;
