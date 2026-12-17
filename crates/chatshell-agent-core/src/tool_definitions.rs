@@ -20,12 +20,16 @@ pub fn builtin_tool_definitions() -> Vec<ClientToolDefinition> {
 }
 
 pub fn web_search_definition() -> ClientToolDefinition {
+    // No engine parameter: the model has no basis for choosing between
+    // scraping targets, and the user's engine plus the automatic fallback
+    // already cover availability. A `provider` argument is still honored.
     ClientToolDefinition {
         name: "web_search".to_string(),
         description: "Search the web for information using a search engine. \
             Returns a list of relevant search results with titles, URLs, and snippets. \
-            If the provider fails or returns nothing, the other providers are tried. \
-            Use this when you need to find current information, facts, or references from the web."
+            Engines fall back automatically when one is blocked or returns nothing; \
+            the response names the engine that served the results. \
+            Use web_fetch on a result URL to read the full page."
             .to_string(),
         parameters_json: serde_json::json!({
             "type": "object",
@@ -37,11 +41,6 @@ pub fn web_search_definition() -> ClientToolDefinition {
                 "max_results": {
                     "type": "number",
                     "description": "Maximum number of results to return (default: 5)"
-                },
-                "provider": {
-                    "type": "string",
-                    "enum": ["duckduckgo", "yahoo", "bing"],
-                    "description": "Search provider to use (defaults to the user's configured engine)"
                 }
             },
             "required": ["query"]
@@ -64,10 +63,15 @@ pub fn ask_user_definition() -> ClientToolDefinition {
 pub fn web_fetch_definition() -> ClientToolDefinition {
     ClientToolDefinition {
         name: "web_fetch".to_string(),
-        description: "Fetch and extract the main content from a web page. \
-            Returns the page title and cleaned text content suitable for reading. \
-            Use this to read articles, documentation, blog posts, or any web page content. \
-            The content is extracted using readability algorithms to remove ads and navigation."
+        description: "Fetch a web page and return its readable content. \
+            Returns the page title, a fetch report (which retrieval tier produced it, whether a \
+            browser escalation happened, whether the content is partial), and cleaned text. \
+            Use this to read articles, documentation, blog posts, or any web page. \
+            mode=\"auto\" (default) follows the configured strategy: plain HTTP, then a browser \
+            tier for JavaScript shells. Use mode=\"http_only\" to skip the browser chain, or \
+            mode=\"raw\" to get the HTTP body without readability extraction when extraction \
+            drops the part you need. \
+            Direct image URLs are not extracted; call the read tool on the URL instead."
             .to_string(),
         parameters_json: serde_json::json!({
             "type": "object",
@@ -79,6 +83,11 @@ pub fn web_fetch_definition() -> ClientToolDefinition {
                 "max_chars": {
                     "type": "number",
                     "description": "Maximum characters to return (default: 50000). Use smaller values for quick summaries."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["auto", "http_only", "raw"],
+                    "description": "Retrieval mode. auto: configured strategy with browser fallback. http_only: plain HTTP, no browser. raw: HTTP body without extraction."
                 }
             },
             "required": ["url"]

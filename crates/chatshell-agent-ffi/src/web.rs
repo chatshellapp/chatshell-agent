@@ -202,6 +202,16 @@ pub fn parse_search_results(engine: SearchEngine, html: String, max: u64) -> Vec
         .collect()
 }
 
+/// The results in a stored `web_search` tool output, for the result list
+/// in a tool-call card. Reads the current markdown and the older plain list.
+#[uniffi::export]
+pub fn parse_web_search_output(output: String) -> Vec<SearchResult> {
+    core::tools::web::parse_search_output(&output)
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
 /// An engine that did not answer the query: "no results", or why its page
 /// did not load.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

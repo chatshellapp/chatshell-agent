@@ -1,20 +1,27 @@
-//! The mobile apps' `web_search` and `web_fetch` tools, run by core over
+//! The `web_search` and `web_fetch` tools every app runs, over
 //! [`crate::web_search_chain`] and [`crate::web_fetch_chain`]. The app
-//! supplies only its browser: a results-page loader for search and a page
-//! renderer for fetch.
+//! supplies only its browsers: results-page loaders for search and page
+//! renderers for fetch, in the order to try them (desktop: Obscura, the
+//! system WebView, headless Chrome; mobile: the WebView).
 
 use std::sync::Arc;
 
 use rig::tool::{Tool, ToolContext, ToolErrorKind, ToolExecutionError};
 use serde_json::Value;
 
-use crate::web_fetch_chain::{FetchOptions, PageRenderer, fetch_page};
+use crate::SearchResult;
+use crate::web_fetch::FetchedWebResource;
+use crate::web_fetch_chain::{FetchMode, FetchOptions, PageRenderer, fetch_resource};
 use crate::web_search_chain::{
-    ResultsPageLoader, SearchEngine, SearchError, SearchOptions, search_with_fallback,
+    ResultsPageLoader, SearchEngine, SearchError, SearchOptions, SearchOutcome, search_with_tiers,
 };
 
+/// Results per search when the app does not set a number.
+pub const DEFAULT_SEARCH_RESULTS: usize = 5;
 /// The most results one call may ask for.
 const MAX_SEARCH_RESULTS: usize = 20;
+/// Characters per fetch when neither the model nor the app sets a limit.
+pub const DEFAULT_FETCH_CHARS: usize = 50_000;
 /// The most characters one fetch may ask for.
 const MAX_FETCH_CHARS: usize = 100_000;
 
@@ -53,26 +60,44 @@ fn positive_arg(args: &Value, key: &str) -> Option<usize> {
         .map(|n| n as usize)
 }
 
-/// `web_search`: the user's engine first (or the one the model names),
-/// then the others.
+// ---------------------------------------------------------------------------
+// web_search
+// ---------------------------------------------------------------------------
+
+/// `web_search`: the user's engine first, then the others. The model may
+/// still pass `provider` (not advertised: engine choice is a setting).
 #[derive(Clone)]
 pub struct WebSearchTool {
     preferred: SearchEngine,
     options: SearchOptions,
-    loader: Arc<dyn ResultsPageLoader>,
+    loaders: Vec<Arc<dyn ResultsPageLoader>>,
 }
 
 impl WebSearchTool {
+    /// One page loader (the mobile apps' WebView).
     pub fn new(
         preferred: SearchEngine,
         options: SearchOptions,
         loader: Arc<dyn ResultsPageLoader>,
     ) -> Self {
+        Self::with_tiers(preferred, options, vec![loader])
+    }
+
+    /// Several page loaders, tried in order for each engine.
+    pub fn with_tiers(
+        preferred: SearchEngine,
+        options: SearchOptions,
+        loaders: Vec<Arc<dyn ResultsPageLoader>>,
+    ) -> Self {
         Self {
             preferred,
             options,
-            loader,
+            loaders,
         }
+    }
+
+    pub fn preferred(&self) -> SearchEngine {
+        self.preferred
     }
 }
 
@@ -120,16 +145,22 @@ impl Tool for WebSearchTool {
             .and_then(engine_named)
             .unwrap_or(self.preferred);
         let mut options = self.options.clone();
-        if let Some(max) = positive_arg(&args, "max_results") {
-            options.max_results = max.min(MAX_SEARCH_RESULTS);
-        }
-        tracing::info!("🔧 [tool-call] web_search via {}", preferred.display_name());
-        let outcome = search_with_fallback(query, preferred, &options, self.loader.as_ref())
+        options.max_results = positive_arg(&args, "max_results")
+            .unwrap_or(self.options.max_results)
+            .min(MAX_SEARCH_RESULTS);
+        tracing::info!(
+            "🔧 [tool-call] web_search: query=\"{query}\" max_results={} via {}",
+            options.max_results,
+            preferred.display_name()
+        );
+        let loaders: Vec<&dyn ResultsPageLoader> =
+            self.loaders.iter().map(|l| l.as_ref()).collect();
+        let outcome = search_with_tiers(query, preferred, &options, &loaders)
             .await
             .map_err(|error| match error {
                 SearchError::InvalidQuery => invalid_args("the search query is empty"),
                 SearchError::AllEnginesFailed(failures) => WebToolError(format!(
-                    "every search engine failed: {}",
+                    "All search engines failed: {}",
                     failures
                         .iter()
                         .map(|f| format!("{} ({})", f.engine.display_name(), f.reason))
@@ -137,33 +168,238 @@ impl Tool for WebSearchTool {
                         .join(", ")
                 )),
             })?;
-        Ok(format_search_results(query, &outcome.results))
+        tracing::info!(
+            "🔧 [tool-result] web_search: returned {} results from {}",
+            outcome.results.len(),
+            outcome.engine.display_name()
+        );
+        Ok(format_search_outcome(query, &outcome))
     }
 }
 
-/// The result list the apps' tool-call views parse.
-pub fn format_search_results(query: &str, results: &[crate::SearchResult]) -> String {
-    if results.is_empty() {
-        return format!("No results found for '{query}'.");
+/// The search results as the model (and the apps' result views) read them.
+pub fn format_search_outcome(query: &str, outcome: &SearchOutcome) -> String {
+    let engine = outcome.engine.display_name();
+    let mut output = format!(
+        "## Search Results for: \"{query}\"\n\n**Provider:** {engine}\n**Results Found:** {}\n\n",
+        outcome.results.len()
+    );
+    if !outcome.failures.is_empty() {
+        let attempted: Vec<String> = outcome
+            .failures
+            .iter()
+            .map(|f| format!("{} ({})", f.engine.display_name(), f.reason))
+            .collect();
+        output.push_str(&format!(
+            "**Note:** Earlier engines returned nothing: {}. These results came from {engine}.\n\n",
+            attempted.join(", ")
+        ));
     }
+    if outcome.results.is_empty() {
+        output.push_str("No results found for this query.\n");
+    }
+    for (i, result) in outcome.results.iter().enumerate() {
+        output.push_str(&format!(
+            "### {}. {}\n**URL:** {}\n\n{}\n\n---\n\n",
+            i + 1,
+            result.title,
+            result.url,
+            result.snippet
+        ));
+    }
+    output
+}
+
+/// The results in a stored `web_search` output, for the apps' result
+/// views. Reads [`format_search_outcome`]'s markdown and the older plain
+/// list ("N. title", the URL, then the snippet, entries separated by a
+/// blank line) that conversations saved before it.
+pub fn parse_search_output(output: &str) -> Vec<SearchResult> {
+    let markdown = output.starts_with("## Search Results for:")
+        || output.lines().any(|line| line.starts_with("### "));
+    if markdown {
+        parse_markdown_results(output)
+    } else {
+        parse_plain_results(output)
+    }
+}
+
+/// "N. " at the start of a title; anchored, so "Dr. Who" and "Node.js"
+/// keep their dots.
+fn strip_number_marker(title: &str) -> &str {
+    let digits = title.len() - title.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if digits == 0 {
+        return title;
+    }
+    match title[digits..].strip_prefix('.') {
+        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+        _ => title,
+    }
+}
+
+fn parse_markdown_results(output: &str) -> Vec<SearchResult> {
+    let mut results = Vec::new();
+    let mut current: Option<(SearchResult, Vec<&str>)> = None;
+    let mut finish = |entry: Option<(SearchResult, Vec<&str>)>| {
+        if let Some((mut result, snippet)) = entry {
+            result.snippet = snippet.join(" ");
+            results.push(result);
+        }
+    };
+    for line in output.lines() {
+        if let Some(title) = line.strip_prefix("### ") {
+            finish(current.take());
+            let result = SearchResult {
+                title: strip_number_marker(title.trim()).to_string(),
+                url: String::new(),
+                snippet: String::new(),
+            };
+            current = Some((result, Vec::new()));
+            continue;
+        }
+        let Some((result, snippet)) = current.as_mut() else {
+            continue;
+        };
+        let line = line.trim();
+        if let Some(url) = line.strip_prefix("**URL:**") {
+            result.url = url.trim().to_string();
+        } else if !line.is_empty() && line != "---" {
+            snippet.push(line);
+        }
+    }
+    finish(current);
     results
-        .iter()
-        .enumerate()
-        .map(|(i, r)| format!("{}. {}\n   {}\n   {}", i + 1, r.title, r.url, r.snippet))
-        .collect::<Vec<_>>()
-        .join("\n\n")
 }
 
-/// `web_fetch`: HTTP, then the app's renderer, then Jina with a key.
+fn parse_plain_results(output: &str) -> Vec<SearchResult> {
+    output
+        .split("\n\n")
+        .filter_map(|block| {
+            let lines: Vec<&str> = block
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            // A single line is a message ("No results found ..."), not a result.
+            if lines.len() < 2 {
+                return None;
+            }
+            Some(SearchResult {
+                title: strip_number_marker(lines[0]).to_string(),
+                url: lines[1].to_string(),
+                snippet: lines[2..].join(" "),
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// web_fetch
+// ---------------------------------------------------------------------------
+
+/// The retrieval mode the model picks per call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WebFetchMode {
+    /// The app's configured chain: HTTP, then its browsers (or Jina).
+    #[default]
+    Auto,
+    /// Plain HTTP with extraction, no browser.
+    HttpOnly,
+    /// The HTTP body without readability extraction.
+    Raw,
+}
+
+impl WebFetchMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "http_only" => Some(Self::HttpOnly),
+            "raw" => Some(Self::Raw),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::HttpOnly => "http_only",
+            Self::Raw => "raw",
+        }
+    }
+}
+
+/// `web_fetch`: the app's configured chain, or plain HTTP / the raw body
+/// when the model asks. Direct image URLs are steered to `read`.
 #[derive(Clone)]
 pub struct WebFetchTool {
     options: FetchOptions,
-    renderer: Option<Arc<dyn PageRenderer>>,
+    renderers: Vec<Arc<dyn PageRenderer>>,
 }
 
 impl WebFetchTool {
+    /// At most one renderer (the mobile apps' WebView).
     pub fn new(options: FetchOptions, renderer: Option<Arc<dyn PageRenderer>>) -> Self {
-        Self { options, renderer }
+        Self::with_renderers(options, renderer.into_iter().collect())
+    }
+
+    /// Several renderers, tried in order.
+    pub fn with_renderers(options: FetchOptions, renderers: Vec<Arc<dyn PageRenderer>>) -> Self {
+        Self { options, renderers }
+    }
+
+    pub fn options(&self) -> &FetchOptions {
+        &self.options
+    }
+
+    /// Fetch `url` in `mode`, returning the text the model reads.
+    pub async fn fetch(
+        &self,
+        url: &str,
+        max_chars: Option<usize>,
+        mode: WebFetchMode,
+    ) -> Result<String, WebToolError> {
+        let max_chars = max_chars
+            .or(self.options.max_chars)
+            .unwrap_or(DEFAULT_FETCH_CHARS)
+            .min(MAX_FETCH_CHARS);
+        tracing::info!(
+            "🔧 [tool-call] web_fetch: url=\"{url}\" max_chars={max_chars} mode={}",
+            mode.as_str()
+        );
+        let resource = match mode {
+            WebFetchMode::Auto => {
+                let options = FetchOptions {
+                    max_chars: Some(max_chars),
+                    ..self.options.clone()
+                };
+                let renderers: Vec<&dyn PageRenderer> =
+                    self.renderers.iter().map(|r| r.as_ref()).collect();
+                fetch_resource(url, &options, &renderers).await
+            }
+            // The model asked for plain HTTP: the app's mode (Jina, a
+            // browser) does not apply to this call.
+            WebFetchMode::HttpOnly => {
+                let options = FetchOptions {
+                    mode: FetchMode::HttpOnly,
+                    max_chars: Some(max_chars),
+                    jina_api_key: None,
+                };
+                fetch_resource(url, &options, &[]).await
+            }
+            WebFetchMode::Raw => crate::web_fetch::fetch_raw_http(url, Some(max_chars)).await,
+        };
+        if let Some(error) = &resource.extraction_error {
+            tracing::warn!("🔧 [tool-error] web_fetch failed: {error}");
+            return Err(WebToolError(format!("Failed to fetch {url}: {error}")));
+        }
+        tracing::info!(
+            "🔧 [tool-result] web_fetch: fetched {} chars from \"{}\" (tier={:?}, partial={})",
+            resource.content.len(),
+            resource.title.as_deref().unwrap_or("(no title)"),
+            resource.metadata.tier,
+            resource.metadata.partial
+        );
+        Ok(format_fetch_output(&resource, mode, max_chars))
     }
 }
 
@@ -198,48 +434,70 @@ impl Tool for WebFetchTool {
             .map(str::trim)
             .filter(|url| !url.is_empty())
             .ok_or_else(|| invalid_args("missing required argument 'url'"))?;
-        let mut options = self.options.clone();
-        if let Some(max) = positive_arg(&args, "max_chars") {
-            options.max_chars = Some(max.min(MAX_FETCH_CHARS));
-        }
-        tracing::info!("🔧 [tool-call] web_fetch");
-        let page = fetch_page(url, &options, self.renderer.as_deref()).await;
-        if page.content.trim().is_empty()
-            && let Some(error) = &page.extraction_error
-        {
-            return Err(WebToolError(format!("could not fetch {url}: {error}")));
-        }
-        Ok(format_fetched_page(&page))
+        let mode = match args.get("mode").and_then(Value::as_str) {
+            None => WebFetchMode::Auto,
+            Some(mode) => WebFetchMode::parse(mode).ok_or_else(|| {
+                WebToolError(format!(
+                    "unknown mode '{mode}': use \"auto\", \"http_only\" or \"raw\""
+                ))
+            })?,
+        };
+        self.fetch(url, positive_arg(&args, "max_chars"), mode)
+            .await
     }
 }
 
-/// A fetched page as the model reads it.
-pub fn format_fetched_page(page: &crate::FetchedResource) -> String {
-    let mut parts = Vec::new();
-    if let Some(title) = &page.title {
-        parts.push(format!("Title: {title}"));
+/// A fetched page as the model reads it: title, a fetch report (which tier
+/// produced it, whether a browser took over, whether it is partial), then
+/// the content.
+pub fn format_fetch_output(
+    resource: &FetchedWebResource,
+    mode: WebFetchMode,
+    max_chars: usize,
+) -> String {
+    let mut output = String::new();
+    if let Some(title) = &resource.title {
+        output.push_str(&format!("# {title}\n\n"));
     }
-    if let Some(description) = &page.description {
-        parts.push(format!("Description: {description}"));
+    // The fetch report lets the model retry in another mode instead of
+    // trusting a page that silently came back incomplete.
+    output.push_str(&format!("**URL:** {}\n", resource.url));
+    output.push_str(&format!("**Content Type:** {}\n", resource.mime_type));
+    output.push_str(&format!(
+        "**Content Format:** {}\n",
+        resource.content_format
+    ));
+    output.push_str(&format!(
+        "**Fetch:** mode={}, tier={}, escalated={}, partial={}\n",
+        mode.as_str(),
+        resource.metadata.tier.as_deref().unwrap_or("unknown"),
+        resource.metadata.escalated,
+        resource.metadata.partial
+    ));
+    if resource.metadata.partial {
+        output.push_str(
+            "**Warning:** The browser fallback failed; this is the plain-HTTP result and \
+             may be incomplete. Retry with mode=\"auto\" later, or use `read` on the URL \
+             for the raw source.\n",
+        );
     }
-    if let Some(error) = &page.extraction_error {
-        parts.push(format!("Error: {error}"));
+    if resource.metadata.truncated {
+        output.push_str(&format!(
+            "**Note:** Content was truncated to {max_chars} characters\n"
+        ));
     }
-    if !page.content.trim().is_empty() {
-        parts.push(format!("Content:\n{}", page.content));
-    }
-    if parts.is_empty() {
-        "No content extracted.".to_string()
-    } else {
-        parts.join("\n")
-    }
+    output.push_str("\n---\n\n");
+    output.push_str(&resource.content);
+    output
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::web_search_chain::EngineFailure;
     use futures::future::BoxFuture;
     use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const DDG_PAGE: &str = r#"<div class="result results_links web-result"><div class="links_main">
         <h2 class="result__title"><a class="result__a" href="https://www.rust-lang.org/">Rust</a></h2>
@@ -269,20 +527,42 @@ mod tests {
             &self,
             url: String,
             max_chars: Option<usize>,
-        ) -> BoxFuture<'static, crate::web_fetch::FetchedWebResource> {
+        ) -> BoxFuture<'static, FetchedWebResource> {
             Box::pin(async move {
-                let mut page = crate::web_fetch::FetchedWebResource::error(
-                    &url,
-                    String::new(),
-                    String::new(),
-                    None,
-                );
+                let mut page = FetchedWebResource::error(&url, String::new(), String::new(), None)
+                    .with_tier("webview");
                 page.extraction_error = None;
                 page.title = Some("Rendered".into());
                 page.content = "x".repeat(max_chars.unwrap_or(10).min(10));
                 page
             })
         }
+    }
+
+    async fn serve_one_response(content_type: &str, body: Vec<u8>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let content_type = content_type.to_string();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 2048];
+            let _ = socket.read(&mut request).await;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                content_type,
+                body.len()
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+        });
+        format!("http://{address}/page")
+    }
+
+    fn closed_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/page", listener.local_addr().unwrap());
+        drop(listener);
+        url
     }
 
     fn search_tool(loader: Arc<Pages>) -> WebSearchTool {
@@ -303,15 +583,21 @@ mod tests {
             .unwrap();
         assert_eq!(
             output,
-            "1. Rust\n   https://www.rust-lang.org/\n   A language."
+            "## Search Results for: \"rust\"\n\n**Provider:** DuckDuckGo\n**Results Found:** 1\n\n\
+             ### 1. Rust\n**URL:** https://www.rust-lang.org/\n\nA language.\n\n---\n\n"
         );
         assert_eq!(loader.loaded.lock().unwrap().len(), 1, "no fallback needed");
 
-        // The user's engine (Bing) fails; DuckDuckGo follows.
-        tool.call(&mut context, serde_json::json!({"query": "rust"}))
+        // The user's engine (Bing) fails; DuckDuckGo follows, and says so.
+        let output = tool
+            .call(&mut context, serde_json::json!({"query": "rust"}))
             .await
             .unwrap();
         assert!(loader.loaded.lock().unwrap()[1].contains("bing.com"));
+        assert!(
+            output.contains("**Note:** Earlier engines returned nothing: Bing ("),
+            "{output}"
+        );
 
         let error = tool
             .call(&mut context, serde_json::json!({"q": "rust"}))
@@ -320,11 +606,84 @@ mod tests {
         assert_eq!(error.0, "missing required argument 'query'");
     }
 
+    #[test]
+    fn search_definition_documents_fallback_without_engine_choice() {
+        let tool = search_tool(Arc::new(Pages::default()));
+        let params = tool.parameters();
+        let properties = params["properties"].as_object().unwrap();
+        assert!(properties.contains_key("query"));
+        assert!(properties.contains_key("max_results"));
+        assert!(
+            !properties.contains_key("provider"),
+            "engine choice is a setting"
+        );
+        let description = tool.description();
+        assert!(
+            description.contains("fall back automatically"),
+            "{description}"
+        );
+        assert!(description.contains("web_fetch"), "{description}");
+    }
+
+    #[test]
+    fn search_output_round_trips_through_the_parser() {
+        let outcome = SearchOutcome {
+            engine: SearchEngine::Yahoo,
+            results: vec![
+                SearchResult {
+                    title: "Node.js guide".into(),
+                    url: "https://example.com/node".into(),
+                    snippet: "Multi-line\nsnippet".into(),
+                },
+                SearchResult {
+                    title: "Dr. Who".into(),
+                    url: "https://example.com/who".into(),
+                    snippet: String::new(),
+                },
+            ],
+            failures: vec![EngineFailure {
+                engine: SearchEngine::Bing,
+                reason: "no results".into(),
+            }],
+        };
+        let parsed = parse_search_output(&format_search_outcome("q", &outcome));
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].title, "Node.js guide");
+        assert_eq!(parsed[0].url, "https://example.com/node");
+        assert_eq!(parsed[0].snippet, "Multi-line snippet");
+        assert_eq!(parsed[1].title, "Dr. Who");
+        assert_eq!(parsed[1].snippet, "");
+
+        let empty = SearchOutcome {
+            engine: SearchEngine::Bing,
+            results: vec![],
+            failures: vec![],
+        };
+        assert!(parse_search_output(&format_search_outcome("q", &empty)).is_empty());
+    }
+
+    #[test]
+    fn parser_reads_the_plain_list_older_conversations_saved() {
+        let output = "1. Rust Lang\n   https://www.rust-lang.org/\n   Systems programming language\n\n\
+                      12. Node.js guide\n    https://example.com/node\n    Inner dot survives\n\n\
+                      Dr. Who — 2026\n   https://example.com/b\n   No leading digits\n\n\
+                      2026. x\n   https://example.com/c\n   Digits then a dot";
+        let parsed = parse_search_output(output);
+        let titles: Vec<&str> = parsed.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Rust Lang", "Node.js guide", "Dr. Who — 2026", "x"]
+        );
+        assert_eq!(parsed[0].url, "https://www.rust-lang.org/");
+        assert_eq!(parsed[0].snippet, "Systems programming language");
+        assert!(parse_search_output("No results found for 'x'.").is_empty());
+        assert_eq!(strip_number_marker("⭐ Guide. Site"), "⭐ Guide. Site");
+        assert_eq!(strip_number_marker("3.5 stars"), "3.5 stars");
+    }
+
     #[tokio::test]
-    async fn fetch_goes_to_the_renderer_and_honors_max_chars() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/page", listener.local_addr().unwrap());
-        drop(listener);
+    async fn fetch_goes_to_the_renderer_and_reports_the_tier() {
+        let url = closed_url();
         let tool = WebFetchTool::new(FetchOptions::default(), Some(Arc::new(Rendered)));
         let mut context = ToolContext::default();
         let output = tool
@@ -334,13 +693,82 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(output, "Title: Rendered\nContent:\nxxx");
+        assert!(output.starts_with("# Rendered\n\n"), "{output}");
+        assert!(
+            output.contains("**Fetch:** mode=auto, tier=webview, escalated=false, partial=false"),
+            "{output}"
+        );
+        assert!(output.ends_with("\n---\n\nxxx"), "{output}");
 
         let without_browser = WebFetchTool::new(FetchOptions::default(), None);
         let error = without_browser
             .call(&mut context, serde_json::json!({"url": url}))
             .await
             .unwrap_err();
-        assert!(error.0.starts_with("could not fetch"), "{}", error.0);
+        assert!(error.0.starts_with("Failed to fetch"), "{}", error.0);
+
+        let error = tool
+            .call(
+                &mut context,
+                serde_json::json!({"url": url, "mode": "browser"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.0.starts_with("unknown mode 'browser'"), "{}", error.0);
+    }
+
+    #[tokio::test]
+    async fn raw_mode_returns_the_unextracted_body() {
+        let html = b"<html><body><p>raw &amp; unfiltered</p></body></html>".to_vec();
+        let url = serve_one_response("text/html; charset=utf-8", html).await;
+        let tool = WebFetchTool::new(FetchOptions::default(), Some(Arc::new(Rendered)));
+        let output = tool.fetch(&url, None, WebFetchMode::Raw).await.unwrap();
+        assert!(
+            output.contains("**Fetch:** mode=raw, tier=http"),
+            "{output}"
+        );
+        assert!(output.contains("<p>raw &amp; unfiltered</p>"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn http_only_mode_skips_the_browser() {
+        let html = b"<html><body><article><p>extracted</p></article></body></html>".to_vec();
+        let url = serve_one_response("text/html", html).await;
+        // RendererOnly would never touch HTTP; http_only overrides it.
+        let options = FetchOptions {
+            mode: FetchMode::RendererOnly,
+            ..FetchOptions::default()
+        };
+        let tool = WebFetchTool::new(options, Some(Arc::new(Rendered)));
+        let output = tool
+            .fetch(&url, None, WebFetchMode::HttpOnly)
+            .await
+            .unwrap();
+        assert!(
+            output.contains("**Fetch:** mode=http_only, tier=http, escalated=false, partial=false"),
+            "{output}"
+        );
+        assert!(output.contains("extracted"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn direct_images_are_steered_to_read() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(b"payload");
+        let url = serve_one_response("image/png", png).await;
+        let tool = WebFetchTool::new(FetchOptions::default(), None);
+        let output = tool.fetch(&url, None, WebFetchMode::Auto).await.unwrap();
+        assert!(output.contains("read tool"), "{output}");
+    }
+
+    #[test]
+    fn fetch_definition_offers_the_three_modes() {
+        let tool = WebFetchTool::new(FetchOptions::default(), None);
+        let params = tool.parameters();
+        assert_eq!(
+            params["properties"]["mode"]["enum"],
+            serde_json::json!(["auto", "http_only", "raw"])
+        );
+        assert!(tool.description().contains("read tool"));
     }
 }
