@@ -47,6 +47,7 @@ pub mod store;
 pub mod svg_figure;
 pub mod sync;
 pub mod sync_crypto;
+pub mod sync_key;
 pub mod sync_schema;
 pub mod thinking;
 pub mod tokenizer;

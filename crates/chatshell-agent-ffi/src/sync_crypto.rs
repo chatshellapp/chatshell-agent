@@ -257,3 +257,78 @@ impl SyncCrypto {
             .map_err(Into::into)
     }
 }
+
+/// What the content-key acquisition ladder found (ADR 04 §3 rule 2).
+#[derive(uniffi::Enum)]
+pub enum ContentKeyResolution {
+    Ready { crypto: std::sync::Arc<SyncCrypto> },
+    NeedBootstrap,
+    NeedPassphrase,
+}
+
+/// Run the shared acquisition ladder. `artifact_path` is the cloud
+/// artifact's path (it may not exist yet); `keychain_item` is the Apple
+/// synchronizable item value; `cached_chain` the device-local full state.
+#[uniffi::export]
+pub fn resolve_sync_content_key(
+    needs_unlock: bool,
+    artifact_path: String,
+    keychain_item: Option<String>,
+    cached_chain: Option<Vec<u8>>,
+) -> ContentKeyResolution {
+    use core::sync_key::{KeyLadder, KeyResolution, resolve_content_key};
+    match resolve_content_key(KeyLadder {
+        needs_unlock,
+        artifact_path: std::path::Path::new(&artifact_path),
+        keychain_item: keychain_item.as_deref(),
+        cached_state: cached_chain.as_deref(),
+    }) {
+        KeyResolution::Ready(inner) => ContentKeyResolution::Ready {
+            crypto: std::sync::Arc::new(SyncCrypto {
+                inner: std::sync::Mutex::new(inner),
+            }),
+        },
+        KeyResolution::NeedBootstrap => ContentKeyResolution::NeedBootstrap,
+        KeyResolution::NeedPassphrase => ContentKeyResolution::NeedPassphrase,
+    }
+}
+
+/// Wrong-passphrase budget state the host persists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct SyncUnlockAttempts {
+    pub attempts: u32,
+    /// Unix seconds the current window started; 0 without one.
+    pub window_start: i64,
+}
+
+impl From<SyncUnlockAttempts> for core::sync_key::UnlockAttempts {
+    fn from(a: SyncUnlockAttempts) -> Self {
+        Self {
+            attempts: a.attempts,
+            window_start: a.window_start,
+        }
+    }
+}
+
+/// Seconds to wait before the next unlock attempt; `None` when allowed.
+#[uniffi::export]
+pub fn sync_unlock_retry_after(state: SyncUnlockAttempts, now_secs: i64) -> Option<i64> {
+    core::sync_key::UnlockAttempts::from(state).retry_after(now_secs)
+}
+
+/// The budget after one more failed attempt.
+#[uniffi::export]
+pub fn sync_record_unlock_failure(state: SyncUnlockAttempts, now_secs: i64) -> SyncUnlockAttempts {
+    let mut a = core::sync_key::UnlockAttempts::from(state);
+    a.record_failure(now_secs);
+    SyncUnlockAttempts {
+        attempts: a.attempts,
+        window_start: a.window_start,
+    }
+}
+
+/// Whether the onboarding card is still within its re-ask budget.
+#[uniffi::export]
+pub fn sync_needs_onboarding(onboarded: bool, declined_count: u32) -> bool {
+    core::sync_key::needs_onboarding(onboarded, declined_count)
+}
