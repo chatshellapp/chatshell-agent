@@ -11,6 +11,7 @@ mod live_parity_tests;
 mod mcp;
 mod mcp_manager;
 mod mcp_oauth;
+mod model_capabilities;
 mod process_model;
 mod providers;
 mod session;
