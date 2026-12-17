@@ -162,7 +162,9 @@ impl From<core::FetchedResource> for FetchedResource {
             description: value.description,
             content: value.content,
             mime_type: value.mime_type,
+            content_format: value.content_format,
             extraction_error: value.extraction_error,
+            needs_browser: value.needs_browser,
         }
     }
 }

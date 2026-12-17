@@ -229,7 +229,13 @@ pub struct FetchedResource {
     pub description: Option<String>,
     pub content: String,
     pub mime_type: String,
+    /// MIME type of the content as returned (`text/markdown` for processed
+    /// HTML, JSON and XML).
+    pub content_format: String,
     pub extraction_error: Option<String>,
+    /// The page looks client-rendered: fetch it again in a browser tier,
+    /// keeping this result if that fails.
+    pub needs_browser: bool,
 }
 
 /// A single web search result. Mirrors `chatshell_agent_core::SearchResult`.

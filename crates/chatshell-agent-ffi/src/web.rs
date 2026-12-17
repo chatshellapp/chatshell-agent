@@ -8,8 +8,10 @@ use chatshell_agent_core as core;
 // ---------------------------------------------------------------------------
 
 /// Fetch a web resource via HTTP and extract its main content. For HTML,
-/// uses Readability + htmd (HTML-to-markdown). For JSON/XML/text, formats
-/// as a code block. `max_chars` truncates the output (None = no limit).
+/// uses Readability + htmd (HTML-to-markdown). For JSON/XML, formats as a
+/// code block. `max_chars` truncates the output (None = no limit).
+/// `needs_browser` marks a client-rendered page to fetch again in the
+/// platform WebView.
 #[uniffi::export]
 pub async fn fetch_http(url: String, max_chars: Option<u64>) -> FetchedResource {
     let url_for_error = url.clone();
@@ -26,7 +28,9 @@ pub async fn fetch_http(url: String, max_chars: Option<u64>) -> FetchedResource 
             description: None,
             content: String::new(),
             mime_type: String::new(),
+            content_format: String::new(),
             extraction_error: Some("Runtime dropped".to_string()),
+            needs_browser: false,
         },
     }
 }
@@ -49,9 +53,19 @@ pub async fn fetch_jina(url: String, api_key: Option<String>) -> FetchedResource
             description: None,
             content: String::new(),
             mime_type: String::new(),
+            content_format: String::new(),
             extraction_error: Some("Runtime dropped".to_string()),
+            needs_browser: false,
         },
     }
+}
+
+/// Process HTML rendered by the platform WebView the way desktop's browser
+/// tiers do: favicon, Readability article extraction, HTML-to-markdown.
+/// `max_chars` truncates the output (None = no limit).
+#[uniffi::export]
+pub fn process_browser_html(url: String, html: String, max_chars: Option<u64>) -> FetchedResource {
+    core::web_fetch::process_browser_html(&url, &html, max_chars.map(|n| n as usize)).into()
 }
 
 /// Parse DuckDuckGo HTML search results. Pure function - caller fetches
