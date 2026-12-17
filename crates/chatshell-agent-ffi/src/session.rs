@@ -65,6 +65,14 @@ impl ToolCompletion {
         self.inner.fail(message)
     }
 
+    /// Report how far a slow call got: a short status line and/or the
+    /// completed fraction (`0.0..=1.0`). It reaches the turn's listener as
+    /// `ToolCallProgress`. `false` once the call completed or the turn
+    /// stopped waiting.
+    pub fn progress(&self, message: Option<String>, fraction: Option<f64>) -> bool {
+        self.inner.progress(message, fraction)
+    }
+
     /// The turn was cancelled; the host may abandon the work.
     pub fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
@@ -304,6 +312,12 @@ pub enum TurnEvent {
         id: String,
         duration_ms: Option<u64>,
     },
+    /// A running platform tool reported progress (`ToolCompletion.progress`).
+    ToolCallProgress {
+        id: String,
+        message: Option<String>,
+        fraction: Option<f64>,
+    },
     ToolCallCompleted {
         id: String,
         output: String,
@@ -452,6 +466,15 @@ impl TurnEvent {
             Self::ToolCallFinished { id, duration_ms } => {
                 RequestEvent::ToolCallFinished { id, duration_ms }
             }
+            Self::ToolCallProgress {
+                id,
+                message,
+                fraction,
+            } => RequestEvent::ToolCallProgress {
+                id,
+                message,
+                fraction,
+            },
             Self::ToolCallCompleted { id, output } => {
                 RequestEvent::Turn(CoreTurnEvent::ToolCallCompleted { id, output })
             }
@@ -526,6 +549,15 @@ impl From<SessionEvent> for TurnEvent {
             SessionEvent::Request(RequestEvent::ToolCallFinished { id, duration_ms }) => {
                 Self::ToolCallFinished { id, duration_ms }
             }
+            SessionEvent::Request(RequestEvent::ToolCallProgress {
+                id,
+                message,
+                fraction,
+            }) => Self::ToolCallProgress {
+                id,
+                message,
+                fraction,
+            },
             SessionEvent::Finished(result) => Self::Finished {
                 content: result.content,
                 reasoning: result.reasoning,
@@ -850,6 +882,7 @@ mod tests {
             std::thread::spawn(move || {
                 let args: serde_json::Value = serde_json::from_str(&call.arguments_json).unwrap();
                 let text = args["text"].as_str().unwrap_or_default().to_uppercase();
+                assert!(completion.progress(Some("Shouting".into()), None));
                 assert!(completion.succeed(format!("{}={}", call.id, text)));
             });
         }
@@ -949,6 +982,7 @@ mod tests {
                 TurnEvent::ToolCallQueued { .. } => "queued",
                 TurnEvent::ToolCallRunning { .. } => "running",
                 TurnEvent::ToolCallFinished { .. } => "finished-call",
+                TurnEvent::ToolCallProgress { .. } => "progress",
                 TurnEvent::ToolCallCompleted { .. } => "completed",
                 TurnEvent::Image { .. } => "image",
                 TurnEvent::AutoModeResolved { .. } => "auto-mode",
@@ -971,6 +1005,7 @@ mod tests {
             vec![
                 "queued",
                 "running",
+                "progress",
                 "finished-call",
                 "completed",
                 "text",
@@ -1117,11 +1152,18 @@ mod tests {
         let row_id = calls[0].id.clone();
         assert_ne!(row_id, "call_1");
         assert_eq!(calls[0].tool_output, Some(format!("{row_id}=HI")));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TurnEvent::ToolCallProgress { .. })),
+            "{events:?}"
+        );
         for event in events.iter() {
             match event {
                 TurnEvent::ToolCallQueued { id, .. }
                 | TurnEvent::ToolCallRunning { id }
                 | TurnEvent::ToolCallFinished { id, .. }
+                | TurnEvent::ToolCallProgress { id, .. }
                 | TurnEvent::ToolCallCompleted { id, .. } => assert_eq!(id, &row_id),
                 _ => {}
             }

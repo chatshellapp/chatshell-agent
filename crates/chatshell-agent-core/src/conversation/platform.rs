@@ -31,19 +31,29 @@ pub struct PlatformToolCall {
 
 /// Executes host tools. Implementations must eventually call exactly one of
 /// [`ToolCompletion::succeed`] or [`ToolCompletion::fail`]; they may do so
-/// from any thread, synchronously or later.
+/// from any thread, synchronously or later. A slow tool may report
+/// [`ToolCompletion::progress`] before that.
 pub trait PlatformToolExecutor: Send + Sync + 'static {
     fn execute(&self, call: PlatformToolCall, completion: Arc<ToolCompletion>);
 }
+
+/// Reports a running host call's progress: the call id, a status line and
+/// the completed fraction (`0.0..=1.0`), each optional.
+pub type PlatformProgress = Arc<dyn Fn(&str, Option<String>, Option<f64>) + Send + Sync>;
 
 /// The reply channel for one host tool call.
 pub struct ToolCompletion {
     sender: Mutex<Option<oneshot::Sender<Result<String, String>>>>,
     cancellation: CancellationToken,
+    call_id: String,
+    on_progress: Option<PlatformProgress>,
 }
 
 impl ToolCompletion {
-    fn new() -> (
+    fn new(
+        call_id: String,
+        on_progress: Option<PlatformProgress>,
+    ) -> (
         Arc<Self>,
         oneshot::Receiver<Result<String, String>>,
         CancellationToken,
@@ -53,6 +63,8 @@ impl ToolCompletion {
         let completion = Arc::new(Self {
             sender: Mutex::new(Some(sender)),
             cancellation: cancellation.clone(),
+            call_id,
+            on_progress,
         });
         (completion, receiver, cancellation)
     }
@@ -77,6 +89,33 @@ impl ToolCompletion {
     /// Deliver a failure message; the model sees it as the tool's error.
     pub fn fail(&self, message: String) -> bool {
         self.send(Err(message))
+    }
+
+    /// Report how far the call got: a short status line ("Loading the page
+    /// in a browser") and/or the completed fraction, clamped to `0.0..=1.0`
+    /// (a non-finite fraction is dropped). Returns `false`, reporting
+    /// nothing, once the call completed or the turn stopped waiting.
+    pub fn progress(&self, message: Option<String>, fraction: Option<f64>) -> bool {
+        let open = self.sender.lock().is_ok_and(|slot| slot.is_some());
+        if !open || self.cancellation.is_cancelled() {
+            return false;
+        }
+        let message = message
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        let fraction = fraction
+            .filter(|f| f.is_finite())
+            .map(|f| f.clamp(0.0, 1.0));
+        if message.is_none() && fraction.is_none() {
+            return false;
+        }
+        match &self.on_progress {
+            Some(report) => {
+                report(&self.call_id, message, fraction);
+                true
+            }
+            None => false,
+        }
     }
 
     /// The turn was cancelled or stopped waiting; the host may abandon work.
@@ -107,11 +146,13 @@ impl CurrentToolCall {
     }
 }
 
-/// Wrap host tool definitions as rig dynamic tools dispatching to `executor`.
+/// Wrap host tool definitions as rig dynamic tools dispatching to `executor`;
+/// their progress goes to `on_progress`.
 pub fn platform_tools(
     definitions: Vec<ClientToolDefinition>,
     executor: Arc<dyn PlatformToolExecutor>,
     current: CurrentToolCall,
+    on_progress: Option<PlatformProgress>,
 ) -> Vec<DynamicTool> {
     definitions
         .into_iter()
@@ -121,6 +162,7 @@ pub fn platform_tools(
             let name = definition.name.clone();
             let executor = executor.clone();
             let current = current.clone();
+            let on_progress = on_progress.clone();
             let Ok(tool_name) = rig::message::ToolName::new(definition.name) else {
                 return None;
             };
@@ -135,7 +177,8 @@ pub fn platform_tools(
                         arguments_json: arguments.to_string(),
                     };
                     let executor = executor.clone();
-                    Box::pin(async move { dispatch(executor.as_ref(), call).await })
+                    let on_progress = on_progress.clone();
+                    Box::pin(async move { dispatch(executor.as_ref(), call, on_progress).await })
                 },
             ))
         })
@@ -145,9 +188,10 @@ pub fn platform_tools(
 async fn dispatch(
     executor: &dyn PlatformToolExecutor,
     call: PlatformToolCall,
+    on_progress: Option<PlatformProgress>,
 ) -> Result<ToolOutput, ToolExecutionError> {
     let name = call.name.clone();
-    let (completion, receiver, cancellation) = ToolCompletion::new();
+    let (completion, receiver, cancellation) = ToolCompletion::new(call.id.clone(), on_progress);
     // Dropping this future (turn cancelled) marks the completion cancelled.
     let _guard = cancellation.drop_guard();
     executor.execute(call, completion);
@@ -192,7 +236,7 @@ mod tests {
                 assert!(completion.succeed(format!("ran {}", call.name)));
             },
         };
-        let output = dispatch(&ok, call("search")).await.expect("succeeds");
+        let output = dispatch(&ok, call("search"), None).await.expect("succeeds");
         assert_eq!(output, ToolOutput::text("ran search"));
 
         let failing = Recording {
@@ -201,7 +245,7 @@ mod tests {
                 completion.fail("offline".into());
             },
         };
-        let error = dispatch(&failing, call("search")).await.unwrap_err();
+        let error = dispatch(&failing, call("search"), None).await.unwrap_err();
         assert!(error.to_string().contains("offline"), "{error}");
     }
 
@@ -214,7 +258,7 @@ mod tests {
                 assert!(!completion.succeed("second".into()));
             },
         };
-        let output = dispatch(&twice, call("t")).await.unwrap();
+        let output = dispatch(&twice, call("t"), None).await.unwrap();
         assert_eq!(output, ToolOutput::text("first"));
     }
 
@@ -228,7 +272,7 @@ mod tests {
             }
         }
         let executor = Stash(stash.clone());
-        let pending = dispatch(&executor, call("slow"));
+        let pending = dispatch(&executor, call("slow"), None);
         // Poll once so the executor runs, then drop the call like a
         // cancelled turn does.
         let mut pending = Box::pin(pending);
@@ -237,6 +281,51 @@ mod tests {
         let completion = stash.lock().unwrap().take().expect("executor ran");
         assert!(completion.is_cancelled());
         assert!(!completion.succeed("too late".into()));
+    }
+
+    #[tokio::test]
+    async fn progress_reaches_the_turn_until_the_call_completes() {
+        type Reports = Arc<Mutex<Vec<(String, Option<String>, Option<f64>)>>>;
+        let reports: Reports = Arc::default();
+        let sink = reports.clone();
+        let on_progress: PlatformProgress = Arc::new(move |id, message, fraction| {
+            sink.lock()
+                .unwrap()
+                .push((id.to_string(), message, fraction));
+        });
+        let reporting = Recording {
+            calls: Mutex::new(Vec::new()),
+            reply: |_, completion| {
+                assert!(completion.progress(Some(" Loading ".into()), None));
+                assert!(completion.progress(None, Some(1.7)));
+                assert!(!completion.progress(None, Some(f64::NAN)));
+                assert!(!completion.progress(Some("  ".into()), None));
+                assert!(completion.succeed("done".into()));
+                assert!(!completion.progress(Some("late".into()), None));
+            },
+        };
+        dispatch(&reporting, call("fetch"), Some(on_progress))
+            .await
+            .unwrap();
+        assert_eq!(
+            *reports.lock().unwrap(),
+            [
+                ("id-1".to_string(), Some("Loading".to_string()), None),
+                ("id-1".to_string(), None, Some(1.0)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_without_a_listener_reports_nothing() {
+        let quiet = Recording {
+            calls: Mutex::new(Vec::new()),
+            reply: |_, completion| {
+                assert!(!completion.progress(Some("Loading".into()), None));
+                completion.succeed("done".into());
+            },
+        };
+        dispatch(&quiet, call("fetch"), None).await.unwrap();
     }
 
     #[test]
