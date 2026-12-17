@@ -1,6 +1,7 @@
 mod agent;
 pub mod anchor_store;
 pub mod anthropic_models;
+pub mod attachment_projection;
 pub mod bash_ast;
 pub mod bash_security;
 pub mod compaction;

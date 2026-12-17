@@ -1,6 +1,7 @@
 #[cfg(target_os = "android")]
 mod android_tls;
 mod ask_user;
+mod attachment_projection;
 mod auto_review;
 mod conversation_title;
 mod conversions;
