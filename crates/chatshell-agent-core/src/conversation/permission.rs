@@ -231,6 +231,17 @@ impl SessionGate {
         )
     }
 
+    /// Count a turn whose gate the host built itself (desktop) as active
+    /// for `conversation_id`; pair with [`SessionGate::finish`].
+    pub fn begin(&self, conversation_id: &str) {
+        *self
+            .active
+            .lock()
+            .unwrap()
+            .entry(conversation_id.to_string())
+            .or_default() += 1;
+    }
+
     /// A turn of `conversation_id` ended: close its open prompts (reported
     /// as resolved) and drop its armed overrides once no turn of it runs.
     pub fn finish(&self, conversation_id: &str, emit: &dyn Fn(GateEvent)) {

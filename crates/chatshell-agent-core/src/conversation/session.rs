@@ -109,12 +109,6 @@ impl Session {
         skills: Option<super::skills::TurnSkills>,
         observer: SessionObserver,
     ) -> TurnHandle {
-        let cancellation = CancellationToken::new();
-        let finished = Arc::new(AtomicBool::new(false));
-        let handle = TurnHandle {
-            cancellation: cancellation.clone(),
-            finished: finished.clone(),
-        };
         let session_gate = self.gate.clone();
         let ask_user = self.ask_user.clone();
         // A recorded turn reports its tool calls under their row ids.
@@ -123,53 +117,14 @@ impl Session {
             (Some(ids), Some(executor)) => Some(ids.executor(executor)),
             (_, executor) => executor,
         };
-        self.runtime.spawn(async move {
-            // The recorder writes on its own task, in event order, so a slow
-            // write never holds up the stream.
-            let (record_tx, recording) = match recorder {
-                Some(mut recorder) => {
-                    let (tx, mut rx) =
-                        tokio::sync::mpsc::unbounded_channel::<Option<RequestEvent>>();
-                    let task = tokio::spawn(async move {
-                        while let Some(Some(event)) = rx.recv().await {
-                            recorder.record(&event).await;
-                        }
-                        recorder
-                    });
-                    (Some(tx), Some(task))
-                }
-                None => (None, None),
-            };
-            let request_observer: RequestObserver = {
-                let observer = observer.clone();
-                let record_tx = record_tx.clone();
-                let row_ids = row_ids.clone();
-                Arc::new(move |event: RequestEvent| {
-                    let event = match &row_ids {
-                        Some(ids) => ids.map_event(event),
-                        None => event,
-                    };
-                    if let Some(tx) = &record_tx {
-                        let _ = tx.send(Some(event.clone()));
-                    }
-                    observer(SessionEvent::Request(event))
-                })
-            };
-            let emit_gate: Arc<dyn Fn(GateEvent) + Send + Sync> = {
-                let observer = observer.clone();
-                let row_ids = row_ids.clone();
-                Arc::new(move |event| {
-                    let event = match &row_ids {
-                        Some(ids) => ids.map_gate(event),
-                        None => event,
-                    };
-                    observer(SessionEvent::Gate(event))
-                })
-            };
-            let conversation_id = permission.as_ref().map(|p| p.conversation_id.clone());
-            // A panic inside the turn must still end it with one terminal
-            // event; otherwise the host waits forever.
-            let turn = async {
+        let conversation_id = permission.as_ref().map(|p| p.conversation_id.clone());
+        self.spawn_turn(
+            recorder,
+            CancellationToken::new(),
+            conversation_id,
+            None,
+            observer.clone(),
+            move |turn| async move {
                 // MCP first: its tools' annotations feed the gate.
                 let mut permission = permission;
                 let mut core_tools = Vec::new();
@@ -210,13 +165,13 @@ impl Session {
                         session_gate
                             .prepare_recorded(
                                 permission,
-                                &cancellation,
-                                emit_gate.clone(),
+                                &turn.cancellation,
+                                turn.emit_gate.clone(),
                                 {
                                     let observer = observer.clone();
                                     move |mode| observer(SessionEvent::AutoMode(mode))
                                 },
-                                row_ids.clone(),
+                                row_ids,
                             )
                             .await,
                     ),
@@ -227,11 +182,145 @@ impl Session {
                     executor,
                     gate,
                     core_tools,
-                    &cancellation,
-                    request_observer,
+                    &turn.cancellation,
+                    turn.events,
                 )
                 .await
+            },
+        )
+    }
+
+    /// Run a turn on an agent the host builds itself (desktop: its own
+    /// tools, gate and prompt), with the same bookkeeping as every other
+    /// turn: calls reported under their row ids, the reply recorded as it
+    /// streams, the conversation's leftover prompts closed at the end, and
+    /// one terminal event after [`SessionEvent::Recorded`].
+    ///
+    /// `build` receives the turn's progress hook (attach it to the agent)
+    /// and returns the agent; a build error fails the turn.
+    pub fn start_agent_turn(
+        &self,
+        turn: AgentTurn,
+        build: AgentBuild,
+        observer: SessionObserver,
+    ) -> TurnHandle {
+        let AgentTurn {
+            prompt,
+            history,
+            recorder,
+            conversation_id,
+            cancellation,
+            options,
+            map_event,
+        } = turn;
+        if let Some(conversation_id) = &conversation_id {
+            self.gate.begin(conversation_id);
+        }
+        self.spawn_turn(
+            recorder,
+            cancellation,
+            conversation_id,
+            map_event,
+            observer,
+            move |turn| async move {
+                let (hook, _) = super::request::turn_tooling(Vec::new(), None, turn.events.clone());
+                let agent = build(hook).await?;
+                let events = turn.events.clone();
+                let mut sink = move |event: super::TurnEvent| {
+                    events(RequestEvent::Turn(event));
+                    true
+                };
+                super::run_turn(
+                    agent,
+                    prompt,
+                    history,
+                    &turn.cancellation,
+                    &options,
+                    &mut sink,
+                )
+                .await
+            },
+        )
+    }
+
+    /// Spawn one turn: the recorder on its own task, request events mapped
+    /// to row ids (then by `map_event`), recorded and observed; a panic
+    /// ends the turn as failed; the conversation's gate closes, the reply
+    /// is finished, and the terminal event goes out last.
+    fn spawn_turn<F, Fut>(
+        &self,
+        recorder: Option<TurnRecorder>,
+        cancellation: CancellationToken,
+        conversation_id: Option<String>,
+        map_event: Option<EventMap>,
+        observer: SessionObserver,
+        run: F,
+    ) -> TurnHandle
+    where
+        F: FnOnce(SpawnedTurn) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<TurnResult, AgentError>> + Send,
+    {
+        let finished = Arc::new(AtomicBool::new(false));
+        let handle = TurnHandle {
+            cancellation: cancellation.clone(),
+            finished: finished.clone(),
+        };
+        let session_gate = self.gate.clone();
+        let row_ids = recorder.as_ref().map(TurnRecorder::row_ids);
+        self.runtime.spawn(async move {
+            // The recorder writes on its own task, in event order, so a slow
+            // write never holds up the stream.
+            let (record_tx, recording) = match recorder {
+                Some(mut recorder) => {
+                    let (tx, mut rx) =
+                        tokio::sync::mpsc::unbounded_channel::<Option<RequestEvent>>();
+                    let task = tokio::spawn(async move {
+                        while let Some(Some(event)) = rx.recv().await {
+                            recorder.record(&event).await;
+                        }
+                        recorder
+                    });
+                    (Some(tx), Some(task))
+                }
+                None => (None, None),
             };
+            let events: RequestObserver = {
+                let observer = observer.clone();
+                let record_tx = record_tx.clone();
+                let row_ids = row_ids.clone();
+                Arc::new(move |event: RequestEvent| {
+                    let event = match &row_ids {
+                        Some(ids) => ids.map_event(event),
+                        None => event,
+                    };
+                    let event = match &map_event {
+                        Some(map) => map(event),
+                        None => event,
+                    };
+                    if let Some(tx) = &record_tx {
+                        let _ = tx.send(Some(event.clone()));
+                    }
+                    observer(SessionEvent::Request(event))
+                })
+            };
+            let emit_gate: Arc<dyn Fn(GateEvent) + Send + Sync> = {
+                let observer = observer.clone();
+                let row_ids = row_ids.clone();
+                Arc::new(move |event| {
+                    let event = match &row_ids {
+                        Some(ids) => ids.map_gate(event),
+                        None => event,
+                    };
+                    observer(SessionEvent::Gate(event))
+                })
+            };
+            let turn = run(SpawnedTurn {
+                events,
+                emit_gate: emit_gate.clone(),
+                cancellation: cancellation.clone(),
+            });
+            // A panic inside the turn must still end it with one terminal
+            // event; otherwise the host waits forever.
             let result = match AssertUnwindSafe(turn).catch_unwind().await {
                 Ok(result) => result,
                 Err(panic) => {
@@ -261,6 +350,41 @@ impl Session {
         });
         handle
     }
+}
+
+/// Rewrites a turn's request events before they are recorded and observed
+/// (desktop names MCP calls by server and tool).
+pub type EventMap = Arc<dyn Fn(RequestEvent) -> RequestEvent + Send + Sync>;
+
+/// Builds a host turn's agent around the turn's progress hook.
+pub type AgentBuild = Box<
+    dyn FnOnce(
+            super::progress::ToolProgressHook,
+        )
+            -> futures::future::BoxFuture<'static, Result<rig::agent::Agent, AgentError>>
+        + Send,
+>;
+
+/// A turn on a host-built agent (see [`Session::start_agent_turn`]).
+pub struct AgentTurn {
+    pub prompt: rig::completion::Message,
+    pub history: Vec<rig::completion::Message>,
+    pub recorder: Option<TurnRecorder>,
+    /// The conversation whose gate the agent's calls go through: its
+    /// prompts still open when the turn ends are closed (and its run-anyway
+    /// overrides dropped) through the session's gate.
+    pub conversation_id: Option<String>,
+    /// Stops the turn (the host may share it, e.g. with its stop command).
+    pub cancellation: CancellationToken,
+    pub options: super::TurnOptions,
+    pub map_event: Option<EventMap>,
+}
+
+/// What a spawned turn's body runs with.
+struct SpawnedTurn {
+    events: RequestObserver,
+    emit_gate: Arc<dyn Fn(GateEvent) + Send + Sync>,
+    cancellation: CancellationToken,
 }
 
 fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
@@ -305,6 +429,112 @@ mod tests {
         assert_eq!(panic_message(formatted.as_ref()), "code 7");
         let other = std::panic::catch_unwind(|| std::panic::panic_any(3_u8)).unwrap_err();
         assert_eq!(panic_message(other.as_ref()), "unknown panic");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_built_agent_runs_with_the_turn_bookkeeping() {
+        use super::super::test_support::*;
+        let session = Session::new(tokio::runtime::Handle::current());
+        let events: Arc<Mutex<Vec<SessionEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done_tx = Mutex::new(Some(done_tx));
+        let seen = events.clone();
+        let map: EventMap = Arc::new(|event| match event {
+            RequestEvent::Turn(super::super::TurnEvent::ToolCallQueued {
+                id,
+                call_id,
+                arguments_json,
+                ..
+            }) => RequestEvent::Turn(super::super::TurnEvent::ToolCallQueued {
+                id,
+                call_id,
+                name: "shown".into(),
+                arguments_json,
+            }),
+            other => other,
+        });
+        let handle = session.start_agent_turn(
+            AgentTurn {
+                prompt: rig::completion::Message::user("hi"),
+                history: Vec::new(),
+                recorder: None,
+                conversation_id: Some("conv-host".into()),
+                cancellation: CancellationToken::new(),
+                options: super::super::TurnOptions::new(8, "host"),
+                map_event: Some(map),
+            },
+            Box::new(|hook| {
+                Box::pin(async move {
+                    let model = scripted_model(vec![
+                        vec![
+                            tool_call_event("c1", "echo", serde_json::json!({"text": "x"})),
+                            final_event(),
+                        ],
+                        vec![text_event("done"), final_event()],
+                    ]);
+                    Ok(rig::agent::AgentBuilder::new(model)
+                        .add_hook(hook)
+                        .tool(EchoTool)
+                        .build())
+                })
+            }),
+            Arc::new(move |event| {
+                let terminal = matches!(event, SessionEvent::Finished(_) | SessionEvent::Failed(_));
+                seen.lock().unwrap().push(event);
+                if terminal && let Some(tx) = done_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }),
+        );
+        done_rx.await.unwrap();
+        assert!(handle.is_finished());
+        let events = events.lock().unwrap().clone();
+        let has = |want: &dyn Fn(&SessionEvent) -> bool| events.iter().any(want);
+        assert!(has(&|e| matches!(
+            e,
+            SessionEvent::Request(RequestEvent::Turn(super::super::TurnEvent::ToolCallQueued { name, .. })) if name == "shown"
+        )));
+        // The turn's own progress hook reports the call.
+        assert!(has(&|e| matches!(
+            e,
+            SessionEvent::Request(RequestEvent::ToolCallRunning { .. })
+        )));
+        assert!(has(&|e| matches!(
+            e,
+            SessionEvent::Request(RequestEvent::ToolCallFinished { .. })
+        )));
+        assert!(matches!(
+            events.last(),
+            Some(SessionEvent::Finished(result)) if result.content == "done"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_agent_that_fails_to_build_fails_the_turn() {
+        let session = Session::new(tokio::runtime::Handle::current());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = Mutex::new(Some(tx));
+        session.start_agent_turn(
+            AgentTurn {
+                prompt: rig::completion::Message::user("hi"),
+                history: Vec::new(),
+                recorder: None,
+                conversation_id: None,
+                cancellation: CancellationToken::new(),
+                options: super::super::TurnOptions::new(8, "host"),
+                map_event: None,
+            },
+            Box::new(|_hook| Box::pin(async { Err(AgentError::InvalidProvider("no key".into())) })),
+            Arc::new(move |event| {
+                if let Some(tx) = tx.lock().unwrap().take() {
+                    let _ = tx.send(event);
+                }
+            }),
+        );
+        assert!(matches!(
+            rx.await.unwrap(),
+            SessionEvent::Failed(AgentError::InvalidProvider(_))
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread")]
