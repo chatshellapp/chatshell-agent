@@ -60,7 +60,7 @@ pub mod web_fetch_chain;
 pub mod web_search;
 pub mod web_search_chain;
 
-pub use agent::{create_http_client, generation_options, http_transport};
+pub use agent::{AgentExtras, build_agent, create_http_client, generation_options, http_transport};
 pub use history::{HistoryRole, HistoryRow, ToolCallRow, pair_history};
 pub use mcp::{McpHttpConfig, McpToolInfo};
 pub use provider_model::{ProviderModel, completion_model};
