@@ -1,13 +1,19 @@
-//! The mobile apps' web search: engine order, each engine's results page
-//! and parser, and when to move on to the next engine.
+//! Web search on every app: engine order, each engine's results page and
+//! parser, the page tiers tried for one engine, and when to move on to the
+//! next engine.
 //!
-//! The engines bot-block plain HTTP clients, so the app loads each results
-//! page in its browser ([`ResultsPageLoader`], a WebView); everything else
-//! is decided here, the same on iOS and Android (and the same policy as
-//! desktop's `search_with_fallback`).
+//! The engines bot-block most plain HTTP clients, so the apps load results
+//! pages in their browsers ([`ResultsPageLoader`]: a WebView on mobile;
+//! Obscura, the system WebView and headless Chrome on desktop). Desktop
+//! tries plain HTTP first ([`SearchOptions::http_first`]); an engine that
+//! does not answer it in time is unreachable and its browser tiers are
+//! skipped.
+
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 
+use crate::store::search_provider::SearchProvider;
 use crate::web_search::{
     SearchResult, parse_bing_results, parse_duckduckgo_results, parse_yahoo_results,
 };
@@ -66,6 +72,26 @@ impl SearchEngine {
     }
 }
 
+impl From<SearchProvider> for SearchEngine {
+    fn from(provider: SearchProvider) -> Self {
+        match provider {
+            SearchProvider::DuckDuckGo => Self::DuckDuckGo,
+            SearchProvider::Yahoo => Self::Yahoo,
+            SearchProvider::Bing => Self::Bing,
+        }
+    }
+}
+
+impl From<SearchEngine> for SearchProvider {
+    fn from(engine: SearchEngine) -> Self {
+        match engine {
+            SearchEngine::DuckDuckGo => Self::DuckDuckGo,
+            SearchEngine::Yahoo => Self::Yahoo,
+            SearchEngine::Bing => Self::Bing,
+        }
+    }
+}
+
 /// Loads a results page in the app's browser. Resolves with the page's
 /// HTML, or the reason it could not load (unreachable, timed out).
 pub trait ResultsPageLoader: Send + Sync {
@@ -101,6 +127,10 @@ pub enum SearchError {
 pub struct SearchOptions {
     pub max_results: usize,
     pub timeout_secs: u64,
+    /// Try a plain HTTP request for the results page before the browser
+    /// tiers (desktop). An engine that sends no response within
+    /// [`SERP_HTTP_TIMEOUT`] is reported unreachable without a browser.
+    pub http_first: bool,
 }
 
 impl Default for SearchOptions {
@@ -108,22 +138,134 @@ impl Default for SearchOptions {
         Self {
             max_results: 10,
             timeout_secs: 30,
+            http_first: false,
         }
     }
 }
 
-/// Search `engine` alone.
+/// Realistic UA for plain-HTTP results pages; engines hard-block the
+/// default reqwest UA. Matches the UA desktop's headless Chrome sets.
+pub const SERP_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
+    AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+/// Budget for the plain-HTTP results page; the shared client's connect
+/// timeout is the same.
+pub const SERP_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What the plain-HTTP results request came to.
+#[derive(Debug, PartialEq, Eq)]
+enum HttpPage {
+    /// A response body arrived; parsing it may still yield nothing.
+    Fetched(String),
+    /// The engine answered something unusable (non-2xx, a tiny challenge
+    /// shell) or the transfer broke: the browser tiers may get through.
+    Unusable,
+    /// No response within the budget: the engine is not reachable from
+    /// this machine, and the browsers run on the same network.
+    Unreachable,
+}
+
+async fn http_results_page(url: &str, timeout: Duration) -> HttpPage {
+    let response = match crate::web_fetch::http_client()
+        .get(url)
+        .header("User-Agent", SERP_USER_AGENT)
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .timeout(timeout)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) if error.is_timeout() => {
+            tracing::info!("web search: no response within {timeout:?}: {url}");
+            return HttpPage::Unreachable;
+        }
+        Err(_) => return HttpPage::Unusable,
+    };
+    if !response.status().is_success() {
+        return HttpPage::Unusable;
+    }
+    match response.text().await {
+        // Challenge interstitials and empty shells are tiny.
+        Ok(body) if body.len() >= 500 => HttpPage::Fetched(body),
+        _ => HttpPage::Unusable,
+    }
+}
+
+/// Search `engine` alone, through one browser.
 pub async fn search_engine(
     engine: SearchEngine,
     query: &str,
     options: &SearchOptions,
     loader: &dyn ResultsPageLoader,
 ) -> Result<Vec<SearchResult>, String> {
-    let html = loader
-        .load(engine.results_url(query), options.timeout_secs)
-        .await
-        .map_err(|reason| format!("{} is unreachable: {reason}", engine.display_name()))?;
-    Ok(engine.parse(&html, options.max_results))
+    search_engine_tiers(engine, query, options, &[loader], SERP_HTTP_TIMEOUT).await
+}
+
+/// Search `engine` alone through several page tiers, without falling back
+/// to another engine.
+pub async fn search_engine_with_tiers(
+    engine: SearchEngine,
+    query: &str,
+    options: &SearchOptions,
+    loaders: &[&dyn ResultsPageLoader],
+) -> Result<Vec<SearchResult>, String> {
+    search_engine_tiers(engine, query, options, loaders, SERP_HTTP_TIMEOUT).await
+}
+
+/// Search `engine` alone: plain HTTP first when `options.http_first`, then
+/// each loader in order until a page has results. A page that loaded but
+/// held none is an empty answer; only when no page loaded is it an error.
+async fn search_engine_tiers(
+    engine: SearchEngine,
+    query: &str,
+    options: &SearchOptions,
+    loaders: &[&dyn ResultsPageLoader],
+    http_timeout: Duration,
+) -> Result<Vec<SearchResult>, String> {
+    let name = engine.display_name();
+    let url = engine.results_url(query);
+    let mut loaded_empty = false;
+    if options.http_first {
+        match http_results_page(&url, http_timeout).await {
+            HttpPage::Fetched(html) => {
+                let results = engine.parse(&html, options.max_results);
+                if !results.is_empty() {
+                    return Ok(results);
+                }
+                tracing::warn!("web search: {name} over HTTP held no results");
+                loaded_empty = true;
+            }
+            HttpPage::Unreachable => {
+                return Err(format!(
+                    "{name} is unreachable: no response within {}s",
+                    http_timeout.as_secs()
+                ));
+            }
+            HttpPage::Unusable => {}
+        }
+    }
+    let mut last_error = None;
+    for loader in loaders {
+        match loader.load(url.clone(), options.timeout_secs).await {
+            Ok(html) => {
+                let results = engine.parse(&html, options.max_results);
+                if !results.is_empty() {
+                    return Ok(results);
+                }
+                tracing::warn!("web search: a {name} results page held no results");
+                loaded_empty = true;
+            }
+            Err(reason) => {
+                tracing::warn!("web search: {name} page failed to load: {reason}");
+                last_error = Some(reason);
+            }
+        }
+    }
+    if loaded_empty {
+        return Ok(Vec::new());
+    }
+    let reason = last_error.unwrap_or_else(|| "no browser to load it".to_string());
+    Err(format!("{name} is unreachable: {reason}"))
 }
 
 /// Search with engine fallback: an engine that fails or returns nothing is
@@ -135,6 +277,27 @@ pub async fn search_with_fallback(
     options: &SearchOptions,
     loader: &dyn ResultsPageLoader,
 ) -> Result<SearchOutcome, SearchError> {
+    search_with_tiers(query, preferred, options, &[loader]).await
+}
+
+/// [`search_with_fallback`] with several page tiers per engine (desktop:
+/// Obscura, the system WebView, headless Chrome), tried in order.
+pub async fn search_with_tiers(
+    query: &str,
+    preferred: SearchEngine,
+    options: &SearchOptions,
+    loaders: &[&dyn ResultsPageLoader],
+) -> Result<SearchOutcome, SearchError> {
+    search_with_tiers_within(query, preferred, options, loaders, SERP_HTTP_TIMEOUT).await
+}
+
+async fn search_with_tiers_within(
+    query: &str,
+    preferred: SearchEngine,
+    options: &SearchOptions,
+    loaders: &[&dyn ResultsPageLoader],
+    http_timeout: Duration,
+) -> Result<SearchOutcome, SearchError> {
     let query = query.trim();
     if query.is_empty() {
         return Err(SearchError::InvalidQuery);
@@ -142,7 +305,7 @@ pub async fn search_with_fallback(
     let mut failures = Vec::new();
     let mut last_empty = None;
     for engine in SearchEngine::fallback_order(preferred) {
-        match search_engine(engine, query, options, loader).await {
+        match search_engine_tiers(engine, query, options, loaders, http_timeout).await {
             Ok(results) if !results.is_empty() => {
                 return Ok(SearchOutcome {
                     engine,
@@ -179,6 +342,9 @@ mod tests {
     const DDG_PAGE: &str = r#"<div class="result results_links web-result"><div class="links_main">
         <h2 class="result__title"><a class="result__a" href="https://www.rust-lang.org/">Rust</a></h2>
         <a class="result__snippet">A language empowering everyone.</a></div></div>"#;
+
+    const YAHOO_PAGE: &str = r#"<div class="algo-sr"><h3><a href="https://www.rust-lang.org/">Rust</a></h3>
+        <p>A language empowering everyone.</p></div>"#;
 
     /// Answers each engine's page from `pages` (by engine), failing others.
     struct Pages {
@@ -306,5 +472,109 @@ mod tests {
             Err(SearchError::InvalidQuery)
         );
         assert!(loader.loaded.lock().unwrap().is_empty());
+    }
+
+    /// Serves `body` (with `status`) to every request; `None` accepts and
+    /// never answers.
+    async fn serp_server(reply: Option<(&'static str, String)>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let Some((status, body)) = reply else {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        return;
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    fn padded(page: &str) -> String {
+        format!("{page}<!--{}-->", "x".repeat(600))
+    }
+
+    #[tokio::test]
+    async fn the_http_tier_answers_before_any_browser() {
+        let base = serp_server(Some(("200 OK", padded(DDG_PAGE)))).await;
+        assert_eq!(
+            http_results_page(&base, Duration::from_secs(5)).await,
+            HttpPage::Fetched(padded(DDG_PAGE))
+        );
+        let tiny = serp_server(Some(("200 OK", "<html></html>".into()))).await;
+        assert_eq!(
+            http_results_page(&tiny, Duration::from_secs(5)).await,
+            HttpPage::Unusable
+        );
+        let refused = serp_server(Some(("403 Forbidden", padded("blocked")))).await;
+        assert_eq!(
+            http_results_page(&refused, Duration::from_secs(5)).await,
+            HttpPage::Unusable
+        );
+        let silent = serp_server(None).await;
+        assert_eq!(
+            http_results_page(&silent, Duration::from_millis(200)).await,
+            HttpPage::Unreachable
+        );
+    }
+
+    #[tokio::test]
+    async fn page_tiers_run_in_order_until_one_has_results() {
+        let failing = pages(&[]);
+        let empty = pages(&[(SearchEngine::Yahoo, Ok("<html></html>"))]);
+        let answering = pages(&[(SearchEngine::Yahoo, Ok(YAHOO_PAGE))]);
+        let never = pages(&[(SearchEngine::Yahoo, Ok(YAHOO_PAGE))]);
+        let outcome = search_with_tiers(
+            "rust",
+            SearchEngine::Yahoo,
+            &SearchOptions::default(),
+            &[&failing, &empty, &answering, &never],
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.engine, SearchEngine::Yahoo);
+        assert_eq!(outcome.results.len(), 1);
+        assert!(never.loaded.lock().unwrap().is_empty());
+
+        // A page that loaded empty beats a later tier's failure.
+        let results = search_engine_tiers(
+            SearchEngine::Yahoo,
+            "rust",
+            &SearchOptions::default(),
+            &[&empty, &failing],
+            SERP_HTTP_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert!(results.is_empty());
+
+        let error = search_engine_tiers(
+            SearchEngine::Yahoo,
+            "rust",
+            &SearchOptions::default(),
+            &[],
+            SERP_HTTP_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "Yahoo is unreachable: no browser to load it");
+    }
+
+    #[test]
+    fn providers_and_engines_convert_both_ways() {
+        for engine in SearchEngine::ALL {
+            assert_eq!(SearchEngine::from(SearchProvider::from(engine)), engine);
+        }
     }
 }

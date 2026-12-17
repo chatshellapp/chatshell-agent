@@ -571,3 +571,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "web_search_fixtures.rs"]
+mod fixtures;

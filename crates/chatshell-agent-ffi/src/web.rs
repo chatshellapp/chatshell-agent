@@ -308,6 +308,7 @@ pub async fn search_web(
     let options = chain::SearchOptions {
         max_results: max_results as usize,
         timeout_secs,
+        ..Default::default()
     };
     let loader = ForeignLoader(loader);
     let mut task = AbortOnDrop(RUNTIME.spawn(async move {
@@ -387,6 +388,7 @@ impl WebTools {
                 core::web_search_chain::SearchOptions {
                     max_results: (settings.max_results as usize).max(1),
                     timeout_secs: settings.timeout_secs.max(1),
+                    ..Default::default()
                 },
                 Arc::new(ForeignLoader(loader)),
             )
