@@ -269,9 +269,14 @@ mod tests {
             &self,
             url: String,
             max_chars: Option<usize>,
-        ) -> BoxFuture<'static, crate::FetchedResource> {
+        ) -> BoxFuture<'static, crate::web_fetch::FetchedWebResource> {
             Box::pin(async move {
-                let mut page = crate::FetchedResource::error(&url, "", "");
+                let mut page = crate::web_fetch::FetchedWebResource::error(
+                    &url,
+                    String::new(),
+                    String::new(),
+                    None,
+                );
                 page.extraction_error = None;
                 page.title = Some("Rendered".into());
                 page.content = "x".repeat(max_chars.unwrap_or(10).min(10));

@@ -71,7 +71,7 @@ impl core::web_fetch_chain::PageRenderer for ForeignRenderer {
         &self,
         url: String,
         max_chars: Option<usize>,
-    ) -> futures::future::BoxFuture<'static, core::FetchedResource> {
+    ) -> futures::future::BoxFuture<'static, core::web_fetch::FetchedWebResource> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let completion = Arc::new(PageRenderCompletion {
             url: url.clone(),
@@ -80,9 +80,10 @@ impl core::web_fetch_chain::PageRenderer for ForeignRenderer {
         self.0
             .render(url.clone(), max_chars.map(|n| n as u64), completion);
         Box::pin(async move {
-            rx.await.unwrap_or_else(|_| {
+            let page = rx.await.unwrap_or_else(|_| {
                 core::FetchedResource::error(&url, "", "The browser closed without a result")
-            })
+            });
+            core::web_fetch::FetchedWebResource::from(page).with_tier("webview")
         })
     }
 }

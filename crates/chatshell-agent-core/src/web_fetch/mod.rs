@@ -9,9 +9,15 @@
 //! mobile chain that decides between the tiers is [`crate::web_fetch_chain`].
 
 pub mod extract;
+/// Obscura is a desktop subprocess; the mobile apps cannot spawn it.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod obscura;
 pub mod process;
 pub mod spa_detect;
 pub mod types;
+
+#[cfg(test)]
+mod http_tests;
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -71,6 +77,23 @@ impl From<FetchedWebResource> for FetchedResource {
     }
 }
 
+impl From<FetchedResource> for FetchedWebResource {
+    /// A result from a host tier that reports no metadata (the mobile
+    /// apps' WebView), stamped now.
+    fn from(r: FetchedResource) -> Self {
+        Self {
+            url: r.url,
+            title: r.title,
+            description: r.description,
+            mime_type: r.mime_type,
+            content_format: r.content_format,
+            content: r.content,
+            extraction_error: r.extraction_error,
+            metadata: WebFetchMetadata::now(),
+        }
+    }
+}
+
 /// HTML rendered by a platform browser tier, processed like desktop's
 /// browser tiers (favicon, Readability, htmd).
 pub fn process_browser_html(url: &str, html: &str, max_chars: Option<usize>) -> FetchedResource {
@@ -87,19 +110,29 @@ static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
         .expect("Failed to create HTTP client")
 });
 
+/// The pooled client every fetch tier and the hosts' plain HTTP calls share.
+pub fn http_client() -> &'static Client {
+    &HTTP_CLIENT
+}
+
 const JINA_READER_BASE_URL: &str = "https://r.jina.ai/";
 
 /// Fetch a web resource via HTTP and extract its main content
 /// ([`process::process_body`]). Returns an error result if the fetch fails;
 /// `needs_browser` asks the caller to escalate to a browser tier.
 pub async fn fetch_http(url: &str, max_chars: Option<usize>) -> FetchedResource {
-    probe_http(url, max_chars).await.resource
+    let probe = probe_http(url, max_chars).await;
+    FetchedResource {
+        needs_browser: probe.verdict == HttpVerdict::JsShell,
+        ..probe.resource.into()
+    }
 }
 
 /// What plain HTTP made of a page, for the fetch chain.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpVerdict {
-    /// Usable as is.
+    /// Final: usable content, or an error no browser would fix (an invalid
+    /// URL, an unreadable body, a binary type).
     Done,
     /// The request failed or the server refused (network error, non-2xx):
     /// a browser may still get the page.
@@ -110,77 +143,94 @@ pub enum HttpVerdict {
     JsShell,
 }
 
-/// [`fetch_http`] with the verdict the fetch chain escalates on.
+/// The HTTP tier's result with the verdict the fetch chain escalates on.
 #[derive(Debug, Clone)]
 pub struct HttpProbe {
-    pub resource: FetchedResource,
+    pub resource: FetchedWebResource,
     pub verdict: HttpVerdict,
 }
 
-pub async fn probe_http(url: &str, max_chars: Option<usize>) -> HttpProbe {
-    tracing::info!("Fetching via HTTP: {}", url);
-    let done = |resource| HttpProbe {
-        resource,
-        verdict: HttpVerdict::Done,
-    };
-    let failed = |resource| HttpProbe {
-        resource,
-        verdict: HttpVerdict::Failed,
-    };
+fn http_error(url: &str, mime_type: &str, error: String) -> FetchedWebResource {
+    FetchedWebResource::error(url, mime_type.to_string(), error, None)
+}
 
-    if Url::parse(url).is_err() {
-        return done(FetchedResource::error(
-            url,
-            "",
-            &format!("Invalid URL: {url}"),
-        ));
-    }
-
-    let response = match HTTP_CLIENT
-        .get(url)
-        .header("Accept", "text/markdown, text/html, */*")
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return failed(FetchedResource::error(
-                url,
-                "",
-                &format!("HTTP request failed: {e}"),
-            ));
-        }
-    };
-
-    if !response.status().is_success() {
-        return failed(FetchedResource::error(
-            url,
-            "",
-            &format!("HTTP error: {}", response.status()),
-        ));
-    }
-
+/// A successful response's content type (lowercase, with parameters) and
+/// its bare MIME type.
+fn content_type_of(response: &reqwest::Response) -> (String, String) {
     let content_type = response
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_lowercase();
-
     let mime_type = content_type
         .split(';')
         .next()
         .unwrap_or("")
         .trim()
         .to_string();
+    (content_type, mime_type)
+}
 
+/// GET `url`: the response when it is a 2xx, else the error resource and
+/// whether a browser could still try (network errors and non-2xx can).
+async fn get_ok(
+    url: &str,
+    accept: &str,
+) -> Result<reqwest::Response, Box<(FetchedWebResource, HttpVerdict)>> {
+    if Url::parse(url).is_err() {
+        return Err(Box::new((
+            http_error(url, "", format!("Invalid URL: {url}")),
+            HttpVerdict::Done,
+        )));
+    }
+    let response = HTTP_CLIENT
+        .get(url)
+        .header("Accept", accept)
+        .send()
+        .await
+        .map_err(|e| {
+            Box::new((
+                http_error(url, "", format!("HTTP request failed: {e}")),
+                HttpVerdict::Failed,
+            ))
+        })?;
+    if !response.status().is_success() {
+        return Err(Box::new((
+            http_error(url, "", format!("HTTP error: {}", response.status())),
+            HttpVerdict::Failed,
+        )));
+    }
+    Ok(response)
+}
+
+/// The HTTP tier: fetch `url` and process the body by its type. Direct
+/// images are not downloaded; the resource steers the model to the `read`
+/// tool instead.
+pub async fn probe_http(url: &str, max_chars: Option<usize>) -> HttpProbe {
+    tracing::info!("Fetching via HTTP: {}", url);
+    let response = match get_ok(url, "text/markdown, text/html, */*").await {
+        Ok(response) => response,
+        Err(failure) => {
+            let (resource, verdict) = *failure;
+            return HttpProbe { resource, verdict };
+        }
+    };
+    let (content_type, mime_type) = content_type_of(&response);
+    let done = |resource| HttpProbe {
+        resource,
+        verdict: HttpVerdict::Done,
+    };
+    if mime_type.starts_with("image/") {
+        return done(FetchedWebResource::image(url, mime_type));
+    }
     let raw = match response.bytes().await {
-        Ok(c) => c,
+        Ok(raw) => raw,
         Err(e) => {
-            return done(FetchedResource::error(
+            return done(http_error(
                 url,
                 &mime_type,
-                &format!("Failed to read body: {e}"),
+                format!("Failed to read response body: {e}"),
             ));
         }
     };
@@ -192,9 +242,59 @@ pub async fn probe_http(url: &str, max_chars: Option<usize>) -> HttpProbe {
         } else {
             HttpVerdict::Done
         },
-        resource: FetchedResource {
-            needs_browser: processed.needs_browser,
-            ..processed.resource.into()
+        resource: processed.resource,
+    }
+}
+
+/// Plain HTTP with no extraction and no browser: the decoded body capped by
+/// `max_chars`. The `web_fetch` tool's `raw` mode, for when Readability
+/// picks the wrong container or a rendered page differs from what the
+/// server sent.
+pub async fn fetch_raw_http(url: &str, max_chars: Option<usize>) -> FetchedWebResource {
+    tracing::info!("Fetching raw HTTP: {}", url);
+    let response = match get_ok(url, "*/*").await {
+        Ok(response) => response,
+        Err(failure) => return failure.0,
+    };
+    let (content_type, mime_type) = content_type_of(&response);
+    // Direct images still belong to the read tool's in-memory path.
+    if mime_type.starts_with("image/") {
+        return FetchedWebResource::image(url, mime_type);
+    }
+    let raw = match response.bytes().await {
+        Ok(raw) => raw,
+        Err(e) => {
+            return http_error(
+                url,
+                &mime_type,
+                format!("Failed to read response body: {e}"),
+            );
+        }
+    };
+    let body = decode_body_bytes(&raw, &content_type);
+    let original_length = body.chars().count();
+    let (content, truncated) = match max_chars {
+        Some(limit) => extract::truncate_by_chars(&body, limit),
+        None => (body, false),
+    };
+    let content_format = if mime_type.is_empty() {
+        "text/plain".to_string()
+    } else {
+        mime_type.clone()
+    };
+    FetchedWebResource {
+        url: url.to_string(),
+        title: None,
+        description: None,
+        mime_type,
+        content_format,
+        content,
+        extraction_error: None,
+        metadata: WebFetchMetadata {
+            original_length: Some(original_length),
+            truncated,
+            tier: Some("http".to_string()),
+            ..WebFetchMetadata::now()
         },
     }
 }
@@ -202,21 +302,17 @@ pub async fn probe_http(url: &str, max_chars: Option<usize>) -> HttpProbe {
 /// Fetch a web resource using the Jina Reader API. Returns markdown content.
 pub async fn fetch_jina(url: &str, api_key: Option<&str>) -> FetchedResource {
     tracing::info!("Fetching via Jina Reader: {}", url);
-
     let jina_url = format!("{JINA_READER_BASE_URL}{url}");
     let mut request = HTTP_CLIENT.get(&jina_url).header("Accept", "text/markdown");
-
     if let Some(key) = api_key.filter(|k| !k.is_empty()) {
         request = request.header("Authorization", format!("Bearer {key}"));
     }
-
     let response = match request.send().await {
         Ok(r) => r,
         Err(e) => {
             return FetchedResource::error(url, "", &format!("Jina request failed: {e}"));
         }
     };
-
     if !response.status().is_success() {
         return FetchedResource::error(
             url,
@@ -224,16 +320,13 @@ pub async fn fetch_jina(url: &str, api_key: Option<&str>) -> FetchedResource {
             &format!("Jina Reader returned status: {}", response.status()),
         );
     }
-
     let content = match response.text().await {
         Ok(c) => c,
         Err(e) => {
             return FetchedResource::error(url, "", &format!("Failed to read Jina response: {e}"));
         }
     };
-
     let title = extract_title_from_markdown(&content);
-
     FetchedResource {
         url: url.to_string(),
         title,
@@ -243,6 +336,30 @@ pub async fn fetch_jina(url: &str, api_key: Option<&str>) -> FetchedResource {
         content_format: "text/markdown".to_string(),
         extraction_error: None,
         needs_browser: false,
+    }
+}
+
+/// [`fetch_jina`] as the fetch chain's Jina tier: tagged `jina`, with the
+/// site's favicon.
+pub async fn fetch_jina_resource(url: &str, api_key: Option<&str>) -> FetchedWebResource {
+    let resource = fetch_jina(url, api_key).await;
+    if let Some(error) = resource.extraction_error {
+        return FetchedWebResource::error(url, String::new(), error, None);
+    }
+    FetchedWebResource {
+        url: resource.url,
+        title: resource.title,
+        description: resource.description,
+        // The page itself; the content is Jina's markdown rendering of it.
+        mime_type: "text/html".to_string(),
+        content_format: "text/markdown".to_string(),
+        content: resource.content,
+        extraction_error: None,
+        metadata: WebFetchMetadata {
+            favicon_url: extract::extract_favicon_url(url, None),
+            tier: Some("jina".to_string()),
+            ..WebFetchMetadata::now()
+        },
     }
 }
 
