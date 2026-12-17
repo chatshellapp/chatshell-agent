@@ -164,7 +164,10 @@ pub enum ProcessItem {
     },
     /// A tool call; `thinking` is the thinking that led to it, shown as its
     /// own entry before the call.
-    Tool { id: String, thinking: Option<String> },
+    Tool {
+        id: String,
+        thinking: Option<String>,
+    },
     /// Text the model wrote before or between tool calls.
     Content { id: String, content: String },
 }
@@ -314,10 +317,7 @@ pub fn build_turn(source: &TurnSource) -> TurnProcess {
         let seq = ordered.len();
         ordered.push((order, rank, seq, step));
     };
-    let has_stored_thinking = source
-        .thinking
-        .iter()
-        .any(|t| !t.content.trim().is_empty());
+    let has_stored_thinking = source.thinking.iter().any(|t| !t.content.trim().is_empty());
     for step in source
         .thinking
         .iter()
@@ -334,7 +334,13 @@ pub fn build_turn(source: &TurnSource) -> TurnProcess {
         );
     }
     for call in &source.tool_calls {
-        push(call.order, 1, OrderedStep::Tool { id: call.id.clone() });
+        push(
+            call.order,
+            1,
+            OrderedStep::Tool {
+                id: call.id.clone(),
+            },
+        );
     }
 
     let use_blocks = !source.tool_calls.is_empty() && !source.content_blocks.is_empty();
@@ -732,7 +738,10 @@ pub enum ProcessHeader {
     /// The first second after the first event: `Thinking…` / `Working…`.
     Now { only_thinking: bool },
     /// `Thinking for X` / `Working for X`, counted from the first event.
-    RunningFor { only_thinking: bool, elapsed_ms: i64 },
+    RunningFor {
+        only_thinking: bool,
+        elapsed_ms: i64,
+    },
     /// `Worked for X` (tool calls) or `Thought for X` (thinking only).
     Done { used_tools: bool, wall_ms: i64 },
     /// No usable duration: `Completed`, or how the run ended.
@@ -789,7 +798,11 @@ pub fn process_header(input: HeaderInput) -> ProcessHeader {
 }
 
 /// How a finished run ended early, for its end mark and status word.
-pub fn run_ending(live: bool, status: GroupStatus, outcome: Option<RunOutcome>) -> Option<RunOutcome> {
+pub fn run_ending(
+    live: bool,
+    status: GroupStatus,
+    outcome: Option<RunOutcome>,
+) -> Option<RunOutcome> {
     if live {
         None
     } else if status == GroupStatus::Canceled {
@@ -823,7 +836,11 @@ pub fn format_step_duration(ms: Option<i64>) -> Option<String> {
 /// is written when the run ends, so its gap to the user message is the run
 /// time. Only valid for the first reply to that message. Timestamps are RFC
 /// 3339, with or without fractional seconds.
-pub fn saved_wall_ms(user_created_at: Option<&str>, reply_created_at: &str, is_first_reply: bool) -> Option<i64> {
+pub fn saved_wall_ms(
+    user_created_at: Option<&str>,
+    reply_created_at: &str,
+    is_first_reply: bool,
+) -> Option<i64> {
     if !is_first_reply {
         return None;
     }
@@ -978,7 +995,10 @@ fn file_name(path: &str) -> String {
 fn domain(url: &str) -> String {
     url::Url::parse(url)
         .ok()
-        .and_then(|u| u.host_str().map(|h| h.strip_prefix("www.").unwrap_or(h).to_string()))
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.strip_prefix("www.").unwrap_or(h).to_string())
+        })
         .unwrap_or_else(|| url.to_string())
 }
 

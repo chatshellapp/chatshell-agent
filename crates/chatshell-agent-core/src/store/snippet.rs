@@ -351,7 +351,8 @@ fn match_ranges(text: &str, term: &str) -> Vec<(usize, usize)> {
 /// `text` split into plain runs and the matches of `terms`; overlapping or
 /// touching matches form one run.
 fn segments(text: &str, terms: &[&str]) -> Vec<SnippetSegment> {
-    let mut ranges: Vec<(usize, usize)> = terms.iter().flat_map(|t| match_ranges(text, t)).collect();
+    let mut ranges: Vec<(usize, usize)> =
+        terms.iter().flat_map(|t| match_ranges(text, t)).collect();
     ranges.sort_by_key(|r| r.0);
     let mut merged: Vec<(usize, usize)> = Vec::new();
     for (start, end) in ranges {
@@ -693,7 +694,13 @@ mod tests {
 
     #[test]
     fn segments_split_matches_keeping_the_content_case() {
-        let out = build_snippet_segments("one MATCH two\nx\ny\nz\nanother match end", &terms(&["match"]), 6, 1, 120);
+        let out = build_snippet_segments(
+            "one MATCH two\nx\ny\nz\nanother match end",
+            &terms(&["match"]),
+            6,
+            1,
+            120,
+        );
         assert_eq!(
             out,
             vec![
@@ -711,12 +718,18 @@ mod tests {
         let out = build_snippet_segments("a <b> **bold**", &terms(&["bo", "old"]), 6, 1, 120);
         assert_eq!(out, vec![seg("a <b> ", false), seg("bold", true)]);
         assert!(build_snippet_segments("", &terms(&["x"]), 6, 1, 120).is_empty());
-        assert_eq!(build_snippet_segments("plain", &[], 6, 1, 120), vec![seg("plain", false)]);
+        assert_eq!(
+            build_snippet_segments("plain", &[], 6, 1, 120),
+            vec![seg("plain", false)]
+        );
     }
 
     #[test]
     fn match_ranges_follow_character_boundaries() {
-        assert_eq!(match_ranges("\u{C7}A va \u{E7}a", "\u{E7}a"), vec![(0, 3), (7, 10)]);
+        assert_eq!(
+            match_ranges("\u{C7}A va \u{E7}a", "\u{E7}a"),
+            vec![(0, 3), (7, 10)]
+        );
         assert_eq!(match_ranges("abc", "abcd"), vec![]);
         assert_eq!(match_ranges("aaa", "aa"), vec![(0, 2)]);
     }

@@ -159,7 +159,10 @@ fn think_tags_inside_a_block_become_its_own_thinking() {
         ..Default::default()
     });
     assert_eq!(turn.answer, "visible");
-    assert_eq!(turn.steps.last(), Some(&thinking("b:think", "hidden", false)));
+    assert_eq!(
+        turn.steps.last(),
+        Some(&thinking("b:think", "hidden", false))
+    );
 }
 
 #[test]
@@ -180,7 +183,10 @@ fn on_a_tie_thinking_comes_before_text_and_consecutive_thinking_merges() {
             content: "text".into(),
         },
     ]);
-    assert_eq!(items, [thinking("a", "one\n\ntwo", false), content("c", "text")]);
+    assert_eq!(
+        items,
+        [thinking("a", "one\n\ntwo", false), content("c", "text")]
+    );
 
     let turn = build_turn(&TurnSource {
         tool_calls: vec![call("t", 1)],
@@ -262,7 +268,11 @@ fn a_running_line_names_the_first_unfinished_call() {
 
 #[test]
 fn a_finished_line_reads_tools_used_with_the_first_tool_icon() {
-    let entries = [line_thinking("t", "plan", false), line_tool("a"), line_tool("b")];
+    let entries = [
+        line_thinking("t", "plan", false),
+        line_tool("a"),
+        line_tool("b"),
+    ];
     let tools = [
         view("a", ToolLabelKind::WebSearch, StepStatus::Completed),
         view("b", ToolLabelKind::Bash, StepStatus::Completed),
@@ -279,7 +289,11 @@ fn a_finished_line_reads_tools_used_with_the_first_tool_icon() {
 
 #[test]
 fn a_thinking_line_types_the_flattened_thought_while_live() {
-    let state = step_line_state(&[line_thinking("t", "**Labels** panel\n1", true)], &[], true);
+    let state = step_line_state(
+        &[line_thinking("t", "**Labels** panel\n1", true)],
+        &[],
+        true,
+    );
     assert_eq!(state.label, LineLabel::Thinking);
     assert_eq!(state.icon, LineIcon::Thinking);
     assert_eq!(state.thought.as_deref(), Some("Labels panel 1"));
@@ -289,19 +303,43 @@ fn a_thinking_line_types_the_flattened_thought_while_live() {
 
 #[test]
 fn step_status_maps_the_stored_status_and_an_unoverridden_block_wins() {
-    assert_eq!(tool_step_status(Some("pending"), false), StepStatus::Pending);
-    assert_eq!(tool_step_status(Some("running"), false), StepStatus::Running);
+    assert_eq!(
+        tool_step_status(Some("pending"), false),
+        StepStatus::Pending
+    );
+    assert_eq!(
+        tool_step_status(Some("running"), false),
+        StepStatus::Running
+    );
     assert_eq!(tool_step_status(Some("error"), false), StepStatus::Failed);
-    assert_eq!(tool_step_status(Some("cancelled"), false), StepStatus::Canceled);
-    assert_eq!(tool_step_status(Some("skipped"), false), StepStatus::Skipped);
-    assert_eq!(tool_step_status(Some("success"), false), StepStatus::Completed);
+    assert_eq!(
+        tool_step_status(Some("cancelled"), false),
+        StepStatus::Canceled
+    );
+    assert_eq!(
+        tool_step_status(Some("skipped"), false),
+        StepStatus::Skipped
+    );
+    assert_eq!(
+        tool_step_status(Some("success"), false),
+        StepStatus::Completed
+    );
     assert_eq!(tool_step_status(Some("SUCCESS"), true), StepStatus::Blocked);
     assert_eq!(tool_step_status(None, false), StepStatus::Completed);
 
     // A finished run's unfinished call was cut off with it.
-    assert_eq!(settled_status(StepStatus::Running, false), StepStatus::Canceled);
-    assert_eq!(settled_status(StepStatus::Running, true), StepStatus::Running);
-    assert_eq!(settled_status(StepStatus::Failed, false), StepStatus::Failed);
+    assert_eq!(
+        settled_status(StepStatus::Running, false),
+        StepStatus::Canceled
+    );
+    assert_eq!(
+        settled_status(StepStatus::Running, true),
+        StepStatus::Running
+    );
+    assert_eq!(
+        settled_status(StepStatus::Failed, false),
+        StepStatus::Failed
+    );
 }
 
 fn summary_of(
@@ -310,19 +348,35 @@ fn summary_of(
     statuses: &[StepStatus],
     thinking_active: bool,
 ) -> GroupSummary {
-    let tools: Vec<_> = statuses.iter().map(|s| (ToolLabelKind::WebSearch, *s)).collect();
+    let tools: Vec<_> = statuses
+        .iter()
+        .map(|s| (ToolLabelKind::WebSearch, *s))
+        .collect();
     summarize(live, outcome, 1, thinking_active, &tools)
 }
 
 #[test]
 fn group_status_follows_the_first_matching_rule() {
     use StepStatus::*;
-    let status = |live, outcome, statuses: &[StepStatus]| summary_of(live, outcome, statuses, false).status;
+    let status =
+        |live, outcome, statuses: &[StepStatus]| summary_of(live, outcome, statuses, false).status;
     assert_eq!(status(true, None, &[Failed]), GroupStatus::Running);
-    assert_eq!(status(false, Some(RunOutcome::Failed), &[Completed]), GroupStatus::Failed);
-    assert_eq!(status(false, Some(RunOutcome::Cancelled), &[]), GroupStatus::Canceled);
-    assert_eq!(status(false, None, &[Blocked, Blocked]), GroupStatus::Blocked);
-    assert_eq!(status(false, None, &[Completed, Failed]), GroupStatus::PartiallyFailed);
+    assert_eq!(
+        status(false, Some(RunOutcome::Failed), &[Completed]),
+        GroupStatus::Failed
+    );
+    assert_eq!(
+        status(false, Some(RunOutcome::Cancelled), &[]),
+        GroupStatus::Canceled
+    );
+    assert_eq!(
+        status(false, None, &[Blocked, Blocked]),
+        GroupStatus::Blocked
+    );
+    assert_eq!(
+        status(false, None, &[Completed, Failed]),
+        GroupStatus::PartiallyFailed
+    );
     assert_eq!(status(false, None, &[Failed, Blocked]), GroupStatus::Failed);
     assert_eq!(status(false, None, &[Canceled]), GroupStatus::Canceled);
     assert_eq!(status(false, None, &[Completed]), GroupStatus::Completed);
@@ -337,10 +391,16 @@ fn while_live_the_first_unfinished_call_is_active_else_thinking() {
         (ToolLabelKind::Bash, StepStatus::Pending),
     ];
     let running = summarize(true, None, 0, false, &tools);
-    assert_eq!(running.active, Some(ActiveStep::Tool(ToolLabelKind::WebFetch)));
+    assert_eq!(
+        running.active,
+        Some(ActiveStep::Tool(ToolLabelKind::WebFetch))
+    );
     assert_eq!(running.tool_count, 3);
     assert!(!running.has_thinking);
-    assert_eq!(summary_of(true, None, &[], true).active, Some(ActiveStep::Thinking));
+    assert_eq!(
+        summary_of(true, None, &[], true).active,
+        Some(ActiveStep::Thinking)
+    );
     assert_eq!(summary_of(false, None, &[], true).active, None);
 }
 
@@ -378,8 +438,18 @@ fn before_the_first_event_the_spinner_stands_alone_until_a_slow_step_has_run_a_s
             h.preparing_since_ms = Some(1_000);
         })
     };
-    assert_eq!(waiting(1_500), ProcessHeader::Waiting { show_preparing: false });
-    assert_eq!(waiting(2_000), ProcessHeader::Waiting { show_preparing: true });
+    assert_eq!(
+        waiting(1_500),
+        ProcessHeader::Waiting {
+            show_preparing: false
+        }
+    );
+    assert_eq!(
+        waiting(2_000),
+        ProcessHeader::Waiting {
+            show_preparing: true
+        }
+    );
 }
 
 #[test]
@@ -389,7 +459,9 @@ fn the_live_header_names_the_work_then_its_time_from_the_first_second() {
             h.now_ms = 999;
             h.has_thinking = true;
         }),
-        ProcessHeader::Now { only_thinking: true }
+        ProcessHeader::Now {
+            only_thinking: true
+        }
     );
     assert_eq!(
         header(|h| {
@@ -414,7 +486,12 @@ fn the_live_header_names_the_work_then_its_time_from_the_first_second() {
         }
     );
     // A reply that streams text without thinking works too.
-    assert_eq!(header(|_| {}), ProcessHeader::Now { only_thinking: false });
+    assert_eq!(
+        header(|_| {}),
+        ProcessHeader::Now {
+            only_thinking: false
+        }
+    );
 }
 
 #[test]
@@ -445,14 +522,20 @@ fn a_finished_header_reads_worked_thought_or_completed() {
             wall_ms: 12_000
         }
     );
-    assert_eq!(done(&|h| h.wall_ms = Some(999)), ProcessHeader::NoDuration { ended: None });
+    assert_eq!(
+        done(&|h| h.wall_ms = Some(999)),
+        ProcessHeader::NoDuration { ended: None }
+    );
     assert_eq!(
         done(&|h| h.outcome = Some(RunOutcome::Cancelled)),
         ProcessHeader::NoDuration {
             ended: Some(RunOutcome::Cancelled)
         }
     );
-    assert_eq!(run_ending(false, GroupStatus::Canceled, None), Some(RunOutcome::Cancelled));
+    assert_eq!(
+        run_ending(false, GroupStatus::Canceled, None),
+        Some(RunOutcome::Cancelled)
+    );
     assert_eq!(
         run_ending(false, GroupStatus::Failed, Some(RunOutcome::Failed)),
         Some(RunOutcome::Failed)
@@ -467,15 +550,27 @@ fn durations_split_derive_from_rows_and_format_per_entry() {
     assert_eq!(split_duration(65_400), (1, 5));
     assert_eq!(split_duration(-5), (0, 0));
     assert_eq!(
-        saved_wall_ms(Some("2026-01-01T00:00:00.000Z"), "2026-01-01T00:00:30.500Z", true),
+        saved_wall_ms(
+            Some("2026-01-01T00:00:00.000Z"),
+            "2026-01-01T00:00:30.500Z",
+            true
+        ),
         Some(30_500)
     );
     assert_eq!(
-        saved_wall_ms(Some("2026-12-12T10:00:00Z"), "2026-12-12T10:00:49.500Z", true),
+        saved_wall_ms(
+            Some("2026-12-12T10:00:00Z"),
+            "2026-12-12T10:00:49.500Z",
+            true
+        ),
         Some(49_500)
     );
     assert_eq!(
-        saved_wall_ms(Some("2026-01-01T00:00:00.000Z"), "2026-01-01T00:00:30.500Z", false),
+        saved_wall_ms(
+            Some("2026-01-01T00:00:00.000Z"),
+            "2026-01-01T00:00:30.500Z",
+            false
+        ),
         None
     );
     assert_eq!(saved_wall_ms(None, "2026-01-01T00:00:30.500Z", true), None);
@@ -507,9 +602,15 @@ fn the_thought_ticker_shows_flat_text() {
 fn tool_labels_follow_desktop() {
     assert_eq!(tool_label_kind("web_search"), ToolLabelKind::WebSearch);
     assert_eq!(tool_label_kind("mcp_tool_use"), ToolLabelKind::Mcp);
-    assert_eq!(tool_label_kind("mcp__github__list_issues"), ToolLabelKind::Mcp);
+    assert_eq!(
+        tool_label_kind("mcp__github__list_issues"),
+        ToolLabelKind::Mcp
+    );
     assert_eq!(tool_label_kind("mcp_schema"), ToolLabelKind::McpSchema);
-    assert_eq!(tool_label_kind("mcp_resource_read"), ToolLabelKind::McpResource);
+    assert_eq!(
+        tool_label_kind("mcp_resource_read"),
+        ToolLabelKind::McpResource
+    );
     assert_eq!(tool_label_kind("ask_user"), ToolLabelKind::AskUser);
     assert_eq!(tool_label_kind("something_else"), ToolLabelKind::Generic);
     assert_eq!(
@@ -542,16 +643,25 @@ fn tool_objects_follow_desktop() {
         ),
         text("github/list_issues open bugs")
     );
-    assert_eq!(object("mcp_tool_use", r#"{"server":"github","tool":"search"}"#), text("github/search"));
     assert_eq!(
-        object("mcp_resource_read", r#"{"server":"docs","uri":"file:///a"}"#),
+        object("mcp_tool_use", r#"{"server":"github","tool":"search"}"#),
+        text("github/search")
+    );
+    assert_eq!(
+        object(
+            "mcp_resource_read",
+            r#"{"server":"docs","uri":"file:///a"}"#
+        ),
         text("docs file:///a")
     );
     assert_eq!(
         object("ask_user", r#"{"questions":[{},{}]}"#),
         Some(ToolObject::AskUserQuestions(2))
     );
-    assert_eq!(object("mcp__github__list_issues", "{}"), text("github/list_issues"));
+    assert_eq!(
+        object("mcp__github__list_issues", "{}"),
+        text("github/list_issues")
+    );
     assert_eq!(
         object("bash", r#"{"command":"ls","description":"List files"}"#),
         text("List files")

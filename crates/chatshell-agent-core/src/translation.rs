@@ -74,11 +74,7 @@ pub fn english_name(code: &str) -> String {
 /// A BCP-47 or POSIX locale tag onto the catalog (desktop
 /// `mapLocaleToLanguage`), or `None` when it has no catalog language.
 pub fn map_locale(tag: &str) -> Option<String> {
-    let cleaned = tag
-        .split(['.', '@'])
-        .next()
-        .unwrap_or("")
-        .replace('_', "-");
+    let cleaned = tag.split(['.', '@']).next().unwrap_or("").replace('_', "-");
     let cleaned = cleaned.trim();
     if cleaned.is_empty() {
         return None;
@@ -130,7 +126,11 @@ pub fn default_languages(preferred: &[String]) -> (String, Option<String>) {
 /// The catalog language for a detection, or `None` when it is unreliable
 /// or not in the catalog. Portuguese and ambiguous Chinese prefer the
 /// variant the user already works with (desktop `resolveDetectedLanguage`).
-pub fn resolve_detected(language: Option<&str>, reliable: bool, user_languages: &[String]) -> Option<String> {
+pub fn resolve_detected(
+    language: Option<&str>,
+    reliable: bool,
+    user_languages: &[String],
+) -> Option<String> {
     if !reliable {
         return None;
     }
@@ -287,11 +287,12 @@ impl SuggestionTracker {
             _ => 1,
         };
         // An earlier suggestion stands while the streak grows.
-        let suggestion = if count >= PRIMARY_SUGGESTION_STREAK && !self.dismissed.iter().any(|d| d == target) {
-            Some(target.to_string())
-        } else {
-            self.suggestion.clone()
-        };
+        let suggestion =
+            if count >= PRIMARY_SUGGESTION_STREAK && !self.dismissed.iter().any(|d| d == target) {
+                Some(target.to_string())
+            } else {
+                self.suggestion.clone()
+            };
         Self {
             streak: Some((target.to_string(), count)),
             dismissed: self.dismissed.clone(),
@@ -468,7 +469,10 @@ mod tests {
             default_languages(&strings(&["zh-Hans-CN", "en-US"])),
             ("zh-Hans".to_string(), Some("en".to_string()))
         );
-        assert_eq!(default_languages(&strings(&["en-GB"])), ("en".to_string(), None));
+        assert_eq!(
+            default_languages(&strings(&["en-GB"])),
+            ("en".to_string(), None)
+        );
         assert_eq!(
             default_languages(&strings(&["fr"])),
             ("fr".to_string(), Some("en".to_string()))
@@ -479,16 +483,25 @@ mod tests {
     #[test]
     fn detection_resolves_onto_the_catalog() {
         let en = strings(&["en"]);
-        assert_eq!(resolve_detected(Some("fr"), true, &en).as_deref(), Some("fr"));
+        assert_eq!(
+            resolve_detected(Some("fr"), true, &en).as_deref(),
+            Some("fr")
+        );
         assert_eq!(resolve_detected(Some("fr"), false, &en), None);
         assert_eq!(resolve_detected(None, true, &en), None);
         assert_eq!(resolve_detected(Some("xx"), true, &en), None);
-        assert_eq!(resolve_detected(Some("pt"), true, &en).as_deref(), Some("pt-BR"));
+        assert_eq!(
+            resolve_detected(Some("pt"), true, &en).as_deref(),
+            Some("pt-BR")
+        );
         assert_eq!(
             resolve_detected(Some("pt"), true, &strings(&["pt-PT"])).as_deref(),
             Some("pt-PT")
         );
-        assert_eq!(resolve_detected(Some("zh"), true, &en).as_deref(), Some("zh-Hans"));
+        assert_eq!(
+            resolve_detected(Some("zh"), true, &en).as_deref(),
+            Some("zh-Hans")
+        );
         assert_eq!(
             resolve_detected(Some("zh"), true, &strings(&["zh-Hant", "en"])).as_deref(),
             Some("zh-Hant")
@@ -498,7 +511,8 @@ mod tests {
     #[test]
     fn main_slot_follows_desktop_rules() {
         use TargetSlot::*;
-        let main = |source, secondary, last, other| main_slot(source, "zh-Hans", secondary, last, other);
+        let main =
+            |source, secondary, last, other| main_slot(source, "zh-Hans", secondary, last, other);
         // Primary-language text goes to the secondary, anything else to the primary.
         assert_eq!(main(Some("zh-Hans"), Some("en"), Primary, None), Secondary);
         assert_eq!(main(Some("fr"), Some("en"), Primary, None), Primary);
@@ -588,24 +602,36 @@ mod tests {
             continuation_title("auto", "fr", &"a".repeat(31)),
             format!("Auto \u{2192} French: {}...", "a".repeat(30))
         );
-        assert_eq!(parse_language_list(Some(r#"["fr","xx","ja"]"#)), ["fr", "ja"]);
+        assert_eq!(
+            parse_language_list(Some(r#"["fr","xx","ja"]"#)),
+            ["fr", "ja"]
+        );
         assert!(parse_language_list(Some("nope")).is_empty());
         assert!(parse_language_list(None).is_empty());
-        assert_eq!(encode_language_list(&strings(&["fr", "ja"])), r#"["fr","ja"]"#);
+        assert_eq!(
+            encode_language_list(&strings(&["fr", "ja"])),
+            r#"["fr","ja"]"#
+        );
         assert_eq!(english_name("pt-BR"), "Portuguese (Brazil)");
         assert_eq!(english_name("xx"), "xx");
     }
 
     #[test]
     fn reasoning_before_the_answer_is_stripped() {
-        assert_eq!(strip_reasoning("<think>hmm</think>\nBonjour", false), "Bonjour");
+        assert_eq!(
+            strip_reasoning("<think>hmm</think>\nBonjour", false),
+            "Bonjour"
+        );
         assert_eq!(
             strip_reasoning("<thinking>a</thinking><think>b</think> Salut", false),
             "Salut"
         );
         assert_eq!(strip_reasoning("<THINK>x</THINK>Hola", false), "Hola");
         // A tag after the answer starts is part of the translation.
-        assert_eq!(strip_reasoning("Use <think> here", false), "Use <think> here");
+        assert_eq!(
+            strip_reasoning("Use <think> here", false),
+            "Use <think> here"
+        );
         assert_eq!(strip_reasoning("<think>still going", true), "");
         assert_eq!(strip_reasoning("<thi", true), "");
         assert_eq!(strip_reasoning("<thi", false), "<thi");

@@ -110,7 +110,8 @@ pub fn template(name: &str) -> String {
 
 /// Folder-name rule for new skills: `^[A-Za-z0-9_-][A-Za-z0-9._-]*$`.
 pub fn is_valid_folder_name(name: &str) -> bool {
-    let allowed = |c: char, dot: bool| c.is_ascii_alphanumeric() || c == '_' || c == '-' || (dot && c == '.');
+    let allowed =
+        |c: char, dot: bool| c.is_ascii_alphanumeric() || c == '_' || c == '-' || (dot && c == '.');
     let mut chars = name.chars();
     match chars.next() {
         Some(first) if allowed(first, false) => chars.all(|c| allowed(c, true)),
@@ -629,7 +630,11 @@ tags:
             size: 1,
             executable: exec,
         };
-        let mut files = vec![file("b.md", false), file("SKILL.md", false), file("a/x.sh", true)];
+        let mut files = vec![
+            file("b.md", false),
+            file("SKILL.md", false),
+            file("a/x.sh", true),
+        ];
         sort_manifest(&mut files);
         let paths: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["SKILL.md", "a/x.sh", "b.md"]);

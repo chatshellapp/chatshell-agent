@@ -204,7 +204,10 @@ pub fn translation_main_slot(
 
 /// The alternate target button, if any.
 #[uniffi::export]
-pub fn translation_alternate_slot(main: TranslationSlot, secondary: Option<String>) -> Option<TranslationSlot> {
+pub fn translation_alternate_slot(
+    main: TranslationSlot,
+    secondary: Option<String>,
+) -> Option<TranslationSlot> {
     tr::alternate_slot(main.into(), secondary.as_deref()).map(Into::into)
 }
 
@@ -240,8 +243,13 @@ pub fn translation_pair_set_primary(pair: TranslationPair, code: String) -> Tran
 
 /// The pair with a new secondary language, or `None` when nothing changed.
 #[uniffi::export]
-pub fn translation_pair_set_secondary(pair: TranslationPair, code: String) -> Option<TranslationPair> {
-    tr::LanguagePair::from(pair).with_secondary(&code).map(Into::into)
+pub fn translation_pair_set_secondary(
+    pair: TranslationPair,
+    code: String,
+) -> Option<TranslationPair> {
+    tr::LanguagePair::from(pair)
+        .with_secondary(&code)
+        .map(Into::into)
 }
 
 /// The pair with its languages swapped.
@@ -265,7 +273,10 @@ pub fn translation_suggestion_record(
 
 /// The suggestion state after the user accepted or dismissed it.
 #[uniffi::export]
-pub fn translation_suggestion_resolved(state: TranslationSuggestion, accepted: bool) -> TranslationSuggestion {
+pub fn translation_suggestion_resolved(
+    state: TranslationSuggestion,
+    accepted: bool,
+) -> TranslationSuggestion {
     tr::SuggestionTracker::from(state).resolved(accepted).into()
 }
 

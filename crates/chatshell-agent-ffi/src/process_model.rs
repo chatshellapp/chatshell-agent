@@ -218,7 +218,10 @@ pub enum TurnStep {
         active: bool,
     },
     /// A tool call; `thinking` led to it and shows as its own entry first.
-    Tool { id: String, thinking: Option<String> },
+    Tool {
+        id: String,
+        thinking: Option<String>,
+    },
     /// Text written before or between tool calls.
     Content { id: String, content: String },
 }
@@ -346,7 +349,9 @@ pub enum StepLineIcon {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum StepLineLabel {
     /// The running tool's running label.
-    Running { kind: ToolKind },
+    Running {
+        kind: ToolKind,
+    },
     Thinking,
     /// "Relevant tools have been used".
     ToolsUsed,
@@ -435,11 +440,23 @@ pub struct TurnHeaderInput {
 /// What the turn's header line says.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum TurnHeader {
-    Waiting { show_preparing: bool },
-    Now { only_thinking: bool },
-    RunningFor { only_thinking: bool, elapsed_ms: i64 },
-    Done { used_tools: bool, wall_ms: i64 },
-    NoDuration { ended: Option<TurnEnding> },
+    Waiting {
+        show_preparing: bool,
+    },
+    Now {
+        only_thinking: bool,
+    },
+    RunningFor {
+        only_thinking: bool,
+        elapsed_ms: i64,
+    },
+    Done {
+        used_tools: bool,
+        wall_ms: i64,
+    },
+    NoDuration {
+        ended: Option<TurnEnding>,
+    },
 }
 
 /// Whole minutes and remaining seconds of a duration.
@@ -532,7 +549,11 @@ pub fn turn_segments(steps: Vec<TurnStep>) -> Vec<TurnSegment> {
 
 /// A step line's icon, label, and running state.
 #[uniffi::export]
-pub fn step_line_info(entries: Vec<StepLineEntry>, tools: Vec<StepLineTool>, live: bool) -> StepLineInfo {
+pub fn step_line_info(
+    entries: Vec<StepLineEntry>,
+    tools: Vec<StepLineTool>,
+    live: bool,
+) -> StepLineInfo {
     let entries: Vec<pm::LineEntry> = entries.into_iter().map(Into::into).collect();
     let tools: Vec<pm::LineToolView> = tools
         .into_iter()
@@ -627,7 +648,11 @@ pub fn turn_header(input: TurnHeaderInput) -> TurnHeader {
 
 /// How a finished run ended early.
 #[uniffi::export]
-pub fn turn_ending(live: bool, status: FoldStatus, outcome: Option<TurnEnding>) -> Option<TurnEnding> {
+pub fn turn_ending(
+    live: bool,
+    status: FoldStatus,
+    outcome: Option<TurnEnding>,
+) -> Option<TurnEnding> {
     pm::run_ending(live, status.into(), outcome.map(Into::into)).map(Into::into)
 }
 
@@ -651,7 +676,11 @@ pub fn saved_turn_wall_ms(
     reply_created_at: String,
     is_first_reply: bool,
 ) -> Option<i64> {
-    pm::saved_wall_ms(user_created_at.as_deref(), &reply_created_at, is_first_reply)
+    pm::saved_wall_ms(
+        user_created_at.as_deref(),
+        &reply_created_at,
+        is_first_reply,
+    )
 }
 
 /// Streaming reasoning as one line of plain text, or `None`.

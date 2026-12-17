@@ -3086,9 +3086,18 @@ mod tests {
         assert_eq!(
             hits[0].snippet,
             vec![
-                SnippetSegment { text: "the ".into(), is_match: false },
-                SnippetSegment { text: "zebra".into(), is_match: true },
-                SnippetSegment { text: " crossing".into(), is_match: false },
+                SnippetSegment {
+                    text: "the ".into(),
+                    is_match: false
+                },
+                SnippetSegment {
+                    text: "zebra".into(),
+                    is_match: true
+                },
+                SnippetSegment {
+                    text: " crossing".into(),
+                    is_match: false
+                },
             ]
         );
         let titles = store.search_conversations("Zeb".into(), 5).unwrap();

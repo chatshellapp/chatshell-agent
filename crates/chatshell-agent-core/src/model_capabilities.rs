@@ -148,7 +148,10 @@ impl CapabilityTable {
             for (model_id, model) in &models {
                 entries.insert(model_id.clone(), ModelCapabilities::from(model));
                 if let Some(stamp) = &model.last_updated
-                    && table.version.as_deref().is_none_or(|cur| stamp.as_str() > cur)
+                    && table
+                        .version
+                        .as_deref()
+                        .is_none_or(|cur| stamp.as_str() > cur)
                 {
                     table.version = Some(stamp.clone());
                 }
@@ -239,7 +242,8 @@ impl CapabilityTable {
     /// (OpenRouter style) with the bare and the full id, then the same id
     /// under any provider (aliases), else all unknown.
     pub fn resolve(&self, provider_type: &str, model_id: &str) -> ModelCapabilities {
-        let find = |provider: &str, model: &str| self.providers.get(provider).and_then(|m| m.get(model));
+        let find =
+            |provider: &str, model: &str| self.providers.get(provider).and_then(|m| m.get(model));
         if let Some(caps) = find(map_provider_type(provider_type), model_id) {
             return caps.clone();
         }
@@ -322,14 +326,36 @@ mod tests {
     fn resolves_aliases_orgs_and_unknowns() {
         let table = CapabilityTable::from_models_dev(&models_dev()).unwrap();
         // Provider-type aliases.
-        assert_eq!(table.resolve("custom_openai", "gpt-x").max_context_length, Some(4096));
-        assert_eq!(table.resolve("gemini", "gemini-z").supports_tool_use, Some(false));
+        assert_eq!(
+            table.resolve("custom_openai", "gpt-x").max_context_length,
+            Some(4096)
+        );
+        assert_eq!(
+            table.resolve("gemini", "gemini-z").supports_tool_use,
+            Some(false)
+        );
         // An OpenRouter "org/model" id under its org.
-        assert_eq!(table.resolve("openrouter", "openai/gpt-x").max_output_length, Some(1024));
-        assert_eq!(table.resolve("openrouter", "gemini/gemini-z").supports_tool_use, Some(false));
+        assert_eq!(
+            table
+                .resolve("openrouter", "openai/gpt-x")
+                .max_output_length,
+            Some(1024)
+        );
+        assert_eq!(
+            table
+                .resolve("openrouter", "gemini/gemini-z")
+                .supports_tool_use,
+            Some(false)
+        );
         // The same id under any provider.
-        assert_eq!(table.resolve("ollama", "gemini-z").supports_tool_use, Some(false));
-        assert_eq!(table.resolve("openai", "nope"), ModelCapabilities::default());
+        assert_eq!(
+            table.resolve("ollama", "gemini-z").supports_tool_use,
+            Some(false)
+        );
+        assert_eq!(
+            table.resolve("openai", "nope"),
+            ModelCapabilities::default()
+        );
     }
 
     #[test]

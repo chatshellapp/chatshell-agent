@@ -197,15 +197,28 @@ mod tests {
         assert!(is_low_signal_input(""));
         assert!(!is_low_signal_input("Fix the login bug"));
         assert!(!is_low_signal_input("test the parser"));
-        assert!(is_low_signal_input("\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}"));
-        assert!(is_low_signal_input("\u{c548}\u{b155}\u{d558}\u{c138}\u{c694}"));
+        assert!(is_low_signal_input(
+            "\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}"
+        ));
+        assert!(is_low_signal_input(
+            "\u{c548}\u{b155}\u{d558}\u{c138}\u{c694}"
+        ));
     }
 
     #[test]
     fn normalization_strips_and_rejects() {
-        assert_eq!(normalize("  \"Fix login bug\"  ").as_deref(), Some("Fix login bug"));
-        assert_eq!(normalize("Fix login bug.").as_deref(), Some("Fix login bug"));
-        assert_eq!(normalize("<title>Fix login bug</title>").as_deref(), Some("Fix login bug"));
+        assert_eq!(
+            normalize("  \"Fix login bug\"  ").as_deref(),
+            Some("Fix login bug")
+        );
+        assert_eq!(
+            normalize("Fix login bug.").as_deref(),
+            Some("Fix login bug")
+        );
+        assert_eq!(
+            normalize("<title>Fix login bug</title>").as_deref(),
+            Some("Fix login bug")
+        );
         assert_eq!(
             normalize("Fix.\nEverything after the first line is ignored.").as_deref(),
             Some("Fix")
