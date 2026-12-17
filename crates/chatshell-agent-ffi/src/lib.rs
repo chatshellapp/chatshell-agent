@@ -13,6 +13,7 @@ mod mcp_manager;
 mod mcp_oauth;
 mod providers;
 mod session;
+mod skill_document;
 mod skills;
 mod store;
 mod sync;
