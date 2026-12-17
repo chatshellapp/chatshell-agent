@@ -3,6 +3,7 @@ mod android_tls;
 mod ask_user;
 mod auto_review;
 mod conversions;
+mod delta_batch;
 mod documents;
 mod language_detect;
 #[cfg(test)]

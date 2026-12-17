@@ -626,7 +626,8 @@ impl ChatShellSession {
 
     /// Start a turn; `platform_tools` runs the request's platform tools,
     /// `mcp` connects the request's MCP servers (core runs their tools),
-    /// `skills` serves the request's skills, and events arrive on `listener`. With `reply`, the turn saves its reply
+    /// `skills` serves the request's skills, and events arrive on `listener`
+    /// (text and reasoning deltas joined per frame, see `delta_batch`). With `reply`, the turn saves its reply
     /// as it runs and reports `ReplyRecorded` before its terminal event.
     /// Returns immediately.
     pub fn start_turn(
@@ -652,6 +653,11 @@ impl ChatShellSession {
             }
             _ => None,
         };
+        let events = crate::delta_batch::DeltaBatcher::new(
+            listener,
+            self.inner.runtime().clone(),
+            crate::delta_batch::DELTA_WINDOW,
+        );
         let handle = self.inner.start_recorded_turn(
             request.into(),
             permission,
@@ -681,7 +687,7 @@ impl ChatShellSession {
                     }
                 }
                 if let Some(event) = TurnEvent::from_session(event) {
-                    listener.on_event(event);
+                    events.push(event);
                 }
             }),
         );
