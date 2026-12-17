@@ -8,6 +8,7 @@ mod conversation_title;
 mod conversions;
 mod delta_batch;
 mod documents;
+mod image_question;
 mod language_detect;
 #[cfg(test)]
 mod live_parity_tests;
