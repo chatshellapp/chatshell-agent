@@ -4,57 +4,6 @@ use super::*;
 use chatshell_agent_core as core;
 
 // ---------------------------------------------------------------------------
-// Web fetch - HTTP + Jina Reader. Same RUNTIME + oneshot pattern as MCP.
-// ---------------------------------------------------------------------------
-
-/// Fetch a web resource via HTTP and extract its main content. For HTML,
-/// uses Readability + htmd (HTML-to-markdown). For JSON/XML/text, formats
-/// as a code block. `max_chars` truncates the output (None = no limit).
-#[uniffi::export]
-pub async fn fetch_http(url: String, max_chars: Option<u64>) -> FetchedResource {
-    let url_for_error = url.clone();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    RUNTIME.spawn(async move {
-        let result = core::web_fetch::fetch_http(&url, max_chars.map(|n| n as usize)).await;
-        let _ = tx.send(result);
-    });
-    match rx.await {
-        Ok(result) => result.into(),
-        Err(_) => FetchedResource {
-            url: url_for_error,
-            title: None,
-            description: None,
-            content: String::new(),
-            mime_type: String::new(),
-            extraction_error: Some("Runtime dropped".to_string()),
-        },
-    }
-}
-
-/// Fetch a web resource using the Jina Reader API. Returns markdown content.
-/// `api_key` is optional (Jina works without it, but rate limits apply).
-#[uniffi::export]
-pub async fn fetch_jina(url: String, api_key: Option<String>) -> FetchedResource {
-    let url_for_error = url.clone();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    RUNTIME.spawn(async move {
-        let result = core::web_fetch::fetch_jina(&url, api_key.as_deref()).await;
-        let _ = tx.send(result);
-    });
-    match rx.await {
-        Ok(result) => result.into(),
-        Err(_) => FetchedResource {
-            url: url_for_error,
-            title: None,
-            description: None,
-            content: String::new(),
-            mime_type: String::new(),
-            extraction_error: Some("Runtime dropped".to_string()),
-        },
-    }
-}
-
-// ---------------------------------------------------------------------------
 // The fetch chain (core `web_fetch_chain`): HTTP, the app's browser, Jina.
 // ---------------------------------------------------------------------------
 
