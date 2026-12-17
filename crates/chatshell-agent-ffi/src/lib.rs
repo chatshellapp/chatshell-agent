@@ -210,13 +210,6 @@ pub struct McpResourceCatalog {
     pub templates: Vec<McpResourceTemplateInfo>,
 }
 
-/// Result of calling a tool on an MCP server.
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct McpToolResult {
-    pub content: String,
-    pub is_error: bool,
-}
-
 /// A fetched web resource with extracted content. Mirrors
 /// `chatshell_agent_core::FetchedResource`.
 #[derive(Debug, Clone, uniffi::Record)]

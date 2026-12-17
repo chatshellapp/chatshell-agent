@@ -59,7 +59,7 @@ pub mod web_search;
 
 pub use agent::{create_http_client, generation_options, http_transport};
 pub use history::{HistoryRole, HistoryRow, ToolCallRow, pair_history};
-pub use mcp::{McpConnection, McpHttpConfig, McpToolInfo, McpToolResult};
+pub use mcp::{McpHttpConfig, McpToolInfo};
 pub use provider_model::{ProviderModel, completion_model};
 pub use provider_models::{RemoteModel, format_model_display_name, list_models};
 pub use provider_registry::{

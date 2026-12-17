@@ -1147,28 +1147,6 @@ impl McpConnectionManager {
         self.fresh_connection(tool_id).await.is_some()
     }
 
-    /// Test connection to an MCP server via HTTP
-    pub async fn test_http_connection(&self, endpoint: &str) -> Result<Vec<McpTool>> {
-        tracing::info!("🧪 Testing HTTP connection to: {}", endpoint);
-
-        let running_service = self
-            .connect_http(
-                endpoint,
-                None,
-                None,
-                ChatShellClientHandler::new(endpoint, None)
-                    .with_client_version(env!("CARGO_PKG_VERSION")),
-                core_mcp::McpProtocolMode::Legacy,
-            )
-            .await?;
-
-        let tools = list_all_tools_bounded(running_service.peer(), endpoint).await?;
-
-        tracing::info!("✅ HTTP test successful: found {} tools", tools.len());
-
-        Ok(tools)
-    }
-
     /// Test connection to an MCP server via STDIO
     pub async fn test_stdio_connection(&self, config: &McpConfig) -> Result<Vec<McpTool>> {
         tracing::info!("🧪 Testing STDIO connection: {:?}", config.command);
@@ -1187,11 +1165,6 @@ impl McpConnectionManager {
         tracing::info!("✅ STDIO test successful: found {} tools", tools.len());
 
         Ok(tools)
-    }
-
-    /// Test connection to an MCP server (auto-detect transport type)
-    pub async fn test_connection(&self, endpoint: &str) -> Result<Vec<McpTool>> {
-        self.test_http_connection(endpoint).await
     }
 }
 

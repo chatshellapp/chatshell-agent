@@ -145,15 +145,6 @@ impl From<core::McpToolInfo> for McpToolInfo {
     }
 }
 
-impl From<core::McpToolResult> for McpToolResult {
-    fn from(value: core::McpToolResult) -> Self {
-        Self {
-            content: value.content,
-            is_error: value.is_error,
-        }
-    }
-}
-
 impl From<core::FetchedResource> for FetchedResource {
     fn from(value: core::FetchedResource) -> Self {
         Self {

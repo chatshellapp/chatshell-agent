@@ -1,7 +1,5 @@
-//! Rendering `tools/call` results into model-facing text.
-//!
-//! Shared by desktop (`mcp_tool_use`) and iOS (`McpConnection::call_tool`) so
-//! both platforms surface the same content for the same result.
+//! Rendering `tools/call` results into model-facing text, shared by every
+//! app's MCP tool calls so they surface the same content for the same result.
 
 use rmcp::model::{CallToolResult, ContentBlock, ResourceContents};
 

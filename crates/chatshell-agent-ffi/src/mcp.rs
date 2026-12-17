@@ -1,4 +1,5 @@
-//! MCP over HTTP: connections, listing, calls, resources, prompts, elicitation.
+//! MCP over HTTP outside a turn: the settings connection test and the
+//! elicitation bridge. Turns reach servers through `McpManager`.
 
 use super::*;
 use chatshell_agent_core as core;
@@ -123,243 +124,25 @@ pub(crate) fn elicitation_prompter(
     Arc::new(ForeignElicitation(handler))
 }
 
-/// Connect to an MCP server via HTTP. Returns a handle that can list tools
-/// and call them. Dropping the handle disconnects. With `elicitation`, the
-/// server may ask the user for input during calls (the capability is
-/// advertised only then).
+/// Connect to the server `config` describes, list its tools and
+/// disconnect: the settings screens' "Test" button. The handshake is the one
+/// a chat makes (token, headers, protocol preference). Errors carry the full
+/// cause chain so the app can tell an auth failure from an unreachable host.
 #[uniffi::export]
-pub async fn connect_mcp_server(
-    config: McpHttpConfig,
-    elicitation: Option<Arc<dyn McpElicitationHandler>>,
-) -> Result<Arc<McpConnection>, AgentError> {
+pub async fn test_mcp_server(config: McpHttpConfig) -> Result<Vec<McpToolInfo>, AgentError> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let config_inner: core::McpHttpConfig = config.into();
-    let prompter = elicitation.map(|handler| {
-        Arc::new(ForeignElicitation(handler)) as Arc<dyn core::mcp::McpElicitationPrompter>
-    });
+    let config: core::McpHttpConfig = config.into();
     RUNTIME.spawn(async move {
-        let result = core::McpConnection::connect_with_elicitation(config_inner, prompter).await;
-        let _ = tx.send(result);
+        let _ = tx.send(core::mcp::test_http_server(&config).await);
     });
-    let conn = rx
-        .await
+    rx.await
         .map_err(|e| AgentError::Provider {
             message: e.to_string(),
         })?
+        .map(|tools| tools.into_iter().map(Into::into).collect())
         .map_err(|e| AgentError::Provider {
             message: format!("{e:#}"),
-        })?;
-    Ok(Arc::new(McpConnection {
-        inner: parking_lot::Mutex::new(Some(conn)),
-    }))
-}
-
-/// An active MCP server connection. Clone is cheap (Arc-based).
-#[derive(uniffi::Object)]
-pub struct McpConnection {
-    inner: parking_lot::Mutex<Option<core::McpConnection>>,
-}
-
-#[uniffi::export]
-impl McpConnection {
-    /// List all tools exposed by the connected MCP server.
-    pub async fn list_tools(&self) -> Result<Vec<McpToolInfo>, AgentError> {
-        let conn = self
-            .inner
-            .lock()
-            .clone()
-            .ok_or_else(|| AgentError::Provider {
-                message: "Not connected".to_string(),
-            })?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        RUNTIME.spawn(async move {
-            let result = conn.list_tools().await;
-            let _ = tx.send(result);
-        });
-        let tools = rx
-            .await
-            .map_err(|e| AgentError::Provider {
-                message: e.to_string(),
-            })?
-            .map_err(|e| AgentError::Provider {
-                message: format!("{e:#}"),
-            })?;
-        Ok(tools.into_iter().map(Into::into).collect())
-    }
-
-    /// Call a tool on the connected MCP server.
-    pub async fn call_tool(
-        &self,
-        name: String,
-        arguments_json: String,
-    ) -> Result<McpToolResult, AgentError> {
-        let conn = self
-            .inner
-            .lock()
-            .clone()
-            .ok_or_else(|| AgentError::Provider {
-                message: "Not connected".to_string(),
-            })?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        RUNTIME.spawn(async move {
-            let result = conn.call_tool(&name, &arguments_json).await;
-            let _ = tx.send(result);
-        });
-        let result = rx
-            .await
-            .map_err(|e| AgentError::Provider {
-                message: e.to_string(),
-            })?
-            .map_err(|e| AgentError::Provider {
-                message: format!("{e:#}"),
-            })?;
-        Ok(result.into())
-    }
-
-    /// List the server's resources and templates (empty when the server
-    /// does not support resources).
-    pub async fn list_resources(&self) -> Result<McpResourceCatalog, AgentError> {
-        let conn = self
-            .inner
-            .lock()
-            .clone()
-            .ok_or_else(|| AgentError::Provider {
-                message: "Not connected".to_string(),
-            })?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        RUNTIME.spawn(async move {
-            let result = conn.list_resources().await;
-            let _ = tx.send(result);
-        });
-        let (resources, templates) = rx
-            .await
-            .map_err(|e| AgentError::Provider {
-                message: e.to_string(),
-            })?
-            .map_err(|e| AgentError::Provider {
-                message: format!("{e:#}"),
-            })?;
-        Ok(McpResourceCatalog {
-            resources: resources
-                .into_iter()
-                .map(|r| McpResourceInfo {
-                    uri: r.uri,
-                    name: r.name,
-                    description: r.description,
-                    mime_type: r.mime_type,
-                })
-                .collect(),
-            templates: templates
-                .into_iter()
-                .map(|t| McpResourceTemplateInfo {
-                    uri_template: t.uri_template,
-                    name: t.name,
-                    description: t.description,
-                    mime_type: t.mime_type,
-                })
-                .collect(),
         })
-    }
-
-    /// Read a resource, rendered for the model (text inlined with a cap;
-    /// binary contents described, never inlined). The URI is scanned first.
-    pub async fn read_resource(&self, uri: String) -> Result<String, AgentError> {
-        let conn = self
-            .inner
-            .lock()
-            .clone()
-            .ok_or_else(|| AgentError::Provider {
-                message: "Not connected".to_string(),
-            })?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        RUNTIME.spawn(async move {
-            let result = conn.read_resource(&uri).await;
-            let _ = tx.send(result);
-        });
-        rx.await
-            .map_err(|e| AgentError::Provider {
-                message: e.to_string(),
-            })?
-            .map_err(|e| AgentError::Provider {
-                message: format!("{e:#}"),
-            })
-    }
-
-    /// List the server's prompts (empty when it offers none).
-    pub async fn list_prompts(&self) -> Result<Vec<McpPromptInfo>, AgentError> {
-        let conn = self
-            .inner
-            .lock()
-            .clone()
-            .ok_or_else(|| AgentError::Provider {
-                message: "Not connected".to_string(),
-            })?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        RUNTIME.spawn(async move {
-            let _ = tx.send(conn.list_prompts().await);
-        });
-        let prompts = rx
-            .await
-            .map_err(|e| AgentError::Provider {
-                message: e.to_string(),
-            })?
-            .map_err(|e| AgentError::Provider {
-                message: format!("{e:#}"),
-            })?;
-        Ok(prompts
-            .into_iter()
-            .map(|p| McpPromptInfo {
-                name: p.name,
-                title: p.title,
-                description: p.description,
-                arguments: p
-                    .arguments
-                    .into_iter()
-                    .map(|a| McpPromptArgumentInfo {
-                        name: a.name,
-                        title: a.title,
-                        description: a.description,
-                        required: a.required,
-                    })
-                    .collect(),
-            })
-            .collect())
-    }
-
-    /// Render one prompt for the composer (the user reviews it before
-    /// sending). Arguments are scanned first.
-    pub async fn get_prompt(
-        &self,
-        name: String,
-        arguments: HashMap<String, String>,
-    ) -> Result<String, AgentError> {
-        let conn = self
-            .inner
-            .lock()
-            .clone()
-            .ok_or_else(|| AgentError::Provider {
-                message: "Not connected".to_string(),
-            })?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        RUNTIME.spawn(async move {
-            let _ = tx.send(
-                conn.get_prompt(&name, arguments.into_iter().collect())
-                    .await,
-            );
-        });
-        rx.await
-            .map_err(|e| AgentError::Provider {
-                message: e.to_string(),
-            })?
-            .map_err(|e| AgentError::Provider {
-                message: format!("{e:#}"),
-            })
-    }
-
-    /// Disconnect from the MCP server. Safe to call multiple times.
-    pub async fn disconnect(&self) {
-        *self.inner.lock() = None;
-    }
 }
 
 #[cfg(test)]
