@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use chatshell_agent_core as core;
 use chatshell_agent_core::conversation::TurnEvent as CoreTurnEvent;
+use chatshell_agent_core::conversation::ask_user::AskUserEvent;
 use chatshell_agent_core::conversation::permission::{
     AutoModeResolution, GateEvent, TurnPermission as CoreTurnPermission,
 };
@@ -121,6 +122,10 @@ pub struct TurnRequest {
     /// `skill` tool, read through the `SkillLibrary` passed to `start_turn`.
     #[uniffi(default)]
     pub skill_ids: Vec<String>,
+    /// Offer core's `ask_user` tool (a person can answer): requests arrive
+    /// as `AskUserRequested`, answers go to `answer_ask_user`.
+    #[uniffi(default)]
+    pub ask_user: bool,
 }
 
 /// A conversation's tool-approval mode (desktop `PermissionMode`).
@@ -397,6 +402,17 @@ pub enum TurnEvent {
         total: Option<f64>,
         message: Option<String>,
     },
+    /// The model asked the user (`ask_user`): show `request` and answer
+    /// through `ChatShellSession::answer_ask_user` with `request_id`.
+    AskUserRequested {
+        request_id: String,
+        request: crate::ask_user::AskUserRequest,
+    },
+    /// The request is over (answered, or the turn stopped waiting); drop
+    /// its sheet if it is still shown.
+    AskUserClosed {
+        request_id: String,
+    },
 }
 
 /// An MCP server by id and name.
@@ -574,6 +590,16 @@ impl From<SessionEvent> for TurnEvent {
                 error: recorded.error,
             },
             SessionEvent::Mcp(event) => mcp_event(event),
+            SessionEvent::AskUser(AskUserEvent::Requested {
+                request_id,
+                request,
+            }) => Self::AskUserRequested {
+                request_id,
+                request: request.into(),
+            },
+            SessionEvent::AskUser(AskUserEvent::Closed { request_id }) => {
+                Self::AskUserClosed { request_id }
+            }
         }
     }
 }
@@ -635,6 +661,7 @@ impl From<TurnRequest> for CoreTurnRequest {
                 .collect(),
             max_turns: (value.max_turns as usize).max(1),
             stream_errors: chatshell_agent_core::conversation::StreamErrors::Log,
+            ask_user: value.ask_user,
         }
     }
 }
@@ -724,6 +751,16 @@ impl ChatShellSession {
             }),
         );
         Arc::new(TurnHandle { inner: handle })
+    }
+
+    /// Answer an `ask_user` request (`AskUserRequested`). `false` when it is
+    /// unknown or already closed.
+    pub fn answer_ask_user(
+        &self,
+        request_id: String,
+        outcome: crate::ask_user::AskUserOutcome,
+    ) -> bool {
+        self.inner.answer_ask_user(&request_id, outcome.into())
     }
 
     /// Answer a prompt. `false` when it is unknown or already closed.
@@ -963,6 +1000,7 @@ mod tests {
                 permission: None,
                 mcp_server_ids: vec![],
                 skill_ids: vec![],
+                ask_user: false,
             },
             Arc::new(Upper),
             None,
@@ -998,6 +1036,8 @@ mod tests {
                 TurnEvent::McpServersConnected { .. } => "mcp-connected",
                 TurnEvent::McpAuthFailed { .. } => "mcp-auth-failed",
                 TurnEvent::McpProgress { .. } => "mcp-progress",
+                TurnEvent::AskUserRequested { .. } => "ask-user",
+                TurnEvent::AskUserClosed { .. } => "ask-user-closed",
             })
             .collect();
         assert_eq!(
@@ -1116,6 +1156,7 @@ mod tests {
                 permission: None,
                 mcp_server_ids: vec![],
                 skill_ids: vec![],
+                ask_user: false,
             },
             Arc::new(Upper),
             None,
@@ -1210,6 +1251,7 @@ mod tests {
                 permission: None,
                 mcp_server_ids: vec![],
                 skill_ids: vec![],
+                ask_user: false,
             },
             Arc::new(NoTools),
             None,
@@ -1335,6 +1377,7 @@ mod tests {
                 }),
                 mcp_server_ids: vec![],
                 skill_ids: vec![],
+                ask_user: false,
             },
             tools.clone(),
             None,
@@ -1360,6 +1403,166 @@ mod tests {
         let events = listener.events.lock().unwrap().clone();
         let ran = tools.0.lock().unwrap().clone();
         (events, ran, requests)
+    }
+
+    /// Answers every `ask_user` request with option `o2` through the session.
+    struct AnsweringQuestions {
+        session: Mutex<Option<Arc<ChatShellSession>>>,
+        events: Mutex<Vec<TurnEvent>>,
+    }
+    impl TurnListener for AnsweringQuestions {
+        fn on_event(&self, event: TurnEvent) {
+            if let TurnEvent::AskUserRequested {
+                request_id,
+                request,
+            } = &event
+            {
+                let session = self.session.lock().unwrap().clone().unwrap();
+                let id = request_id.clone();
+                let question_id = request.questions[0].id.clone();
+                // Answer from another thread, as a UI would.
+                std::thread::spawn(move || {
+                    assert!(session.answer_ask_user(
+                        id,
+                        crate::ask_user::AskUserOutcome::Answered {
+                            answers: vec![crate::ask_user::AskUserAnswer {
+                                question_id,
+                                selected: vec!["o2".into()],
+                                text: None,
+                            }],
+                        },
+                    ))
+                });
+            }
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    #[test]
+    fn core_asks_the_user_and_hands_the_answer_to_the_model() {
+        let ask = serde_json::json!({
+            "questions": [{ "id": "color", "question": "Which color?",
+                "options": [{ "label": "Red" }, { "label": "Blue" }] }]
+        })
+        .to_string();
+        let (url, server) = mock_chat_server(vec![
+            sse(&[
+                chunk(
+                    serde_json::json!({
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "index": 0, "id": "call_1", "type": "function",
+                            "function": { "name": "ask_user", "arguments": ask }
+                        }]
+                    }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("tool_calls")),
+            ]),
+            sse(&[
+                chunk(
+                    serde_json::json!({ "role": "assistant", "content": "Blue it is" }),
+                    None,
+                ),
+                chunk(serde_json::json!({}), Some("stop")),
+            ]),
+        ]);
+        let session = ChatShellSession::new();
+        let listener = Arc::new(AnsweringQuestions {
+            session: Mutex::new(Some(session.clone())),
+            events: Mutex::new(Vec::new()),
+        });
+        let handle = session.start_turn(
+            TurnRequest {
+                provider: ProviderConfig {
+                    provider_type: "custom_openai".into(),
+                    api_key: Some("test-key".into()),
+                    base_url: Some(url),
+                    api_style: Some("chat_completions".into()),
+                },
+                model: "m".into(),
+                messages: vec![ChatMessage {
+                    role: MessageRole::User,
+                    content: "pick a color with me".into(),
+                    reasoning_content: None,
+                    images: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                    tool_result_call_id: None,
+                }],
+                parameters: SamplingParameters {
+                    temperature: None,
+                    max_tokens: None,
+                    additional_params_json: None,
+                },
+                platform_tools: vec![],
+                max_turns: 8,
+                permission: Some(TurnPermission {
+                    conversation_id: "conv-ask".into(),
+                    mode: ApprovalMode::Ask,
+                    mcp_tool_hints: vec![],
+                    mcp_servers: vec![],
+                    judge: None,
+                    history: vec![],
+                }),
+                mcp_server_ids: vec![],
+                skill_ids: vec![],
+                ask_user: true,
+            },
+            Arc::new(Recording(Mutex::new(Vec::new()))),
+            None,
+            None,
+            None,
+            listener.clone(),
+        );
+        for _ in 0..1000 {
+            let done = listener
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::Finished { .. } | TurnEvent::Failed { .. }));
+            if handle.is_finished() && done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        listener.session.lock().unwrap().take();
+        let requests = server.join().unwrap();
+        let events = listener.events.lock().unwrap().clone();
+
+        let (request_id, request) = events
+            .iter()
+            .find_map(|e| match e {
+                TurnEvent::AskUserRequested {
+                    request_id,
+                    request,
+                } => Some((request_id.clone(), request.clone())),
+                _ => None,
+            })
+            .expect("the user was asked");
+        assert_eq!(request.questions[0].options[1].label, "Blue");
+        assert!(
+            events.iter().any(
+                |e| matches!(e, TurnEvent::AskUserClosed { request_id: id } if *id == request_id)
+            ),
+            "{events:?}"
+        );
+        // Never gated: no approval prompt in Ask mode.
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, TurnEvent::ApprovalRequested { .. })),
+            "{events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(TurnEvent::Finished { content, .. }) if content == "Blue it is"
+        ));
+        // The first request offered the tool; the follow-up carries the answer.
+        assert!(requests[0].contains("\"ask_user\""), "{}", requests[0]);
+        assert!(requests[1].contains("Blue"), "{}", requests[1]);
+        assert!(requests[1].contains("answered"), "{}", requests[1]);
     }
 
     #[test]
@@ -1576,6 +1779,7 @@ mod tests {
                 }),
                 mcp_server_ids: vec!["srv-docs".into()],
                 skill_ids: vec![],
+                ask_user: false,
             },
             Arc::new(Recording(Mutex::new(Vec::new()))),
             Some(manager),
@@ -1750,6 +1954,7 @@ mod tests {
                 }),
                 mcp_server_ids: vec![],
                 skill_ids: resolved.skill_ids,
+                ask_user: false,
             },
             Arc::new(Recording(Mutex::new(Vec::new()))),
             None,

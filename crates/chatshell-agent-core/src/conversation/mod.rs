@@ -20,6 +20,7 @@
 //! the model to summarize (see [`limit`]), so hitting the cap ends the turn
 //! on an answer rather than mid-task.
 
+pub mod ask_user;
 pub mod limit;
 pub mod mcp;
 pub mod permission;

@@ -30,6 +30,8 @@ pub enum SessionEvent {
     AutoMode(AutoModeResolution),
     /// A prompt, a closed prompt, or an auto-review card from the gate.
     Gate(GateEvent),
+    /// The model asked the user (`ask_user`), or such a request closed.
+    AskUser(super::ask_user::AskUserEvent),
     /// A recorded turn's reply is saved (or its empty placeholder removed);
     /// the terminal event follows.
     Recorded(RecordedReply),
@@ -46,6 +48,7 @@ pub type SessionObserver = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 pub struct Session {
     runtime: tokio::runtime::Handle,
     gate: Arc<SessionGate>,
+    ask_user: Arc<super::ask_user::AskUserBroker>,
 }
 
 impl Session {
@@ -53,12 +56,23 @@ impl Session {
         Self {
             runtime,
             gate: Arc::new(SessionGate::new()),
+            ask_user: Arc::default(),
         }
     }
 
     /// The session's gate state (answers, run-anyway, eligibility).
     pub fn gate(&self) -> &Arc<SessionGate> {
         &self.gate
+    }
+
+    /// Answer an `ask_user` request. `false` when it is unknown or already
+    /// closed.
+    pub fn answer_ask_user(
+        &self,
+        request_id: &str,
+        outcome: crate::tools::ask_user::AskUserOutcome,
+    ) -> bool {
+        self.ask_user.answer(request_id, outcome)
     }
 
     /// The runtime turns run on.
@@ -102,6 +116,7 @@ impl Session {
             finished: finished.clone(),
         };
         let session_gate = self.gate.clone();
+        let ask_user = self.ask_user.clone();
         // A recorded turn reports its tool calls under their row ids.
         let row_ids = recorder.as_ref().map(TurnRecorder::row_ids);
         let executor = match (&row_ids, executor) {
@@ -176,6 +191,13 @@ impl Session {
                     && let Some(tool) = skills.prepare().await
                 {
                     core_tools.push(crate::tool_registry::dynamic_tool(tool));
+                }
+                if request.ask_user {
+                    let emit: super::ask_user::AskUserEmitter = {
+                        let observer = observer.clone();
+                        Arc::new(move |event| observer(SessionEvent::AskUser(event)))
+                    };
+                    core_tools.push(crate::tool_registry::dynamic_tool(ask_user.tool(emit)));
                 }
                 let gate = match permission {
                     Some(permission) => Some(
@@ -308,6 +330,7 @@ mod tests {
                 platform_tools: vec![],
                 max_turns: 8,
                 stream_errors: crate::conversation::StreamErrors::Log,
+                ask_user: false,
             },
             None,
             None,
@@ -384,6 +407,7 @@ mod tests {
                 platform_tools: vec![],
                 max_turns: 8,
                 stream_errors: crate::conversation::StreamErrors::Log,
+                ask_user: false,
             },
             None,
             None,

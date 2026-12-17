@@ -251,6 +251,7 @@ impl Fixture {
                 }),
                 mcp_server_ids: servers.iter().map(|s| s.to_string()).collect(),
                 skill_ids: self.skill_ids.lock().unwrap().clone(),
+                ask_user: false,
             },
             Arc::new(NoTools),
             (!servers.is_empty()).then(|| self.manager.clone()),

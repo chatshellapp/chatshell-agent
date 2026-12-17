@@ -35,6 +35,9 @@ pub struct TurnRequest {
     pub max_turns: usize,
     /// Who logs stream errors: chat turns log them, probes report them.
     pub stream_errors: StreamErrors,
+    /// Offer core's `ask_user` tool: a person can answer. Requests reach
+    /// the host as [`SessionEvent::AskUser`](super::session::SessionEvent).
+    pub ask_user: bool,
 }
 
 /// Everything a host observes during a request turn.
@@ -357,6 +360,7 @@ mod tests {
             platform_tools: vec![],
             max_turns: 8,
             stream_errors: StreamErrors::Log,
+            ask_user: false,
         };
         let observer: RequestObserver = Arc::new(|_| {});
         let error = run_request(request, None, &CancellationToken::new(), observer)

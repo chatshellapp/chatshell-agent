@@ -253,6 +253,7 @@ impl GenerationJudge {
             // The capability probe expects some request fields to be
             // rejected; the engine reports judge failures itself.
             stream_errors: StreamErrors::Caller,
+            ask_user: false,
         }
     }
 }
