@@ -24,7 +24,7 @@ const MIN_LATIN_WORDS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LanguageDetection {
-    /// Translation-language code (e.g. `ja`, `zh-Hant`, `pt`), or `None` when
+    /// Translation-language code (e.g. `ja`, `zh-Hant`, bare `pt` or `zh`), or `None` when
     /// the language is unsupported or nothing could be detected.
     pub language: Option<String>,
     pub confidence: f64,
@@ -148,7 +148,9 @@ const TRADITIONAL_ONLY: &[u32] = &[
     0x984C, 0x986F, 0x9AD4, 0x9EBC, 0x9EDE,
 ];
 
-/// Picks the Chinese script by counting characters unique to each one.
+/// Picks the Chinese script by counting characters unique to each one. A
+/// tie (text made only of shared characters) stays bare `zh`, which the
+/// translation page resolves to the variant the user works with.
 fn chinese_variant(text: &str) -> &'static str {
     let (mut simplified, mut traditional) = (0usize, 0usize);
     for c in text.chars() {
@@ -159,10 +161,10 @@ fn chinese_variant(text: &str) -> &'static str {
             traditional += 1;
         }
     }
-    if traditional > simplified {
-        "zh-Hant"
-    } else {
-        "zh-Hans"
+    match traditional.cmp(&simplified) {
+        std::cmp::Ordering::Greater => "zh-Hant",
+        std::cmp::Ordering::Less => "zh-Hans",
+        std::cmp::Ordering::Equal => "zh",
     }
 }
 
@@ -250,6 +252,8 @@ mod tests {
     fn distinguishes_chinese_scripts() {
         assert_eq!(detected(ZH_HANS).0.as_deref(), Some("zh-Hans"));
         assert_eq!(detected(ZH_HANT).0.as_deref(), Some("zh-Hant"));
+        // Only shared characters: the script is left to the caller.
+        assert_eq!(detected("\u{4F60}\u{597D}").0.as_deref(), Some("zh"));
     }
 
     #[test]
