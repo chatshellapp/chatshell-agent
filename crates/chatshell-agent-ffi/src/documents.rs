@@ -110,19 +110,8 @@ pub fn office_text(
     sheet: Option<String>,
     range: Option<String>,
 ) -> Result<String, DocumentError> {
-    let ext = extension.trim_start_matches('.').to_ascii_lowercase();
-    if core::office::is_legacy_office_extension(&ext) {
-        return Err(failed(core::office::legacy_message(&ext)));
-    }
-    match ext.as_str() {
-        "docx" | "docm" => core::office::read_docx(&bytes).map_err(failed),
-        "pptx" | "pptm" => core::office::read_pptx(&bytes).map_err(failed),
-        "xlsx" | "xlsm" => {
-            core::office::read_xlsx(&bytes, sheet.as_deref(), range.as_deref(), false)
-                .map_err(failed)
-        }
-        other => Err(failed(format!("Not an Office document: .{other}"))),
-    }
+    core::attachment_ingest::office_text(&bytes, &extension, sheet.as_deref(), range.as_deref())
+        .map_err(failed)
 }
 
 /// Whether the extension is an Office format the core can read.
