@@ -675,3 +675,109 @@ fn tool_objects_follow_desktop() {
         Some(ToolObject::Text(format!("{}\u{2026}", "x".repeat(80))))
     );
 }
+
+// ---- MCP tool names (moved from desktop) ----
+
+#[test]
+fn sanitize_server_name_keeps_alnum_and_hyphens() {
+    assert_eq!(sanitize_server_name("My Server"), "My-Server");
+    assert_eq!(sanitize_server_name("already-clean"), "already-clean");
+    assert_eq!(sanitize_server_name("a b_c!d"), "a-b-c-d");
+    // Leading/trailing hyphens (from replaced edge chars) are trimmed
+    assert_eq!(sanitize_server_name("-edges-"), "edges");
+    assert_eq!(sanitize_server_name("  spaced  "), "spaced");
+    // Non-ASCII chars are replaced, not passed through
+    assert_eq!(sanitize_server_name("café"), "caf");
+    assert_eq!(sanitize_server_name("!!!"), "");
+    assert_eq!(sanitize_server_name(""), "");
+}
+
+#[test]
+fn mcp_display_name_prefixes_mapped_tools() {
+    let mut map = std::collections::HashMap::new();
+    map.insert("search".to_string(), "My Server!".to_string());
+    assert_eq!(mcp_display_name("search", &map), "mcp__My-Server__search");
+    // Unmapped (built-in) tools pass through unchanged
+    assert_eq!(mcp_display_name("read", &map), "read");
+}
+
+#[test]
+fn mcp_display_name_from_stored_handles_composite_and_plain_keys() {
+    let mut map = std::collections::HashMap::new();
+    map.insert("search".to_string(), "My Server".to_string());
+
+    // Composite "server/tool" keys bypass the map entirely
+    assert_eq!(
+        mcp_display_name_from_stored("fs/read_file", &map),
+        "mcp__fs__read_file"
+    );
+    // Server part of a composite key is sanitized too
+    assert_eq!(
+        mcp_display_name_from_stored("My Server/tool", &map),
+        "mcp__My-Server__tool"
+    );
+    // Only the first '/' splits: the rest stays in the tool name
+    assert_eq!(mcp_display_name_from_stored("a/b/c", &map), "mcp__a__b/c");
+
+    // Plain keys fall back to the map lookup
+    assert_eq!(
+        mcp_display_name_from_stored("search", &map),
+        "mcp__My-Server__search"
+    );
+    assert_eq!(mcp_display_name_from_stored("read", &map), "read");
+}
+
+#[test]
+fn resolve_tool_display_unwraps_mcp_meta_tool_envelope() {
+    let map = std::collections::HashMap::new();
+    let input = r#"{"server":"My Server!","tool":"search","arguments":{"q":"hi"}}"#;
+    let (actual, display, args) = resolve_tool_display("mcp_tool_use", input, &map);
+    assert_eq!(actual, "My Server!/search");
+    assert_eq!(display, "mcp__My-Server__search");
+    assert_eq!(args, r#"{"q":"hi"}"#);
+}
+
+#[test]
+fn resolve_tool_display_defaults_missing_envelope_fields() {
+    let map = std::collections::HashMap::new();
+    // Missing server/tool fall back to placeholders; missing arguments -> "{}"
+    let (actual, display, args) = resolve_tool_display("mcp_tool_use", r#"{}"#, &map);
+    assert_eq!(actual, "unknown/mcp_tool_use");
+    assert_eq!(display, "mcp__unknown__mcp_tool_use");
+    assert_eq!(args, "{}");
+
+    // Non-string server field also falls back to the placeholder
+    let (actual, _, args) =
+        resolve_tool_display("mcp_tool_use", r#"{"server":42,"tool":"t"}"#, &map);
+    assert_eq!(actual, "unknown/t");
+    assert_eq!(args, "{}");
+}
+
+#[test]
+fn resolve_tool_display_falls_back_on_malformed_envelope_json() {
+    let mut map = std::collections::HashMap::new();
+    map.insert("mcp_tool_use".to_string(), "Fallback Server".to_string());
+
+    let (actual, display, input) = resolve_tool_display("mcp_tool_use", "{not json", &map);
+    assert_eq!(actual, "mcp_tool_use");
+    assert_eq!(display, "mcp__Fallback-Server__mcp_tool_use");
+    assert_eq!(input, "{not json");
+}
+
+#[test]
+fn resolve_tool_display_passes_non_mcp_tools_through() {
+    let mut map = std::collections::HashMap::new();
+    map.insert("read".to_string(), "File Server".to_string());
+
+    // Mapped MCP-routed tool gets the mcp__ prefix
+    let (actual, display, input) = resolve_tool_display("read", "{\"path\":\"/x\"}", &map);
+    assert_eq!(actual, "read");
+    assert_eq!(display, "mcp__File-Server__read");
+    assert_eq!(input, "{\"path\":\"/x\"}");
+
+    // Unmapped built-in tool is unchanged
+    let (actual, display, input) = resolve_tool_display("bash", "ls", &map);
+    assert_eq!(actual, "bash");
+    assert_eq!(display, "bash");
+    assert_eq!(input, "ls");
+}

@@ -42,6 +42,87 @@ pub fn parse_tool_name(raw: &str) -> ParsedToolName {
     }
 }
 
+/// The stored and displayed name of server `server`'s tool `tool`:
+/// `mcp__<server>__<tool>`, the form [`parse_tool_name`] splits.
+pub fn mcp_tool_name(server: &str, tool: &str) -> String {
+    format!("mcp__{}__{}", sanitize_server_name(server), tool)
+}
+
+/// Build a display-friendly tool name: prefix MCP tools with `mcp__{server_name}__`.
+/// Built-in tools are returned as-is.
+pub fn mcp_display_name(
+    original_name: &str,
+    server_name_map: &std::collections::HashMap<String, String>,
+) -> String {
+    match server_name_map.get(original_name) {
+        Some(server_name) => mcp_tool_name(server_name, original_name),
+        None => original_name.to_string(),
+    }
+}
+
+/// Build display name from a stored tool key (composite "server/tool" in lazy-load, or plain name).
+pub fn mcp_display_name_from_stored(
+    stored_key: &str,
+    server_name_map: &std::collections::HashMap<String, String>,
+) -> String {
+    if let Some((server, tool)) = stored_key.split_once('/') {
+        mcp_tool_name(server, tool)
+    } else {
+        mcp_display_name(stored_key, server_name_map)
+    }
+}
+
+/// Sanitize an MCP server name for use in the `mcp__<name>__` prefix.
+/// Keeps alphanumeric chars and hyphens; replaces everything else with hyphens.
+pub fn sanitize_server_name(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    s.trim_matches('-').to_string()
+}
+
+/// Resolve an incoming tool call into its (actual tool name, display name,
+/// display input), unpacking the `mcp_tool_use` meta-tool envelope.
+/// The actual name is the composite `server/tool` key used for auth lookup.
+pub fn resolve_tool_display(
+    tool_name: &str,
+    tool_input: &str,
+    server_name_map: &std::collections::HashMap<String, String>,
+) -> (String, String, String) {
+    if tool_name == "mcp_tool_use" {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(tool_input) {
+            let server_name = parsed["server"].as_str().unwrap_or("unknown").to_string();
+            let real_name = parsed["tool"]
+                .as_str()
+                .unwrap_or("mcp_tool_use")
+                .to_string();
+            let inner_args = parsed
+                .get("arguments")
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| "{}".to_string());
+            // Store composite key for auth lookup; build display name directly
+            let composite_key = format!("{}/{}", server_name, real_name);
+            let display = mcp_tool_name(&server_name, &real_name);
+            (composite_key, display, inner_args)
+        } else {
+            let fallback_name = tool_name.to_string();
+            let display = mcp_display_name(&fallback_name, server_name_map);
+            (fallback_name, display, tool_input.to_string())
+        }
+    } else {
+        let name = tool_name.to_string();
+        let display = mcp_display_name(&name, server_name_map);
+        (name, display, tool_input.to_string())
+    }
+}
+
 /// Label family of a tool: each has a running and a done form, and an icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolLabelKind {
