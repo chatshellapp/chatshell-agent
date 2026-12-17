@@ -311,6 +311,13 @@ where
         .map_err(Into::into)
 }
 
+/// What `collect_attachment_garbage` reclaimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct AttachmentGarbage {
+    pub tombstoned_rows: u64,
+    pub removed_blobs: u64,
+}
+
 /// The shared store, opened by a mobile app.
 #[derive(uniffi::Object)]
 pub struct ChatShellStore {
@@ -1299,6 +1306,29 @@ impl ChatShellStore {
     /// refresh every subscription.
     pub fn notify_external_change(&self) {
         self.changed(Change::Everything);
+    }
+
+    /// Reclaim attachments of deleted messages: tombstone `files` rows no
+    /// live message links (after a day), then delete blobs in `files_dir`
+    /// that no live row names (after an hour). Blocks while it runs; call
+    /// it off the main thread at startup.
+    pub fn collect_attachment_garbage(&self, files_dir: String) -> AttachmentGarbage {
+        let db = self.db.clone();
+        let reclaimed = blocking(async move {
+            Ok(chatshell_agent_core::store::attachment_gc::run(
+                &db,
+                std::path::Path::new(&files_dir),
+            )
+            .await)
+        })
+        .unwrap_or_default();
+        if reclaimed.tombstoned_rows > 0 {
+            self.changed(Change::Everything);
+        }
+        AttachmentGarbage {
+            tombstoned_rows: reclaimed.tombstoned_rows,
+            removed_blobs: reclaimed.removed_blobs as u64,
+        }
     }
 
     /// Have a turn save its reply into `message_id`, a placeholder created

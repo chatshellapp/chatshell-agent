@@ -6,6 +6,7 @@
 mod adopt;
 pub mod assistant_rows;
 mod assistants;
+pub mod attachment_gc;
 mod attachments;
 pub mod catalog_rows;
 pub mod compactions;
