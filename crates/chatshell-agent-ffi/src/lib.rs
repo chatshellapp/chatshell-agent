@@ -22,6 +22,7 @@ mod mcp_oauth;
 mod model_capabilities;
 mod process_model;
 mod providers;
+mod request_history;
 mod session;
 mod skill_document;
 mod skills;

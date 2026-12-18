@@ -43,6 +43,7 @@ pub mod provider_model;
 pub mod provider_models;
 pub mod provider_registry;
 pub mod replay;
+pub mod request_history;
 pub mod sandbox;
 pub mod shell_dialect;
 pub mod shell_env;
