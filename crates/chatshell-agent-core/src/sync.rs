@@ -1277,12 +1277,6 @@ impl SyncEngine {
         self.crypto.as_ref()
     }
 
-    /// Replace the crypto state (e.g. after the platform unlocked the full
-    /// chain via the passphrase ladder mid-process).
-    pub fn set_crypto(&mut self, crypto: SyncCrypto) {
-        self.crypto = Some(crypto);
-    }
-
     fn ensure_device_id(&mut self) -> Result<()> {
         if get_meta(&self.conn, META_DEVICE_ID)?.is_none() {
             let id = uuid::Uuid::now_v7().to_string();

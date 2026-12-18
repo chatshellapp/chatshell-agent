@@ -77,18 +77,6 @@ impl Database {
         }
     }
 
-    pub async fn delete_file_attachment(&self, id: &str) -> Result<()> {
-        sqlx::query(&crate::store::soft_delete::tombstone_update(
-            "files",
-            "id = ?2 AND deleted_at IS NULL",
-        ))
-        .bind(chrono::Utc::now().to_rfc3339())
-        .bind(id)
-        .execute(self.pool.as_ref())
-        .await?;
-        Ok(())
-    }
-
     // Message Attachment Link operations (files only)
     pub async fn link_message_attachment(
         &self,
@@ -204,23 +192,6 @@ impl Database {
         .fetch_all(self.pool.as_ref())
         .await?;
         Ok(rows)
-    }
-
-    pub async fn unlink_message_attachment(
-        &self,
-        message_id: &str,
-        attachment_id: &str,
-    ) -> Result<()> {
-        sqlx::query(&crate::store::soft_delete::tombstone_update(
-            "message_attachments",
-            "message_id = ?2 AND attachment_id = ?3 AND deleted_at IS NULL",
-        ))
-        .bind(chrono::Utc::now().to_rfc3339())
-        .bind(message_id)
-        .bind(attachment_id)
-        .execute(self.pool.as_ref())
-        .await?;
-        Ok(())
     }
 }
 

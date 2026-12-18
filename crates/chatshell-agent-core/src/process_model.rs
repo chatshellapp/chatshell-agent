@@ -4,10 +4,9 @@
 //! header state, and the small formatting rules around them.
 //!
 //! Port of desktop `lib/process-group.ts`, `lib/step-grouping.ts`, and
-//! `segmentSteps` (ProcessGroup.tsx); see
-//! internal-docs/features/chat-process-ui-redesign.md. iOS and Android call
-//! this through FFI so a turn folds, labels, and summarizes the same way on
-//! every platform. Everything here is pure and language-neutral: hosts map
+//! `segmentSteps` (ProcessGroup.tsx). iOS and Android call this through
+//! FFI so a turn folds, labels, and summarizes the same way on every
+//! platform. Everything here is pure and language-neutral: hosts map
 //! the results to their own localized copy and icons, and refer back to
 //! their tool-call rows by id.
 

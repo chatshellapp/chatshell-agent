@@ -1030,14 +1030,6 @@ impl SyncCrypto {
         ))
     }
 
-    /// Fresh random salt for the payload stream id (used with
-    /// [`encrypt_snapshot_payload`]; also embedded in the header).
-    pub fn new_payload_salt() -> [u8; SALT_LEN] {
-        let mut salt = [0u8; SALT_LEN];
-        rand::rngs::OsRng.fill_bytes(&mut salt);
-        salt
-    }
-
     pub fn encrypt_blob(&self, digest_hex: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
         encrypt_blob(&self.key, digest_hex, plaintext)
     }

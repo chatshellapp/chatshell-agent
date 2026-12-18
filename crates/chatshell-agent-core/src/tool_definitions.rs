@@ -1,15 +1,6 @@
-//! Built-in tool definitions shared across desktop and iOS.
-//!
-//! The `web_search` and `web_fetch` tool schemas were previously duplicated:
-//! - Desktop: `src-tauri/src/llm/tools/web_search.rs` / `web_fetch.rs`
-//!   (rig `ToolDefinition` with inline JSON schema)
-//! - iOS: `Sources/ChatShellCore/Services/Tools/ToolRegistry.swift`
-//!   (`BuiltinTools.webSearch` / `webFetch` with hand-written JSON strings)
-//!
-//! This module is the single source of truth for the schemas sent to the LLM.
-//! The schemas use the richer desktop variant (includes `max_results`,
-//! `provider`, `max_chars` parameters) - iOS executors already ignore
-//! parameters they don't handle.
+//! Definitions of the built-in `web_search` and `web_fetch` tools: the one
+//! source of the descriptions and schemas the model sees. The core's
+//! [`crate::tools::web`] tools advertise them on every platform.
 
 use crate::types::ClientToolDefinition;
 
@@ -48,17 +39,6 @@ pub fn web_search_definition() -> ClientToolDefinition {
             "required": ["query"]
         })
         .to_string(),
-    }
-}
-
-/// Definition of the `ask_user` tool. Not part of
-/// [`builtin_tool_definitions`]: a host advertises it only when it can show
-/// the questions to a person (see [`crate::tools::ask_user`]).
-pub fn ask_user_definition() -> ClientToolDefinition {
-    ClientToolDefinition {
-        name: crate::tools::ask_user::ASK_USER_TOOL_NAME.to_string(),
-        description: crate::tools::ask_user::description().to_string(),
-        parameters_json: crate::tools::ask_user::parameters_schema().to_string(),
     }
 }
 

@@ -5,10 +5,9 @@
 //! validation, answer normalization and the tool-result text — so every
 //! host advertises and reports the tool identically. Hosts only implement
 //! [`AskUserPrompter`]: show the validated questions, return what the user
-//! did. Desktop registers [`AskUserTool`] with rig; client-side tool callers
-//! (iOS) use [`parse_request`] and [`format_outcome`] around their own UI.
+//! did. Every host's turns run [`AskUserTool`] in the core.
 //!
-//! Design notes (internal-docs research, 2026-11-18, §8):
+//! Design notes:
 //! * Options are optional (a free-text question); when present, 2-4.
 //! * Option ids are assigned by the runtime from position; the model only
 //!   writes labels. Answers report labels back, never ids.
@@ -130,11 +129,6 @@ pub enum AskUserOutcome {
 /// when the turn is stopped; dropping it must close any open dialog.
 pub trait AskUserPrompter: Send + Sync {
     fn prompt(&self, request: AskUserRequest) -> BoxFuture<'static, AskUserOutcome>;
-}
-
-/// Model-facing description.
-pub fn description() -> &'static str {
-    DESCRIPTION
 }
 
 /// JSON Schema for the tool arguments. Plain JSON Schema only (no
