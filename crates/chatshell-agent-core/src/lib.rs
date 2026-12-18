@@ -6,6 +6,7 @@ pub mod attachment_projection;
 pub mod aux_models;
 pub mod bash_ast;
 pub mod bash_security;
+pub mod blob_sync;
 pub mod citations;
 pub mod compaction;
 pub mod context_pruning;

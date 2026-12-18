@@ -6,6 +6,7 @@ mod attachment_projection;
 mod attachment_reader;
 mod auto_review;
 mod aux_models;
+mod blob_sync;
 mod conversation_title;
 mod conversions;
 mod delta_batch;
@@ -36,6 +37,7 @@ mod web;
 
 pub use attachment_reader::*;
 pub use aux_models::*;
+pub use blob_sync::*;
 pub use environment_prompt::*;
 pub use link_attachments::*;
 pub use mcp::*;
