@@ -6,6 +6,34 @@ use uuid::Uuid;
 use super::Database;
 use crate::store::models::{CreateFileAttachmentRequest, FileAttachment, UserAttachment};
 
+/// Why a generated-image data URL could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum ImageDataUrlError {
+    #[error("not a data URL")]
+    MissingPrefix,
+    #[error("data URL has no payload separator")]
+    MissingComma,
+    #[error("data URL payload is not base64: {0}")]
+    Decode(#[from] base64::DecodeError),
+}
+
+/// Parse a `data:<mime>;base64,<payload>` URL into its MIME type and decoded
+/// bytes. The MIME type defaults to `image/png` when the header is empty.
+pub fn parse_image_data_url(data_url: &str) -> Result<(String, Vec<u8>), ImageDataUrlError> {
+    let rest = data_url
+        .strip_prefix("data:")
+        .ok_or(ImageDataUrlError::MissingPrefix)?;
+    let (header, payload) = rest
+        .split_once(',')
+        .ok_or(ImageDataUrlError::MissingComma)?;
+    let mime_type = match header.split(';').next() {
+        Some(mime) if !mime.is_empty() => mime.to_string(),
+        _ => "image/png".to_string(),
+    };
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, payload)?;
+    Ok((mime_type, bytes))
+}
+
 impl Database {
     // File Attachment operations
     pub async fn create_file_attachment(
@@ -104,6 +132,74 @@ impl Database {
         Ok(())
     }
 
+    /// Store a model's generated images (`data:` URLs) as file attachments
+    /// of `message_id`, in order. Bytes already stored under the same
+    /// content hash are reused; otherwise `write` puts them at their
+    /// attachments-relative path (`files/<hash>.<ext>`). An image that fails
+    /// is logged and skipped. Returns how many were linked.
+    pub async fn save_generated_images(
+        &self,
+        message_id: &str,
+        images: &[String],
+        write: impl Fn(&str, &[u8]) -> Result<()>,
+    ) -> usize {
+        let mut saved = 0;
+        for (i, data_url) in images.iter().enumerate() {
+            let n = i + 1;
+            let (mime_type, bytes) = match parse_image_data_url(data_url) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    tracing::error!("Generated image {n} skipped: {e}");
+                    continue;
+                }
+            };
+            let content_hash = crate::blob_sync::blob_hash(&bytes);
+            let ext = crate::link_attachments::extension_for_content_type(&mime_type);
+            let file_name = format!("generated-image-{n}.{ext}");
+            let storage_path = match self.find_file_by_hash(&content_hash).await {
+                Ok(Some(existing)) => existing.storage_path,
+                _ => {
+                    let path = crate::blob_sync::file_storage_path(&content_hash, ext);
+                    if let Err(e) = write(&path, &bytes) {
+                        tracing::error!("Failed to save generated image {n}: {e}");
+                        continue;
+                    }
+                    path
+                }
+            };
+            let file = match self
+                .create_file_attachment(CreateFileAttachmentRequest {
+                    file_name: file_name.clone(),
+                    file_size: bytes.len() as i64,
+                    mime_type,
+                    storage_path,
+                    content_hash,
+                })
+                .await
+            {
+                Ok(file) => file,
+                Err(e) => {
+                    tracing::error!("Failed to create file record for generated image {n}: {e}");
+                    continue;
+                }
+            };
+            match self
+                .link_message_attachment(message_id, &file.id, Some(i as i32))
+                .await
+            {
+                Ok(()) => {
+                    tracing::info!(
+                        "Saved generated image attachment: {file_name} -> {}",
+                        file.id
+                    );
+                    saved += 1;
+                }
+                Err(e) => tracing::error!("Failed to link generated image to message: {e}"),
+            }
+        }
+        saved
+    }
+
     pub async fn get_message_attachments(&self, message_id: &str) -> Result<Vec<UserAttachment>> {
         let rows = sqlx::query(
             "SELECT attachment_id, display_order
@@ -199,6 +295,58 @@ impl Database {
 mod tests {
     use super::*;
     use crate::store::models::CreateMessageRequest;
+
+    #[test]
+    fn parse_image_data_url_reads_mime_and_bytes() {
+        let (mime, bytes) = parse_image_data_url("data:image/png;base64,aGVsbG8=").unwrap();
+        assert_eq!(
+            (mime.as_str(), bytes.as_slice()),
+            ("image/png", &b"hello"[..])
+        );
+        let (mime, _) = parse_image_data_url("data:image/gif,R0lGODlh").unwrap();
+        assert_eq!(mime, "image/gif");
+        let (mime, _) = parse_image_data_url("data:;base64,eA==").unwrap();
+        assert_eq!(mime, "image/png");
+        assert!(matches!(
+            parse_image_data_url("https://x/y.png"),
+            Err(ImageDataUrlError::MissingPrefix)
+        ));
+        assert!(matches!(
+            parse_image_data_url("data:image/png;base64"),
+            Err(ImageDataUrlError::MissingComma)
+        ));
+        assert!(matches!(
+            parse_image_data_url("data:image/png;base64,!!"),
+            Err(ImageDataUrlError::Decode(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn save_generated_images_writes_once_and_links_in_order() {
+        let (db, _dir) = test_db().await;
+        let msg = message(&db, "here").await;
+        let written = std::sync::Mutex::new(Vec::new());
+        let images = vec![
+            "data:image/png;base64,aGVsbG8=".to_string(),
+            "not a data url".to_string(),
+            "data:image/png;base64,aGVsbG8=".to_string(),
+        ];
+        let saved = db
+            .save_generated_images(&msg, &images, |path, bytes| {
+                written
+                    .lock()
+                    .unwrap()
+                    .push((path.to_string(), bytes.to_vec()));
+                Ok(())
+            })
+            .await;
+        assert_eq!(saved, 2);
+        let written = written.into_inner().unwrap();
+        assert_eq!(written.len(), 1, "same bytes are stored once");
+        assert!(written[0].0.starts_with("files/") && written[0].0.ends_with(".png"));
+        let linked = db.get_message_attachments(&msg).await.unwrap();
+        assert_eq!(linked.len(), 2);
+    }
 
     async fn test_db() -> (Database, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();

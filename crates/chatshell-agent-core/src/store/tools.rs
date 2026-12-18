@@ -102,6 +102,21 @@ pub fn skill_runs_on_mobile(required_tool_ids: &[String]) -> bool {
         .all(|id| mobile_tool_name(id).is_some())
 }
 
+/// Whether `id` names one of the builtin tools rather than an MCP server.
+pub fn is_builtin_tool_id(id: &str) -> bool {
+    BUILTIN_TOOLS.iter().any(|(builtin, _, _)| *builtin == id)
+}
+
+/// The MCP server ids among a conversation's enabled tool ids: every id
+/// that is not a builtin tool, in order.
+pub fn mcp_server_ids(enabled_tool_ids: &[String]) -> Vec<String> {
+    enabled_tool_ids
+        .iter()
+        .filter(|id| !is_builtin_tool_id(id))
+        .cloned()
+        .collect()
+}
+
 impl Database {
     /// Create a new tool
     pub async fn create_tool(&self, req: CreateToolRequest) -> Result<Tool> {
@@ -426,6 +441,18 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_server_ids_drops_every_builtin() {
+        let mut ids: Vec<String> = BUILTIN_TOOLS
+            .iter()
+            .map(|(id, _, _)| id.to_string())
+            .collect();
+        ids.insert(1, "mcp-filesystem".into());
+        ids.push("mcp-github".into());
+        assert_eq!(mcp_server_ids(&ids), vec!["mcp-filesystem", "mcp-github"]);
+        assert!(mcp_server_ids(&[]).is_empty());
+    }
 
     #[test]
     fn mobile_tools_cover_web_and_ask_user_only() {
