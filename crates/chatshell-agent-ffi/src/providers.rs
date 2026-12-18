@@ -361,39 +361,6 @@ pub fn blake3_hex(data: Vec<u8>) -> String {
     core::crypto::blake3_hex(&data)
 }
 
-/// How a device should settle its master key (pure policy, shared with the
-/// desktop app): the iCloud-synchronizable item is the authority; a device
-/// that sees it adopts it (demoting a different local key to the decrypt
-/// fallback); with nothing anywhere, mint.
-#[derive(Debug, Clone, uniffi::Enum)]
-pub enum MasterKeyResolution {
-    /// The existing local key stands (item equals local, or no item).
-    KeepCurrent,
-    /// The synchronizable item wins; `demote_current` is true when a
-    /// different local key must be kept as the decrypt fallback.
-    AdoptSync { demote_current: bool },
-    /// No key exists anywhere: mint one, persist locally, write the item
-    /// best-effort.
-    Mint,
-}
-
-/// Master-key resolution policy for one device. `sync_item` is the
-/// iCloud-synchronizable keychain item value (None when unreadable or
-/// absent); `local_key` is this device's local copy (None when absent).
-#[uniffi::export]
-pub fn resolve_master_key(
-    sync_item: Option<String>,
-    local_key: Option<String>,
-) -> MasterKeyResolution {
-    match core::crypto::resolve_master_key(sync_item.as_deref(), local_key.as_deref()) {
-        core::crypto::MasterKeyResolution::KeepCurrent => MasterKeyResolution::KeepCurrent,
-        core::crypto::MasterKeyResolution::AdoptSync { demote_current } => {
-            MasterKeyResolution::AdoptSync { demote_current }
-        }
-        core::crypto::MasterKeyResolution::Mint => MasterKeyResolution::Mint,
-    }
-}
-
 fn decode_master_key(master_key_b64: &str) -> anyhow::Result<[u8; core::crypto::MASTER_KEY_LEN]> {
     core::crypto::decode_master_key(master_key_b64)
 }
