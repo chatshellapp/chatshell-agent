@@ -31,6 +31,7 @@ mod skills;
 mod store;
 mod sync;
 mod sync_crypto;
+mod sync_keys;
 mod translation;
 mod visual;
 mod web;
