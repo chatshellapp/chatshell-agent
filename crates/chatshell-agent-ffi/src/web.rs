@@ -64,7 +64,7 @@ impl PageRenderCompletion {
     }
 }
 
-struct ForeignRenderer(Arc<dyn PageRenderer>);
+pub(crate) struct ForeignRenderer(pub(crate) Arc<dyn PageRenderer>);
 
 impl core::web_fetch_chain::PageRenderer for ForeignRenderer {
     fn render(
@@ -88,7 +88,7 @@ impl core::web_fetch_chain::PageRenderer for ForeignRenderer {
     }
 }
 
-fn fetch_options(
+pub(crate) fn fetch_options(
     mode: WebFetchMode,
     max_chars: Option<u64>,
     jina_api_key: Option<String>,

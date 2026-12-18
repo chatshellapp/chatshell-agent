@@ -20,6 +20,7 @@ pub mod history;
 pub mod image_fit;
 pub mod judgment;
 pub mod language_detect;
+pub mod link_attachments;
 pub mod mcp;
 pub mod model_capabilities;
 pub mod mxc_launch;

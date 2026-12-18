@@ -11,6 +11,7 @@ mod delta_batch;
 mod documents;
 mod image_question;
 mod language_detect;
+mod link_attachments;
 #[cfg(test)]
 mod live_parity_tests;
 mod mcp;
@@ -30,6 +31,7 @@ mod visual;
 mod web;
 
 pub use attachment_reader::*;
+pub use link_attachments::*;
 pub use mcp::*;
 pub use model_capabilities::*;
 pub use providers::*;

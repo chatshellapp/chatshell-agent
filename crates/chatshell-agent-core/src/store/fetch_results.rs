@@ -142,6 +142,36 @@ impl Database {
         Ok(rows.iter().map(map_fetch_result_row).collect())
     }
 
+    /// The links users attached in a conversation's live messages, with
+    /// their message id, each message's in display order.
+    pub async fn user_links_by_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<(String, FetchResult)>> {
+        let query = "SELECT mc.message_id AS link_message_id,
+                    f.id, f.source_type, f.source_id, f.url, f.title, f.description,
+                    f.storage_path, f.content_type, f.original_mime, f.status, f.error,
+                    f.keywords, f.headings, f.original_size, f.processed_size,
+                    f.favicon_url, f.content_hash, f.created_at, f.updated_at
+             FROM fetch_results f
+             INNER JOIN message_contexts mc ON mc.context_id = f.id AND mc.context_type = 'fetch_result'
+             INNER JOIN messages m ON m.id = mc.message_id
+             WHERE m.conversation_id = ? AND m.deleted_at IS NULL
+               AND mc.deleted_at IS NULL AND f.deleted_at IS NULL
+               AND f.source_type = 'user_link'
+             ORDER BY mc.message_id, mc.display_order, mc.created_at";
+
+        let rows = sqlx::query(query)
+            .bind(conversation_id)
+            .fetch_all(self.pool.as_ref())
+            .await?;
+
+        Ok(rows
+            .iter()
+            .map(|row| (row.get("link_message_id"), map_fetch_result_row(row)))
+            .collect())
+    }
+
     pub async fn update_fetch_result_status(
         &self,
         id: &str,
