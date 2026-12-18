@@ -30,6 +30,7 @@ pub mod reply;
 mod schema;
 pub mod search_provider;
 mod search_results;
+mod seed;
 mod settings;
 pub mod settings_rows;
 pub mod skill_file;
