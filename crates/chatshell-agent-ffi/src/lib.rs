@@ -10,6 +10,7 @@ mod conversation_title;
 mod conversions;
 mod delta_batch;
 mod documents;
+mod environment_prompt;
 mod image_question;
 mod language_detect;
 mod link_attachments;
@@ -33,6 +34,7 @@ mod web;
 
 pub use attachment_reader::*;
 pub use aux_models::*;
+pub use environment_prompt::*;
 pub use link_attachments::*;
 pub use mcp::*;
 pub use model_capabilities::*;

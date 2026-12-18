@@ -13,6 +13,7 @@ pub mod conversation;
 pub mod conversation_title;
 pub mod crypto;
 pub mod edit_anchor;
+pub mod environment_prompt;
 pub mod file_history;
 pub mod fuzzy_match;
 pub mod gate;
