@@ -5,6 +5,7 @@ mod attachment_ingest;
 mod attachment_projection;
 mod attachment_reader;
 mod auto_review;
+mod aux_models;
 mod conversation_title;
 mod conversions;
 mod delta_batch;
@@ -31,6 +32,7 @@ mod visual;
 mod web;
 
 pub use attachment_reader::*;
+pub use aux_models::*;
 pub use link_attachments::*;
 pub use mcp::*;
 pub use model_capabilities::*;
