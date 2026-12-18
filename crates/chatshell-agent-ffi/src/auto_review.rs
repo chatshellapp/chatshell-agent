@@ -72,6 +72,58 @@ impl From<AutoReviewTranscriptEntry> for TranscriptEntry {
     }
 }
 
+/// A stored tool call, for [`judge_transcript`].
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct JudgeSourceToolCall {
+    pub tool: String,
+    /// The call's arguments as JSON (unreadable reads as `null`).
+    pub input_json: String,
+    /// `pending`, `running`, `success` or `error`.
+    pub status: String,
+}
+
+/// A stored message, for [`judge_transcript`].
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct JudgeSourceMessage {
+    /// `user`, `assistant`, `model`, `system` or `tool`.
+    pub sender_type: String,
+    pub content: String,
+    pub tool_calls: Vec<JudgeSourceToolCall>,
+}
+
+/// The judge transcript of a conversation, oldest first: the shared
+/// extraction (the last 40 messages; user text and finished tool inputs,
+/// never assistant text or tool results).
+#[uniffi::export]
+pub fn judge_transcript(messages: Vec<JudgeSourceMessage>) -> Vec<AutoReviewTranscriptEntry> {
+    let sources: Vec<_> = messages
+        .into_iter()
+        .map(|m| chatshell_agent_core::judgment::SourceMessage {
+            sender_type: m.sender_type,
+            content: m.content,
+            tool_calls: m
+                .tool_calls
+                .into_iter()
+                .map(|c| chatshell_agent_core::judgment::SourceToolCall {
+                    tool: c.tool,
+                    input: serde_json::from_str(&c.input_json).unwrap_or(serde_json::Value::Null),
+                    status: c.status,
+                })
+                .collect(),
+        })
+        .collect();
+    chatshell_agent_core::judgment::extract_entries(&sources)
+        .into_iter()
+        .map(|entry| match entry {
+            TranscriptEntry::User { text } => AutoReviewTranscriptEntry::User { text },
+            TranscriptEntry::ToolInput { tool, input } => AutoReviewTranscriptEntry::ToolInput {
+                tool,
+                input_json: input.to_string(),
+            },
+        })
+        .collect()
+}
+
 /// What an MCP server declares about one of its tools, and whether the
 /// user trusts that server's declarations (`trust_annotations`).
 #[derive(Debug, Clone, uniffi::Record)]

@@ -198,6 +198,102 @@ impl EligibilityStore {
     }
 }
 
+/// `local_meta` key prefix of a judge's probe hint: the thinking settings
+/// (`extra`) its last successful probe used.
+const PROBE_HINT_PREFIX: &str = "auto_review_probe_hint:";
+
+/// The probe's thinking candidates with the last successful one first.
+/// Most models accept only some of them, and each rejected candidate costs
+/// a round trip (two rejections made one probe take 7 s), so the probe
+/// starts with what worked last time on this device. A hint that is not a
+/// current candidate is ignored.
+pub fn candidates_with_hint(mut candidates: Vec<Value>, hint: Option<&Value>) -> Vec<Value> {
+    if let Some(hint) = hint
+        && let Some(index) = candidates.iter().position(|candidate| candidate == hint)
+    {
+        let preferred = candidates.remove(index);
+        candidates.insert(0, preferred);
+    }
+    candidates
+}
+
+/// The device-local probe hint of the judge under `cache_key`.
+pub async fn load_probe_hint(db: &crate::store::Database, cache_key: &str) -> Option<Value> {
+    db.get_local_meta(&format!("{PROBE_HINT_PREFIX}{cache_key}"))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|value| serde_json::from_str(&value).ok())
+}
+
+/// Remember the thinking setting a successful probe used, device-locally.
+pub async fn save_probe_hint(
+    db: &crate::store::Database,
+    cache_key: &str,
+    extra: &Value,
+) -> anyhow::Result<()> {
+    db.set_local_meta(
+        &format!("{PROBE_HINT_PREFIX}{cache_key}"),
+        &extra.to_string(),
+    )
+    .await
+}
+
+/// The judge transcript of a stored conversation (see
+/// [`super::transcript::extract_entries`]), leaving out the message
+/// `exclude_message_id` (the in-flight user message, which the host appends
+/// as the last entry itself). Unreadable rows read as an empty history.
+pub async fn stored_transcript(
+    db: &crate::store::Database,
+    conversation_id: &str,
+    exclude_message_id: &str,
+) -> Vec<super::TranscriptEntry> {
+    let messages = match db
+        .list_messages_by_conversation(conversation_id, None, None)
+        .await
+    {
+        Ok(messages) => messages,
+        Err(err) => {
+            tracing::warn!("Judge transcript history unreadable: {err:#}");
+            return Vec::new();
+        }
+    };
+    let messages: Vec<_> = messages
+        .into_iter()
+        .filter(|message| message.id != exclude_message_id)
+        .collect();
+    let start = messages
+        .len()
+        .saturating_sub(super::TRANSCRIPT_MESSAGE_WINDOW);
+    let mut sources = Vec::with_capacity(messages.len() - start);
+    for message in &messages[start..] {
+        let tool_calls = if matches!(message.sender_type.as_str(), "assistant" | "model") {
+            db.get_tool_calls_by_message(&message.id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|call| super::SourceToolCall {
+                    input: call
+                        .tool_input
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str(raw).ok())
+                        .unwrap_or(Value::Null),
+                    tool: call.tool_name,
+                    status: call.status,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        sources.push(super::SourceMessage {
+            sender_type: message.sender_type.clone(),
+            content: message.content.clone(),
+            tool_calls,
+        });
+    }
+    super::extract_entries(&sources)
+}
+
 /// A judge reached through the core's provider routing and the shared turn
 /// loop ([`crate::conversation::request::run_request`]): one tool-free turn
 /// with the ruleset as the system prompt.

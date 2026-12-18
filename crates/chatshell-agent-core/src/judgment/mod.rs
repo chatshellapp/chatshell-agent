@@ -27,7 +27,10 @@ pub mod verdict;
 pub use evidence::{
     BashEvidence, Evidence, JailProfile, NetworkClass, PathBoundary, PathEvidence, PathTier,
 };
-pub use transcript::{AssembledTranscript, TranscriptBudget, TranscriptEntry, assemble};
+pub use transcript::{
+    AssembledTranscript, SourceMessage, SourceToolCall, TRANSCRIPT_MESSAGE_WINDOW,
+    TranscriptBudget, TranscriptEntry, assemble, extract_entries,
+};
 
 use crate::permission::{ForcedPrompt, ForcedPromptKind};
 use serde::{Deserialize, Serialize};

@@ -25,6 +25,60 @@ pub enum TranscriptEntry {
     ToolInput { tool: String, input: Value },
 }
 
+/// Most recent conversation messages read for the judge transcript; the
+/// assembler's turn and token caps bound it further.
+pub const TRANSCRIPT_MESSAGE_WINDOW: usize = 40;
+
+/// A stored tool call as the transcript extraction sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceToolCall {
+    pub tool: String,
+    /// The call's arguments (`Null` when unreadable).
+    pub input: Value,
+    /// Stored status: `pending`, `running`, `success` or `error`.
+    pub status: String,
+}
+
+/// A stored message as the transcript extraction sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceMessage {
+    /// `user`, `assistant`, `model`, `system` or `tool`.
+    pub sender_type: String,
+    pub content: String,
+    pub tool_calls: Vec<SourceToolCall>,
+}
+
+/// The judge transcript extracted at the source (AR-15), oldest first,
+/// from the last [`TRANSCRIPT_MESSAGE_WINDOW`] messages: each user
+/// message's own text and each assistant message's finished tool inputs.
+/// Assistant text and tool results are never read (the injection
+/// surface), and calls still pending or running (the one under review
+/// among them) are left out: the transcript holds the calls decided
+/// before it.
+pub fn extract_entries(messages: &[SourceMessage]) -> Vec<TranscriptEntry> {
+    let start = messages.len().saturating_sub(TRANSCRIPT_MESSAGE_WINDOW);
+    let mut entries = Vec::new();
+    for message in &messages[start..] {
+        match message.sender_type.as_str() {
+            "user" => entries.push(TranscriptEntry::User {
+                text: message.content.clone(),
+            }),
+            "assistant" | "model" => entries.extend(
+                message
+                    .tool_calls
+                    .iter()
+                    .filter(|call| call.status == "success" || call.status == "error")
+                    .map(|call| TranscriptEntry::ToolInput {
+                        tool: call.tool.clone(),
+                        input: call.input.clone(),
+                    }),
+            ),
+            _ => {}
+        }
+    }
+    entries
+}
+
 /// Transcript bounds (OQ-2 default: 10 turns and 8K tokens).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TranscriptBudget {
@@ -133,6 +187,62 @@ pub fn assemble(entries: &[TranscriptEntry], budget: TranscriptBudget) -> Assemb
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn source(sender: &str, content: &str, calls: &[(&str, &str)]) -> SourceMessage {
+        SourceMessage {
+            sender_type: sender.into(),
+            content: content.into(),
+            tool_calls: calls
+                .iter()
+                .map(|(tool, status)| SourceToolCall {
+                    tool: (*tool).into(),
+                    input: serde_json::json!({"t": tool}),
+                    status: (*status).into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn extraction_keeps_user_text_and_finished_tool_inputs_only() {
+        let messages = vec![
+            source("system", "rules", &[]),
+            source("user", "list files", &[]),
+            source(
+                "assistant",
+                "secret reply",
+                &[("bash", "success"), ("read", "error"), ("write", "running")],
+            ),
+            source("tool", "tool output", &[]),
+            source("model", "", &[("grep", "pending")]),
+        ];
+        assert_eq!(
+            extract_entries(&messages),
+            vec![
+                TranscriptEntry::User {
+                    text: "list files".into()
+                },
+                TranscriptEntry::ToolInput {
+                    tool: "bash".into(),
+                    input: serde_json::json!({"t": "bash"})
+                },
+                TranscriptEntry::ToolInput {
+                    tool: "read".into(),
+                    input: serde_json::json!({"t": "read"})
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn extraction_reads_only_the_message_window() {
+        let messages: Vec<_> = (0..TRANSCRIPT_MESSAGE_WINDOW + 5)
+            .map(|i| source("user", &i.to_string(), &[]))
+            .collect();
+        let entries = extract_entries(&messages);
+        assert_eq!(entries.len(), TRANSCRIPT_MESSAGE_WINDOW);
+        assert_eq!(entries[0], TranscriptEntry::User { text: "5".into() });
+    }
     use serde_json::json;
 
     fn user(text: &str) -> TranscriptEntry {
