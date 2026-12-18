@@ -9,6 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use rig::tool::{Tool, ToolContext, ToolErrorKind, ToolExecutionError};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::SearchResult;
@@ -185,44 +186,57 @@ impl Tool for WebSearchTool {
     }
 }
 
+/// A `web_search` result as stored with the tool call: the JSON the model
+/// reads is also what the apps' result views parse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchOutput {
+    pub query: String,
+    /// The engine that served the results.
+    pub engine: String,
+    /// Which engines failed before it, when any did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub results: Vec<SearchResult>,
+}
+
+impl SearchOutput {
+    pub fn new(query: &str, outcome: &SearchOutcome) -> Self {
+        let engine = outcome.engine.display_name();
+        let note = (!outcome.failures.is_empty()).then(|| {
+            let attempted: Vec<String> = outcome
+                .failures
+                .iter()
+                .map(|f| format!("{} ({})", f.engine.display_name(), f.reason))
+                .collect();
+            format!(
+                "Earlier engines returned nothing: {}. These results came from {engine}.",
+                attempted.join(", ")
+            )
+        });
+        Self {
+            query: query.to_string(),
+            engine: engine.to_string(),
+            note,
+            results: outcome.results.clone(),
+        }
+    }
+}
+
 /// The search results as the model (and the apps' result views) read them.
 pub fn format_search_outcome(query: &str, outcome: &SearchOutcome) -> String {
-    let engine = outcome.engine.display_name();
-    let mut output = format!(
-        "## Search Results for: \"{query}\"\n\n**Provider:** {engine}\n**Results Found:** {}\n\n",
-        outcome.results.len()
-    );
-    if !outcome.failures.is_empty() {
-        let attempted: Vec<String> = outcome
-            .failures
-            .iter()
-            .map(|f| format!("{} ({})", f.engine.display_name(), f.reason))
-            .collect();
-        output.push_str(&format!(
-            "**Note:** Earlier engines returned nothing: {}. These results came from {engine}.\n\n",
-            attempted.join(", ")
-        ));
-    }
-    if outcome.results.is_empty() {
-        output.push_str("No results found for this query.\n");
-    }
-    for (i, result) in outcome.results.iter().enumerate() {
-        output.push_str(&format!(
-            "### {}. {}\n**URL:** {}\n\n{}\n\n---\n\n",
-            i + 1,
-            result.title,
-            result.url,
-            result.snippet
-        ));
-    }
-    output
+    serde_json::to_string_pretty(&SearchOutput::new(query, outcome))
+        .unwrap_or_else(|error| format!("{{\"error\": \"{error}\"}}"))
 }
 
 /// The results in a stored `web_search` output, for the apps' result
-/// views. Reads [`format_search_outcome`]'s markdown and the older plain
-/// list ("N. title", the URL, then the snippet, entries separated by a
-/// blank line) that conversations saved before it.
+/// views. Reads the JSON [`format_search_outcome`] writes, and the two text
+/// formats older conversations saved: the markdown list ("### N. title",
+/// "**URL:** ...") and the plain list ("N. title", the URL, then the
+/// snippet, entries separated by a blank line).
 pub fn parse_search_output(output: &str) -> Vec<SearchResult> {
+    if let Ok(parsed) = serde_json::from_str::<SearchOutput>(output) {
+        return parsed.results;
+    }
     let markdown = output.starts_with("## Search Results for:")
         || output.lines().any(|line| line.starts_with("### "));
     if markdown {
@@ -708,9 +722,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            output,
-            "## Search Results for: \"rust\"\n\n**Provider:** DuckDuckGo\n**Results Found:** 1\n\n\
-             ### 1. Rust\n**URL:** https://www.rust-lang.org/\n\nA language.\n\n---\n\n"
+            serde_json::from_str::<Value>(&output).unwrap(),
+            serde_json::json!({
+                "query": "rust",
+                "engine": "DuckDuckGo",
+                "results": [
+                    {"title": "Rust", "url": "https://www.rust-lang.org/", "snippet": "A language."}
+                ]
+            })
         );
         assert_eq!(loader.loaded.lock().unwrap().len(), 1, "no fallback needed");
 
@@ -721,7 +740,7 @@ mod tests {
             .unwrap();
         assert!(loader.loaded.lock().unwrap()[1].contains("bing.com"));
         assert!(
-            output.contains("**Note:** Earlier engines returned nothing: Bing ("),
+            output.contains("\"note\": \"Earlier engines returned nothing: Bing ("),
             "{output}"
         );
 
@@ -776,7 +795,8 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].title, "Node.js guide");
         assert_eq!(parsed[0].url, "https://example.com/node");
-        assert_eq!(parsed[0].snippet, "Multi-line snippet");
+        // Stored as JSON, the snippet comes back exactly.
+        assert_eq!(parsed[0].snippet, "Multi-line\nsnippet");
         assert_eq!(parsed[1].title, "Dr. Who");
         assert_eq!(parsed[1].snippet, "");
 
@@ -786,6 +806,23 @@ mod tests {
             failures: vec![],
         };
         assert!(parse_search_output(&format_search_outcome("q", &empty)).is_empty());
+    }
+
+    #[test]
+    fn parser_reads_the_markdown_older_conversations_saved() {
+        let output = "## Search Results for: \"rust\"\n\n**Provider:** Bing\n**Results Found:** 2\n\n\
+                      ### 1. Node.js guide\n**URL:** https://example.com/node\n\nMulti-line\nsnippet\n\n---\n\n\
+                      ### 2. Dr. Who\n**URL:** https://example.com/who\n\n\n\n---\n\n";
+        let parsed = parse_search_output(output);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].title, "Node.js guide");
+        assert_eq!(parsed[0].url, "https://example.com/node");
+        assert_eq!(parsed[0].snippet, "Multi-line snippet");
+        assert_eq!(parsed[1].title, "Dr. Who");
+        assert_eq!(parsed[1].snippet, "");
+        let empty = "## Search Results for: \"x\"\n\n**Provider:** Bing\n**Results Found:** 0\n\n\
+                     No results found for this query.\n";
+        assert!(parse_search_output(empty).is_empty());
     }
 
     #[test]
