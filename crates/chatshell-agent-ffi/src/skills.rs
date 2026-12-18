@@ -22,6 +22,14 @@ pub fn mobile_builtin_tool_names() -> std::collections::HashMap<String, String> 
         .collect()
 }
 
+/// The MCP server ids among a conversation's enabled tool ids, in order: the
+/// stored list also holds builtin tool ids (`builtin-*`), which a server
+/// picker or badge must not count.
+#[uniffi::export]
+pub fn mcp_server_ids_of(enabled_tool_ids: Vec<String>) -> Vec<String> {
+    chatshell_agent_core::store::tools::mcp_server_ids(&enabled_tool_ids)
+}
+
 /// Every tool a skill requires runs on the mobile apps.
 #[uniffi::export]
 pub fn skill_runs_on_mobile(required_tool_ids: Vec<String>) -> bool {
