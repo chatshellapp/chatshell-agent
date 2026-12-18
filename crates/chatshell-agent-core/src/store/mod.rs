@@ -46,6 +46,7 @@ mod translation_history;
 pub mod turn_settings;
 mod users;
 
+pub use attachments::{ImageDataUrlError, MessageFileBytes, parse_image_data_url};
 pub use conversation_settings::DEFAULT_PERMISSION_MODE_KEY;
 pub use messages::MessageSearchRow;
 

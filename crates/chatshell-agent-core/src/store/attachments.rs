@@ -6,6 +6,20 @@ use uuid::Uuid;
 use super::Database;
 use crate::store::models::{CreateFileAttachmentRequest, FileAttachment, UserAttachment};
 
+/// A file to store and attach to a message, for
+/// [`Database::store_message_file`].
+#[derive(Debug, Clone, Copy)]
+pub struct MessageFileBytes<'a> {
+    pub message_id: &'a str,
+    pub file_name: &'a str,
+    pub mime_type: &'a str,
+    /// Extension of the stored copy (`files/<hash>.<ext>`).
+    pub ext: &'a str,
+    /// The stored representation (raw bytes, or UTF-8 text).
+    pub bytes: &'a [u8],
+    pub display_order: Option<i32>,
+}
+
 /// Why a generated-image data URL could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum ImageDataUrlError {
@@ -132,11 +146,51 @@ impl Database {
         Ok(())
     }
 
+    /// Store a file and attach it to a message. Content already stored
+    /// under the same BLAKE3 hash is reused; otherwise `write` puts the
+    /// bytes at their attachments-relative path (`files/<hash>.<ext>`), and
+    /// `remove` deletes them again when the record cannot be created.
+    pub async fn store_message_file(
+        &self,
+        file: MessageFileBytes<'_>,
+        write: impl Fn(&str, &[u8]) -> Result<()>,
+        remove: impl Fn(&str),
+    ) -> Result<FileAttachment> {
+        let content_hash = crate::blob_sync::blob_hash(file.bytes);
+        let (storage_path, written) = match self.find_file_by_hash(&content_hash).await {
+            Ok(Some(existing)) => (existing.storage_path, false),
+            _ => {
+                let path = crate::blob_sync::file_storage_path(&content_hash, file.ext);
+                write(&path, file.bytes)?;
+                (path, true)
+            }
+        };
+        let record = self
+            .create_file_attachment(CreateFileAttachmentRequest {
+                file_name: file.file_name.to_string(),
+                file_size: file.bytes.len() as i64,
+                mime_type: file.mime_type.to_string(),
+                storage_path: storage_path.clone(),
+                content_hash,
+            })
+            .await;
+        let record = match record {
+            Ok(record) => record,
+            Err(e) => {
+                if written {
+                    remove(&storage_path);
+                }
+                return Err(e);
+            }
+        };
+        self.link_message_attachment(file.message_id, &record.id, file.display_order)
+            .await?;
+        Ok(record)
+    }
+
     /// Store a model's generated images (`data:` URLs) as file attachments
-    /// of `message_id`, in order. Bytes already stored under the same
-    /// content hash are reused; otherwise `write` puts them at their
-    /// attachments-relative path (`files/<hash>.<ext>`). An image that fails
-    /// is logged and skipped. Returns how many were linked.
+    /// of `message_id`, in order (see [`Self::store_message_file`]). An
+    /// image that fails is logged and skipped. Returns how many were linked.
     pub async fn save_generated_images(
         &self,
         message_id: &str,
@@ -153,48 +207,31 @@ impl Database {
                     continue;
                 }
             };
-            let content_hash = crate::blob_sync::blob_hash(&bytes);
             let ext = crate::link_attachments::extension_for_content_type(&mime_type);
             let file_name = format!("generated-image-{n}.{ext}");
-            let storage_path = match self.find_file_by_hash(&content_hash).await {
-                Ok(Some(existing)) => existing.storage_path,
-                _ => {
-                    let path = crate::blob_sync::file_storage_path(&content_hash, ext);
-                    if let Err(e) = write(&path, &bytes) {
-                        tracing::error!("Failed to save generated image {n}: {e}");
-                        continue;
-                    }
-                    path
-                }
-            };
-            let file = match self
-                .create_file_attachment(CreateFileAttachmentRequest {
-                    file_name: file_name.clone(),
-                    file_size: bytes.len() as i64,
-                    mime_type,
-                    storage_path,
-                    content_hash,
-                })
-                .await
-            {
-                Ok(file) => file,
-                Err(e) => {
-                    tracing::error!("Failed to create file record for generated image {n}: {e}");
-                    continue;
-                }
-            };
-            match self
-                .link_message_attachment(message_id, &file.id, Some(i as i32))
-                .await
-            {
-                Ok(()) => {
+            let stored = self
+                .store_message_file(
+                    MessageFileBytes {
+                        message_id,
+                        file_name: &file_name,
+                        mime_type: &mime_type,
+                        ext,
+                        bytes: &bytes,
+                        display_order: Some(i as i32),
+                    },
+                    &write,
+                    |_| {},
+                )
+                .await;
+            match stored {
+                Ok(file) => {
                     tracing::info!(
                         "Saved generated image attachment: {file_name} -> {}",
                         file.id
                     );
                     saved += 1;
                 }
-                Err(e) => tracing::error!("Failed to link generated image to message: {e}"),
+                Err(e) => tracing::error!("Failed to save generated image {n}: {e:#}"),
             }
         }
         saved
@@ -319,6 +356,55 @@ mod tests {
             parse_image_data_url("data:image/png;base64,!!"),
             Err(ImageDataUrlError::Decode(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn store_message_file_dedups_and_cleans_up() {
+        let (db, _dir) = test_db().await;
+        let msg = message(&db, "hi").await;
+        let writes = std::sync::Mutex::new(0);
+        let file = |name: &'static str| MessageFileBytes {
+            message_id: &msg,
+            file_name: name,
+            mime_type: "text/plain",
+            ext: ".txt",
+            bytes: b"same text",
+            display_order: None,
+        };
+        let write = |_: &str, _: &[u8]| {
+            *writes.lock().unwrap() += 1;
+            Ok(())
+        };
+        let a = db
+            .store_message_file(file("a.txt"), write, |_| {})
+            .await
+            .unwrap();
+        let b = db
+            .store_message_file(file("b.txt"), write, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            *writes.lock().unwrap(),
+            1,
+            "the second copy reuses the stored bytes"
+        );
+        assert_eq!(a.storage_path, b.storage_path);
+        assert!(a.storage_path.starts_with("files/") && a.storage_path.ends_with(".txt"));
+        assert_eq!(db.get_message_attachments(&msg).await.unwrap().len(), 2);
+
+        // A failed write stores nothing.
+        let failed = db
+            .store_message_file(
+                MessageFileBytes {
+                    bytes: b"other",
+                    ..file("c.txt")
+                },
+                |_, _| anyhow::bail!("disk full"),
+                |_| panic!("nothing was written"),
+            )
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(db.get_message_attachments(&msg).await.unwrap().len(), 2);
     }
 
     #[tokio::test]
