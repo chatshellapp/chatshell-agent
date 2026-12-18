@@ -78,6 +78,30 @@ pub const BUILTIN_TOOLS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The builtin tools the mobile apps run (desktop id, model-facing name).
+/// Desktop runs every builtin; the terminal and file tools need a desktop.
+pub const MOBILE_TOOLS: &[(&str, &str)] = &[
+    (BUILTIN_WEB_SEARCH_ID, "web_search"),
+    (BUILTIN_WEB_FETCH_ID, "web_fetch"),
+    (BUILTIN_ASK_USER_ID, "ask_user"),
+];
+
+/// The model-facing name of a builtin tool the mobile apps run.
+pub fn mobile_tool_name(tool_id: &str) -> Option<&'static str> {
+    MOBILE_TOOLS
+        .iter()
+        .find(|(id, _)| *id == tool_id)
+        .map(|(_, name)| *name)
+}
+
+/// Every tool a skill requires runs on the mobile apps; other skills stay
+/// on the desktop.
+pub fn skill_runs_on_mobile(required_tool_ids: &[String]) -> bool {
+    required_tool_ids
+        .iter()
+        .all(|id| mobile_tool_name(id).is_some())
+}
+
 impl Database {
     /// Create a new tool
     pub async fn create_tool(&self, req: CreateToolRequest) -> Result<Tool> {
@@ -402,6 +426,21 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_tools_cover_web_and_ask_user_only() {
+        assert_eq!(mobile_tool_name(BUILTIN_ASK_USER_ID), Some("ask_user"));
+        assert_eq!(mobile_tool_name(BUILTIN_BASH_ID), None);
+        assert!(skill_runs_on_mobile(&[]));
+        assert!(skill_runs_on_mobile(&[
+            BUILTIN_WEB_FETCH_ID.into(),
+            BUILTIN_ASK_USER_ID.into()
+        ]));
+        assert!(!skill_runs_on_mobile(&[
+            BUILTIN_WEB_SEARCH_ID.into(),
+            BUILTIN_BASH_ID.into()
+        ]));
+    }
     use std::time::Duration;
 
     async fn test_db() -> (Database, tempfile::TempDir) {

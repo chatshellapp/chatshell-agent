@@ -12,6 +12,22 @@ use chatshell_agent_core::tools::{SkillFileContent, SkillFileReader, StoredSkill
 
 use crate::store::{ChatShellStore, StoreError, blocking};
 
+/// The builtin tools the mobile apps run, by desktop tool id
+/// (`builtin-web-search`) to model-facing name (`web_search`).
+#[uniffi::export]
+pub fn mobile_builtin_tool_names() -> std::collections::HashMap<String, String> {
+    chatshell_agent_core::store::tools::MOBILE_TOOLS
+        .iter()
+        .map(|(id, name)| (id.to_string(), name.to_string()))
+        .collect()
+}
+
+/// Every tool a skill requires runs on the mobile apps.
+#[uniffi::export]
+pub fn skill_runs_on_mobile(required_tool_ids: Vec<String>) -> bool {
+    chatshell_agent_core::store::tools::skill_runs_on_mobile(&required_tool_ids)
+}
+
 /// One file of a skill directory (the manifest entry).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SkillFileRef {

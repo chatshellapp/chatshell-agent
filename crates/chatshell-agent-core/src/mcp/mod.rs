@@ -27,6 +27,7 @@ pub mod oauth;
 mod prompt;
 mod resource;
 mod result;
+pub mod server_config;
 mod shell_path;
 mod types;
 
