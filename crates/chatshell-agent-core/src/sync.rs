@@ -998,7 +998,7 @@ const TEST_TABLES: &[TableSpec] = &[
 ];
 
 /// What one `sync_now` pass did.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SyncOutcome {
     pub action: String,
     pub rows_merged: usize,

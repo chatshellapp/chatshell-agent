@@ -32,6 +32,7 @@ mod store;
 mod sync;
 mod sync_crypto;
 mod sync_keys;
+mod sync_pass;
 mod translation;
 mod visual;
 mod web;
