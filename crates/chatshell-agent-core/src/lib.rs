@@ -49,6 +49,7 @@ pub mod sandbox;
 pub mod shell_dialect;
 pub mod shell_env;
 pub mod shell_resolver;
+pub mod skill_dirs;
 pub mod skill_document;
 pub mod snapcompact;
 pub mod store;
