@@ -74,8 +74,9 @@ impl Database {
              p.additional_params, p.is_system as preset_is_system, p.is_default as preset_is_default,
              p.created_at as preset_created_at, p.updated_at as preset_updated_at
              FROM assistants a
-             LEFT JOIN model_parameter_presets p ON a.model_parameter_preset_id = p.id
-             WHERE p.deleted_at IS NULL AND a.deleted_at IS NULL AND a.id = ?",
+             LEFT JOIN model_parameter_presets p
+               ON a.model_parameter_preset_id = p.id AND p.deleted_at IS NULL
+             WHERE a.deleted_at IS NULL AND a.id = ?",
         )
         .bind(id)
         .fetch_optional(self.pool.as_ref())
@@ -129,8 +130,9 @@ impl Database {
              p.additional_params, p.is_system as preset_is_system, p.is_default as preset_is_default,
              p.created_at as preset_created_at, p.updated_at as preset_updated_at
              FROM assistants a
-             LEFT JOIN model_parameter_presets p ON a.model_parameter_preset_id = p.id
-             WHERE p.deleted_at IS NULL AND a.deleted_at IS NULL ORDER BY a.created_at DESC",
+             LEFT JOIN model_parameter_presets p
+               ON a.model_parameter_preset_id = p.id AND p.deleted_at IS NULL
+             WHERE a.deleted_at IS NULL ORDER BY a.created_at DESC",
         )
         .fetch_all(self.pool.as_ref())
         .await?;
@@ -754,5 +756,49 @@ mod tests {
             .map(|a| a.name)
             .collect();
         assert_eq!(names, vec!["newest", "middle", "oldest"]);
+    }
+
+    #[tokio::test]
+    async fn an_assistant_whose_preset_was_deleted_elsewhere_still_loads() {
+        let (db, _dir) = test_db().await;
+        let model_id = make_model(&db).await;
+        let preset = db
+            .create_model_parameter_preset(
+                crate::store::models::CreateModelParameterPresetRequest {
+                    name: "synced".to_string(),
+                    description: None,
+                    temperature: Some(0.4),
+                    max_tokens: None,
+                    top_p: None,
+                    frequency_penalty: None,
+                    presence_penalty: None,
+                    additional_params: None,
+                    is_default: None,
+                },
+            )
+            .await
+            .unwrap();
+        let assistant = db
+            .create_assistant(CreateAssistantRequest {
+                model_parameter_preset_id: Some(preset.id.clone()),
+                ..assistant_req(&model_id)
+            })
+            .await
+            .unwrap();
+        // A sync from another device tombstones the preset.
+        sqlx::query("UPDATE model_parameter_presets SET deleted_at = 'now' WHERE id = ?")
+            .bind(&preset.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let loaded = db.get_assistant(&assistant.id).await.unwrap().unwrap();
+        assert!(loaded.preset.is_none());
+        let listed = db.list_assistants().await.unwrap();
+        assert!(
+            listed
+                .iter()
+                .any(|a| a.id == assistant.id && a.preset.is_none())
+        );
     }
 }

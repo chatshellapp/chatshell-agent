@@ -597,6 +597,41 @@ impl From<chatshell_agent_core::store::settings_rows::SettingsRow> for StoredCon
     }
 }
 
+/// What a turn sends besides the messages, resolved by the core from the
+/// conversation's settings and the active assistant (see
+/// `ChatShellStore::turn_settings`).
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct TurnSettings {
+    /// `None` sends no system prompt.
+    pub system_prompt: Option<String>,
+    /// The assistant's user prompt, unless the conversation picked its own.
+    pub user_prompt: Option<String>,
+    /// All `None` when the provider's defaults apply.
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<i64>,
+    pub top_p: Option<f64>,
+    pub frequency_penalty: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    /// Provider-specific request fields as a JSON object.
+    pub additional_params_json: Option<String>,
+}
+
+impl From<chatshell_agent_core::store::turn_settings::TurnSettings> for TurnSettings {
+    fn from(t: chatshell_agent_core::store::turn_settings::TurnSettings) -> Self {
+        let p = t.parameters;
+        Self {
+            system_prompt: t.system_prompt,
+            user_prompt: t.user_prompt,
+            temperature: p.temperature,
+            max_tokens: p.max_tokens,
+            top_p: p.top_p,
+            frequency_penalty: p.frequency_penalty,
+            presence_penalty: p.presence_penalty,
+            additional_params_json: p.additional_params.map(|v| v.to_string()),
+        }
+    }
+}
+
 /// A conversation's compaction: the model's view replaces everything before
 /// `first_kept_message_id` with the summary (or the snapcompact archive).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -1512,6 +1547,21 @@ impl ChatShellStore {
     ) -> Result<Option<StoredConversationSettings>, StoreError> {
         let db = self.db.clone();
         Ok(blocking(async move { db.settings_row(&conversation_id).await })?.map(Into::into))
+    }
+
+    /// The prompts and parameters a turn in this conversation sends with
+    /// `assistant_id` active. The one precedence every host uses.
+    pub fn turn_settings(
+        &self,
+        conversation_id: String,
+        assistant_id: Option<String>,
+    ) -> Result<TurnSettings, StoreError> {
+        let db = self.db.clone();
+        Ok(blocking(async move {
+            db.turn_settings(&conversation_id, assistant_id.as_deref())
+                .await
+        })?
+        .into())
     }
 
     /// A draft's first write: `settings` become the conversation's row when
@@ -2532,6 +2582,34 @@ mod tests {
     fn open(dir: &tempfile::TempDir) -> Arc<ChatShellStore> {
         let path = dir.path().join("app.db").to_str().unwrap().to_string();
         open_chat_shell_store(path).unwrap()
+    }
+
+    #[test]
+    fn turn_settings_come_from_the_saved_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let c1 = store.create_conversation(None, "t".into()).unwrap().id;
+        let none = store.turn_settings(c1.clone(), None).unwrap();
+        assert_eq!(none.system_prompt, None);
+        assert_eq!(none.temperature, None);
+
+        store
+            .save_system_prompt_settings(c1.clone(), "custom".into(), None, Some(" mine ".into()))
+            .unwrap();
+        store
+            .save_parameter_settings(
+                c1.clone(),
+                false,
+                true,
+                None,
+                Some(r#"{"temperature":0.7,"max_tokens":256}"#.into()),
+            )
+            .unwrap();
+        let got = store.turn_settings(c1.clone(), None).unwrap();
+        assert_eq!(got.system_prompt.as_deref(), Some("mine"));
+        assert_eq!(got.temperature, Some(0.7));
+        assert_eq!(got.max_tokens, Some(256));
+        assert_eq!(got.additional_params_json, None);
     }
 
     fn user_message(conversation_id: &str, content: &str) -> NewMessage {

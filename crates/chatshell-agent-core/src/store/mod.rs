@@ -42,6 +42,7 @@ pub mod system_ids;
 pub mod tool_rows;
 pub mod tools;
 mod translation_history;
+pub mod turn_settings;
 mod users;
 
 pub use conversation_settings::DEFAULT_PERMISSION_MODE_KEY;
