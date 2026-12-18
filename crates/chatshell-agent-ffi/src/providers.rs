@@ -395,13 +395,79 @@ pub fn resolve_master_key(
 }
 
 fn decode_master_key(master_key_b64: &str) -> anyhow::Result<[u8; core::crypto::MASTER_KEY_LEN]> {
-    use base64::{Engine as _, engine::general_purpose};
-    let bytes = general_purpose::STANDARD
-        .decode(master_key_b64)
-        .map_err(|e| anyhow::anyhow!("invalid master key base64: {e}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("master key must be {} bytes", core::crypto::MASTER_KEY_LEN))
+    core::crypto::decode_master_key(master_key_b64)
+}
+
+/// Where a device keeps its master key (base64 values): the
+/// iCloud-synchronizable transport item (`None` where the platform has
+/// none), the device-local copy, and the previous-generation fallback.
+/// Writes return whether they succeeded.
+#[uniffi::export(with_foreign)]
+pub trait MasterKeySlots: Send + Sync {
+    fn sync_item(&self) -> Option<String>;
+    fn local_key(&self) -> Option<String>;
+    fn write_local_key(&self, b64: String) -> bool;
+    fn previous_key(&self) -> Option<String>;
+    fn write_previous_key(&self, b64: String) -> bool;
+}
+
+struct ForeignSlots(Arc<dyn MasterKeySlots>);
+
+impl core::crypto::MasterKeyStorage for ForeignSlots {
+    fn sync_item(&self) -> Option<String> {
+        self.0.sync_item()
+    }
+    fn local_key(&self) -> anyhow::Result<Option<String>> {
+        Ok(self.0.local_key())
+    }
+    fn write_local_key(&self, b64: &str) -> anyhow::Result<()> {
+        if self.0.write_local_key(b64.to_string()) {
+            Ok(())
+        } else {
+            anyhow::bail!("the local master key could not be written")
+        }
+    }
+    fn previous_key(&self) -> anyhow::Result<Option<String>> {
+        Ok(self.0.previous_key())
+    }
+    fn write_previous_key(&self, b64: &str) -> anyhow::Result<()> {
+        if self.0.write_previous_key(b64.to_string()) {
+            Ok(())
+        } else {
+            anyhow::bail!("the previous master key could not be written")
+        }
+    }
+}
+
+/// A device's settled master key.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SettledMasterKey {
+    pub current_b64: String,
+    /// Demoted key that still opens rows encrypted before an adoption.
+    pub previous_b64: Option<String>,
+    /// Whether the host must (re)write `current_b64` into the transport
+    /// item: after a mint, or when the item is missing.
+    pub publish: bool,
+}
+
+/// Settle the master key over the host's slots (core
+/// `settle_master_key`): adopt the transport item (demoting a different
+/// local key), keep the local key, or mint one when `mint_when_absent`.
+/// `None` when nothing exists and minting was not asked for.
+#[uniffi::export]
+pub fn settle_master_key(
+    slots: Arc<dyn MasterKeySlots>,
+    mint_when_absent: bool,
+) -> Result<Option<SettledMasterKey>, CryptoError> {
+    core::crypto::settle_master_key(&ForeignSlots(slots), mint_when_absent)
+        .map(|settled| {
+            settled.map(|s| SettledMasterKey {
+                current_b64: s.current_b64,
+                previous_b64: s.previous_b64,
+                publish: s.publish,
+            })
+        })
+        .map_err(CryptoError::from_anyhow)
 }
 
 #[cfg(test)]

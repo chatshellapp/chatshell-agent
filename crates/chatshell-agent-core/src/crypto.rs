@@ -125,9 +125,165 @@ pub fn resolve_master_key(sync_item: Option<&str>, local_key: Option<&str>) -> M
     }
 }
 
+/// Where a device keeps its master key: the synchronizable transport item
+/// (Apple platforms; `None` elsewhere), the device-local copy, and the
+/// previous-generation fallback. Values are base64.
+pub trait MasterKeyStorage {
+    fn sync_item(&self) -> Option<String> {
+        None
+    }
+    fn local_key(&self) -> Result<Option<String>>;
+    fn write_local_key(&self, b64: &str) -> Result<()>;
+    fn previous_key(&self) -> Result<Option<String>>;
+    fn write_previous_key(&self, b64: &str) -> Result<()>;
+}
+
+/// The settled master key of one device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledMasterKey {
+    pub current_b64: String,
+    /// A demoted key kept to open rows encrypted before an adoption, until
+    /// a repair pass re-encrypts them.
+    pub previous_b64: Option<String>,
+    /// Whether the host must (re)publish `current_b64` into the transport
+    /// item: after a mint, or when the item is missing. Never after an
+    /// adoption or with the item present: a write-back would clobber the
+    /// ecosystem key whenever the item read fails transiently.
+    pub publish: bool,
+}
+
+/// Apply [`resolve_master_key`] to a device's storage: adopt the transport
+/// item (demoting a different local key), keep the local key, or mint one
+/// when `mint_when_absent`. `None` only when nothing exists and minting was
+/// not asked for.
+pub fn settle_master_key(
+    storage: &dyn MasterKeyStorage,
+    mint_when_absent: bool,
+) -> Result<Option<SettledMasterKey>> {
+    let sync_item = storage.sync_item();
+    let local = storage.local_key()?;
+    let (current, publish) = match resolve_master_key(sync_item.as_deref(), local.as_deref()) {
+        MasterKeyResolution::KeepCurrent => (local.unwrap_or_default(), sync_item.is_none()),
+        MasterKeyResolution::AdoptSync { demote_current } => {
+            let adopted = sync_item.unwrap_or_default();
+            decode_master_key(&adopted)?;
+            if demote_current && let Some(old) = local {
+                tracing::info!(
+                    "Adopting the ecosystem master key; the previous local key stays as a \
+                     decrypt fallback"
+                );
+                storage.write_previous_key(&old)?;
+            } else {
+                tracing::info!("Adopting the ecosystem master key");
+            }
+            storage.write_local_key(&adopted)?;
+            (adopted, false)
+        }
+        MasterKeyResolution::Mint => {
+            if !mint_when_absent {
+                return Ok(None);
+            }
+            let key = general_purpose::STANDARD.encode(generate_master_key());
+            storage.write_local_key(&key)?;
+            tracing::info!("Minted a new master encryption key");
+            (key, true)
+        }
+    };
+    decode_master_key(&current)?;
+    Ok(Some(SettledMasterKey {
+        current_b64: current,
+        previous_b64: storage.previous_key()?,
+        publish,
+    }))
+}
+
+/// Decode a base64 master key, checking its length.
+pub fn decode_master_key(b64: &str) -> Result<[u8; MASTER_KEY_LEN]> {
+    let bytes = general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| anyhow::anyhow!("Failed to decode encryption key: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Invalid encryption key length"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Slots {
+        sync: Option<String>,
+        local: std::cell::RefCell<Option<String>>,
+        previous: std::cell::RefCell<Option<String>>,
+    }
+
+    impl MasterKeyStorage for Slots {
+        fn sync_item(&self) -> Option<String> {
+            self.sync.clone()
+        }
+        fn local_key(&self) -> Result<Option<String>> {
+            Ok(self.local.borrow().clone())
+        }
+        fn write_local_key(&self, b64: &str) -> Result<()> {
+            *self.local.borrow_mut() = Some(b64.into());
+            Ok(())
+        }
+        fn previous_key(&self) -> Result<Option<String>> {
+            Ok(self.previous.borrow().clone())
+        }
+        fn write_previous_key(&self, b64: &str) -> Result<()> {
+            *self.previous.borrow_mut() = Some(b64.into());
+            Ok(())
+        }
+    }
+
+    fn b64() -> String {
+        general_purpose::STANDARD.encode(generate_master_key())
+    }
+
+    #[test]
+    fn settle_mints_only_when_asked_and_publishes_the_mint() {
+        let slots = Slots::default();
+        assert_eq!(settle_master_key(&slots, false).unwrap(), None);
+        let settled = settle_master_key(&slots, true).unwrap().unwrap();
+        assert!(settled.publish);
+        assert_eq!(
+            slots.local.borrow().as_deref(),
+            Some(settled.current_b64.as_str())
+        );
+        // Next launch keeps it and keeps asking for the missing item.
+        let again = settle_master_key(&slots, true).unwrap().unwrap();
+        assert_eq!(again.current_b64, settled.current_b64);
+        assert!(again.publish);
+    }
+
+    #[test]
+    fn settle_adopts_the_item_and_demotes_a_different_local_key() {
+        let (sync, local) = (b64(), b64());
+        let slots = Slots {
+            sync: Some(sync.clone()),
+            local: Some(local.clone()).into(),
+            ..Default::default()
+        };
+        let settled = settle_master_key(&slots, true).unwrap().unwrap();
+        assert_eq!(settled.current_b64, sync);
+        assert_eq!(settled.previous_b64, Some(local));
+        assert!(!settled.publish);
+        // Item and local agree now: nothing to publish.
+        let again = settle_master_key(&slots, true).unwrap().unwrap();
+        assert_eq!(again.current_b64, sync);
+        assert!(!again.publish);
+    }
+
+    #[test]
+    fn settle_rejects_a_malformed_key() {
+        let slots = Slots {
+            sync: Some("bm90IGEga2V5".into()),
+            ..Default::default()
+        };
+        assert!(settle_master_key(&slots, true).is_err());
+    }
 
     #[test]
     fn roundtrip() {
