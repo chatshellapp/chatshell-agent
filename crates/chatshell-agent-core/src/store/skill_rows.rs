@@ -209,11 +209,16 @@ impl Database {
     }
 
     /// What a conversation without its own selections starts from: the
-    /// enabled MCP servers and the enabled skills, each by name.
+    /// enabled tools (MCP servers by name, then builtin tools) and the
+    /// enabled skills by name. The tool ids are what desktop's
+    /// `resetToolsAndSkillsToGlobal` restores and what
+    /// `get_conversation_settings` inherits: builtins included, or a
+    /// conversation reset on a phone would lose them on every device.
     pub async fn global_selection_ids(&self) -> Result<(Vec<String>, Vec<String>)> {
         let servers: Vec<(String,)> = sqlx::query_as(
-            "SELECT id FROM tools WHERE type = 'mcp' AND deleted_at IS NULL \
-                 AND COALESCE(is_enabled, 1) != 0 ORDER BY name COLLATE NOCASE, id",
+            "SELECT id FROM tools WHERE type IN ('mcp', 'builtin') AND deleted_at IS NULL \
+                 AND COALESCE(is_enabled, 1) != 0 \
+                 ORDER BY type = 'builtin', name COLLATE NOCASE, id",
         )
         .fetch_all(self.pool.as_ref())
         .await?;
@@ -351,8 +356,19 @@ mod tests {
         db.set_assistant_skill_ids("a", &[]).await.unwrap();
         assert!(db.assistant_skill_ids("a").await.unwrap().is_empty());
 
-        let (servers, skills) = db.global_selection_ids().await.unwrap();
+        let (tools, skills) = db.global_selection_ids().await.unwrap();
+        let servers: Vec<&String> = tools
+            .iter()
+            .filter(|id| !crate::store::tools::is_builtin_tool_id(id))
+            .collect();
         assert_eq!(servers, ["t1", "t2"], "enabled, by name");
+        let builtins = crate::store::tools::BUILTIN_TOOLS.len();
+        assert_eq!(tools.len(), 2 + builtins, "the enabled builtins follow");
+        assert!(
+            tools[2..]
+                .iter()
+                .all(|id| crate::store::tools::is_builtin_tool_id(id))
+        );
         assert_eq!(skills, ["s1"]);
     }
 }

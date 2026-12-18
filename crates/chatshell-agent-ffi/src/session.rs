@@ -2030,14 +2030,21 @@ mod tests {
             .unwrap();
         let library = crate::skills::SkillLibrary::new(store.clone(), Some(Arc::new(Blobs)));
 
-        let resolved = library
-            .resolve(
-                vec!["sk-1".into(), "sk-2".into(), "sk-1".into()],
-                vec!["builtin-web-search".into()],
-            )
+        // The conversation selects both skills; a phone keeps the one whose
+        // required tools it runs (`ChatShellStore.turn_tools`).
+        let conversation = store.create_conversation(None, "t".into()).unwrap().id;
+        store
+            .execute_sql(format!(
+                "INSERT INTO conversation_settings (conversation_id, enabled_mcp_server_ids, \
+                 enabled_skill_ids, updated_at) \
+                 VALUES ('{conversation}', '[]', '[\"sk-1\",\"sk-2\",\"sk-1\"]', '')"
+            ))
+            .unwrap();
+        let resolved = store
+            .turn_tools(conversation, None, vec!["builtin-web-search".into()], None)
             .unwrap();
         assert_eq!(resolved.skill_ids, vec!["sk-1".to_string()]);
-        assert_eq!(resolved.unsupported, vec!["shell".to_string()]);
+        assert_eq!(resolved.unsupported_skills, vec!["shell".to_string()]);
 
         let call = |id: &str, args: serde_json::Value| {
             sse(&[

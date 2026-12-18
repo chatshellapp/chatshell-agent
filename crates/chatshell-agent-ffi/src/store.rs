@@ -632,6 +632,40 @@ impl From<chatshell_agent_core::store::turn_settings::TurnSettings> for TurnSett
     }
 }
 
+/// What a turn offers the model, resolved by the core from the
+/// conversation's selections and the active assistant (see
+/// `ChatShellStore::turn_tools`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TurnToolSelection {
+    /// Builtin tool ids (`builtin-*`) the turn offers.
+    pub builtin_tool_ids: Vec<String>,
+    /// The same tools by their model-facing names (`web_search`, ...).
+    pub tool_names: Vec<String>,
+    /// MCP servers the turn connects (`TurnRequest.mcp_server_ids`).
+    pub mcp_server_ids: Vec<String>,
+    /// Skills in the turn's catalog (`TurnRequest.skill_ids`).
+    pub skill_ids: Vec<String>,
+    /// Names of skills left out because they need a tool this device lacks.
+    pub unsupported_skills: Vec<String>,
+}
+
+impl From<chatshell_agent_core::store::turn_tools::TurnTools> for TurnToolSelection {
+    fn from(t: chatshell_agent_core::store::turn_tools::TurnTools) -> Self {
+        Self {
+            tool_names: t
+                .builtin_tool_ids
+                .iter()
+                .filter_map(|id| chatshell_agent_core::store::tools::mobile_tool_name(id))
+                .map(str::to_string)
+                .collect(),
+            builtin_tool_ids: t.builtin_tool_ids,
+            mcp_server_ids: t.mcp_server_ids,
+            skill_ids: t.skill_ids,
+            unsupported_skills: t.unsupported_skills,
+        }
+    }
+}
+
 /// A conversation's compaction: the model's view replaces everything before
 /// `first_kept_message_id` with the summary (or the snapcompact archive).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -1123,7 +1157,8 @@ impl From<StoredSkill> for chatshell_agent_core::store::skill_rows::SkillRow {
 /// What a conversation without its own selections starts from.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct GlobalSelections {
-    /// Enabled MCP servers, by name.
+    /// Enabled tools: MCP servers by name, then builtin tools (the
+    /// conversation settings' `enabled_mcp_server_ids` holds both).
     pub mcp_server_ids: Vec<String>,
     /// Enabled skills, by name.
     pub skill_ids: Vec<String>,
@@ -1560,6 +1595,36 @@ impl ChatShellStore {
         Ok(blocking(async move {
             db.turn_settings(&conversation_id, assistant_id.as_deref())
                 .await
+        })?
+        .into())
+    }
+
+    /// What a turn in this conversation offers with `assistant_id` active:
+    /// the one rule every host uses. The phones run the mobile builtins
+    /// (`supported_tool_ids`, desktop ids); a skill is available when its
+    /// instructions are cached here. `supports_tool_use == Some(false)`
+    /// (the model cannot call tools) offers nothing.
+    pub fn turn_tools(
+        &self,
+        conversation_id: String,
+        assistant_id: Option<String>,
+        supported_tool_ids: Vec<String>,
+        supports_tool_use: Option<bool>,
+    ) -> Result<TurnToolSelection, StoreError> {
+        use chatshell_agent_core::store::turn_tools::ToolSupport;
+        use chatshell_agent_core::tools::skill::SkillCatalogEntry;
+        let db = self.db.clone();
+        Ok(blocking(async move {
+            db.turn_tools(
+                &conversation_id,
+                assistant_id.as_deref(),
+                ToolSupport {
+                    builtin_tool_ids: Some(&supported_tool_ids),
+                    supports_tool_use,
+                },
+                |skill| SkillCatalogEntry::stored(skill).is_some(),
+            )
+            .await
         })?
         .into())
     }
@@ -2582,6 +2647,54 @@ mod tests {
     fn open(dir: &tempfile::TempDir) -> Arc<ChatShellStore> {
         let path = dir.path().join("app.db").to_str().unwrap().to_string();
         open_chat_shell_store(path).unwrap()
+    }
+
+    #[test]
+    fn turn_tools_follow_the_conversations_selection() {
+        use chatshell_agent_core::store::tools::{
+            BUILTIN_BASH_ID, BUILTIN_WEB_FETCH_ID, BUILTIN_WEB_SEARCH_ID, MOBILE_TOOLS,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let c1 = store.create_conversation(None, "t".into()).unwrap().id;
+        let mobile: Vec<String> = MOBILE_TOOLS.iter().map(|(id, _)| id.to_string()).collect();
+
+        // No row: the global selection, which includes the builtins.
+        let fresh = store
+            .turn_tools(c1.clone(), None, mobile.clone(), None)
+            .unwrap();
+        let mut names = fresh.tool_names.clone();
+        names.sort();
+        assert_eq!(names, ["ask_user", "web_fetch", "web_search"]);
+        let global = store.global_selections().unwrap();
+        assert!(
+            global
+                .mcp_server_ids
+                .iter()
+                .any(|id| id == BUILTIN_WEB_SEARCH_ID)
+        );
+
+        // A selection made elsewhere (desktop: search and bash only).
+        store
+            .execute_sql(format!(
+                "INSERT INTO conversation_settings (conversation_id, enabled_mcp_server_ids, \
+                 updated_at) VALUES ('{c1}', '[\"{BUILTIN_WEB_SEARCH_ID}\",\"{BUILTIN_BASH_ID}\"]', '')"
+            ))
+            .unwrap();
+        let picked = store
+            .turn_tools(c1.clone(), None, mobile.clone(), None)
+            .unwrap();
+        assert_eq!(picked.builtin_tool_ids, [BUILTIN_WEB_SEARCH_ID]);
+        assert_eq!(picked.tool_names, ["web_search"]);
+        assert!(
+            !picked
+                .builtin_tool_ids
+                .iter()
+                .any(|id| id == BUILTIN_WEB_FETCH_ID)
+        );
+
+        let none = store.turn_tools(c1, None, mobile, Some(false)).unwrap();
+        assert!(none.builtin_tool_ids.is_empty() && none.tool_names.is_empty());
     }
 
     #[test]

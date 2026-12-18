@@ -5,12 +5,12 @@
 
 use std::sync::Arc;
 
-use chatshell_agent_core::conversation::skills::{TurnSkills, skills_in_order};
+use chatshell_agent_core::conversation::skills::TurnSkills;
 use chatshell_agent_core::store::Database;
 use chatshell_agent_core::store::skill_file::SkillFile;
-use chatshell_agent_core::tools::{SkillFileContent, SkillFileReader, StoredSkillCatalog};
+use chatshell_agent_core::tools::{SkillFileContent, SkillFileReader};
 
-use crate::store::{ChatShellStore, StoreError, blocking};
+use crate::store::ChatShellStore;
 
 /// The builtin tools the mobile apps run, by desktop tool id
 /// (`builtin-web-search`) to model-facing name (`web_search`).
@@ -73,17 +73,6 @@ impl SkillFileReader for ForeignSkillFiles {
     }
 }
 
-/// A conversation's skill catalog (desktop `agent_streaming`'s rules).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct SkillResolution {
-    /// Skills to pass in `TurnRequest.skill_ids`, in catalog order.
-    pub skill_ids: Vec<String>,
-    /// Tool ids those skills require (switch them on for the turn).
-    pub required_tool_ids: Vec<String>,
-    /// Names of skills left out because they need a tool this host lacks.
-    pub unsupported: Vec<String>,
-}
-
 /// The app's skills as core's `skill` tool sees them. Keep one; pass it to
 /// `ChatShellSession.start_turn`.
 #[derive(uniffi::Object)]
@@ -101,24 +90,6 @@ impl SkillLibrary {
         Arc::new(Self {
             db: store.db(),
             files: files.map(|f| Arc::new(ForeignSkillFiles(f)) as Arc<dyn SkillFileReader>),
-        })
-    }
-
-    /// The catalog over `skill_ids` (the assistant's, then the
-    /// conversation's): skills offered to the model with instructions on
-    /// this device, whose required tools are all in `supported_tool_ids`.
-    pub fn resolve(
-        &self,
-        skill_ids: Vec<String>,
-        supported_tool_ids: Vec<String>,
-    ) -> Result<SkillResolution, StoreError> {
-        let db = self.db.clone();
-        let skills = blocking(async move { Ok(skills_in_order(&db, &skill_ids).await) })?;
-        let catalog = StoredSkillCatalog::resolve(&skills, Some(&supported_tool_ids));
-        Ok(SkillResolution {
-            skill_ids: catalog.skill_ids,
-            required_tool_ids: catalog.required_tool_ids,
-            unsupported: catalog.unsupported,
         })
     }
 }

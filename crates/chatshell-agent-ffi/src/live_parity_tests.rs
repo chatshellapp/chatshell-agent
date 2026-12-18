@@ -536,9 +536,7 @@ fn live_a_stored_skill_and_its_file_load_through_the_core() {
             deleted_at: None,
         })
         .unwrap();
-    let resolved = f.skills.resolve(vec!["sk-release".into()], vec![]).unwrap();
-    assert_eq!(resolved.skill_ids, vec!["sk-release".to_string()]);
-    *f.skill_ids.lock().unwrap() = resolved.skill_ids;
+    *f.skill_ids.lock().unwrap() = vec!["sk-release".to_string()];
 
     let events = f.turn(
         "Use the `release-notes` skill (load it with the `skill` tool, then read the file it \

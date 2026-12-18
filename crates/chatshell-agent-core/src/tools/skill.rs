@@ -93,43 +93,73 @@ pub struct StoredSkillCatalog {
     pub unsupported: Vec<String>,
 }
 
-impl StoredSkillCatalog {
-    /// Desktop `agent_streaming`'s catalog over `skills` (assistant skills,
-    /// then the conversation's): offered to the model, instructions present,
-    /// every required tool in `supported_tool_ids` when given (else listed
-    /// in `unsupported`), the first skill of a name kept.
-    pub fn resolve(skills: &[Skill], supported_tool_ids: Option<&[String]>) -> Self {
-        let mut catalog = Self::default();
-        let mut seen_ids = std::collections::HashSet::new();
-        let mut seen_names = std::collections::HashSet::new();
-        for skill in skills {
-            if !seen_ids.insert(skill.id.as_str()) || !skill.offered_to_model() {
-                continue;
-            }
-            let Some(entry) = SkillCatalogEntry::stored(skill) else {
-                continue;
-            };
-            if let Some(supported) = supported_tool_ids
-                && !skill
-                    .required_tool_ids
-                    .iter()
-                    .all(|id| supported.contains(id))
-            {
-                catalog.unsupported.push(skill.name.clone());
-                continue;
-            }
-            if !seen_names.insert(skill.name.as_str()) {
-                continue;
-            }
-            catalog.entries.push(entry);
-            catalog.skill_ids.push(skill.id.clone());
-            for id in &skill.required_tool_ids {
-                if !catalog.required_tool_ids.contains(id) {
-                    catalog.required_tool_ids.push(id.clone());
-                }
+/// The skills a turn keeps out of the ones it was given, and what they need.
+#[derive(Debug, Clone, Default)]
+pub struct SkillSelection {
+    /// The kept skills, in the order given.
+    pub skills: Vec<Skill>,
+    /// Tool ids the kept skills require, first-seen order.
+    pub required_tool_ids: Vec<String>,
+    /// Names of skills left out because they need a tool the host lacks.
+    pub unsupported: Vec<String>,
+}
+
+/// The catalog rule every host follows, over `skills` (the assistant's,
+/// then the conversation's): each id once, offered to the model, `available`
+/// on this device (instructions or files present), every required tool in
+/// `supported_tool_ids` when given (else listed in `unsupported`), and the
+/// first skill of a name kept.
+pub fn select_skills(
+    skills: &[Skill],
+    supported_tool_ids: Option<&[String]>,
+    available: impl Fn(&Skill) -> bool,
+) -> SkillSelection {
+    let mut selection = SkillSelection::default();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_names = std::collections::HashSet::new();
+    for skill in skills {
+        if !seen_ids.insert(skill.id.as_str()) || !skill.offered_to_model() || !available(skill) {
+            continue;
+        }
+        if let Some(supported) = supported_tool_ids
+            && !skill
+                .required_tool_ids
+                .iter()
+                .all(|id| supported.contains(id))
+        {
+            selection.unsupported.push(skill.name.clone());
+            continue;
+        }
+        if !seen_names.insert(skill.name.as_str()) {
+            continue;
+        }
+        for id in &skill.required_tool_ids {
+            if !selection.required_tool_ids.contains(id) {
+                selection.required_tool_ids.push(id.clone());
             }
         }
-        catalog
+        selection.skills.push(skill.clone());
+    }
+    selection
+}
+
+impl StoredSkillCatalog {
+    /// [`select_skills`] over stored skills: available when their
+    /// instructions are cached on this device.
+    pub fn resolve(skills: &[Skill], supported_tool_ids: Option<&[String]>) -> Self {
+        let selection = select_skills(skills, supported_tool_ids, |skill| {
+            SkillCatalogEntry::stored(skill).is_some()
+        });
+        Self {
+            entries: selection
+                .skills
+                .iter()
+                .filter_map(SkillCatalogEntry::stored)
+                .collect(),
+            skill_ids: selection.skills.iter().map(|s| s.id.clone()).collect(),
+            required_tool_ids: selection.required_tool_ids,
+            unsupported: selection.unsupported,
+        }
     }
 }
 

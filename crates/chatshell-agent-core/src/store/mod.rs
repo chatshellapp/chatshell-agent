@@ -44,6 +44,7 @@ pub mod tool_rows;
 pub mod tools;
 mod translation_history;
 pub mod turn_settings;
+pub mod turn_tools;
 mod users;
 
 pub use attachments::{
