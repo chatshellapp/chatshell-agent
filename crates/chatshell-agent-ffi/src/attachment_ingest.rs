@@ -31,6 +31,25 @@ impl From<ai::IngestKind> for AttachmentIngestKind {
     }
 }
 
+impl From<AttachmentIngestKind> for ai::IngestKind {
+    fn from(kind: AttachmentIngestKind) -> Self {
+        match kind {
+            AttachmentIngestKind::Image => Self::Image,
+            AttachmentIngestKind::Text => Self::Text,
+            AttachmentIngestKind::Data => Self::Data,
+            AttachmentIngestKind::Pdf => Self::Pdf,
+            AttachmentIngestKind::Office => Self::Office,
+            AttachmentIngestKind::Video => Self::Video,
+        }
+    }
+}
+
+/// The largest file of this kind that ingest accepts, in bytes.
+#[uniffi::export]
+pub fn attachment_size_limit(kind: AttachmentIngestKind) -> u64 {
+    ai::size_limit(kind.into()) as u64
+}
+
 /// How a file name classifies.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct AttachmentClass {
