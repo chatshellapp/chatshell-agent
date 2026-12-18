@@ -90,6 +90,7 @@ async fn completed_flag(finish_reason: &'static str, with_tools: bool) -> bool {
         stream_errors: StreamErrors::Log,
         ask_user: false,
         web: Default::default(),
+        read: None,
     };
     let executor: Option<Arc<dyn PlatformToolExecutor>> =
         with_tools.then(|| Arc::new(Unused) as Arc<dyn PlatformToolExecutor>);

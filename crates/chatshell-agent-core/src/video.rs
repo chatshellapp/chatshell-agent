@@ -1,15 +1,17 @@
-//! Video attachments through an optional ffmpeg.
+//! Video attachments.
 //!
-//! The model never receives video bytes. Reading a video returns ffprobe
+//! The model never receives video bytes. Reading a video returns its
 //! metadata plus a contact sheet: six frames spread over the duration,
 //! tiled 3x2 at 320 px wide, as one PNG. A timestamp selects a single
-//! full-size frame instead. Without ffmpeg/ffprobe the read says how to
-//! enable it. Hosts that cannot spawn processes (iOS) never reach this.
+//! full-size frame instead. Frames come from a [`VideoDecoder`]: desktop's
+//! is [`Ffmpeg`] (an optional install; without it the read says how to
+//! enable it), the phones supply their platform media APIs.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use image::{DynamicImage, GenericImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v", "webm", "mkv", "avi"];
@@ -58,6 +60,53 @@ impl VideoInfo {
             None => parts.push("no audio".to_string()),
         }
         parts.join(", ")
+    }
+}
+
+/// Decodes videos for the read tool.
+pub trait VideoDecoder: Send + Sync {
+    /// The video's metadata.
+    fn probe(&self, video: &Path) -> BoxFuture<'static, Result<VideoInfo, String>>;
+    /// One frame at `seconds` as an encoded image (PNG or JPEG), scaled to
+    /// `width` pixels wide when set.
+    fn frame(
+        &self,
+        video: &Path,
+        seconds: f64,
+        width: Option<u32>,
+    ) -> BoxFuture<'static, Result<Vec<u8>, String>>;
+}
+
+/// Desktop's decoder: the installed ffmpeg and ffprobe.
+pub struct Ffmpeg {
+    ffmpeg: PathBuf,
+    ffprobe: PathBuf,
+}
+
+impl Ffmpeg {
+    /// Both tools when installed (see [`find_tool`]).
+    pub fn find() -> Option<Self> {
+        Some(Self {
+            ffmpeg: find_tool("ffmpeg")?,
+            ffprobe: find_tool("ffprobe")?,
+        })
+    }
+}
+
+impl VideoDecoder for Ffmpeg {
+    fn probe(&self, video: &Path) -> BoxFuture<'static, Result<VideoInfo, String>> {
+        let (ffprobe, video) = (self.ffprobe.clone(), video.to_path_buf());
+        Box::pin(async move { probe(&ffprobe, &video).await })
+    }
+
+    fn frame(
+        &self,
+        video: &Path,
+        seconds: f64,
+        width: Option<u32>,
+    ) -> BoxFuture<'static, Result<Vec<u8>, String>> {
+        let (ffmpeg, video) = (self.ffmpeg.clone(), video.to_path_buf());
+        Box::pin(async move { frame_at(&ffmpeg, &video, seconds, width).await })
     }
 }
 
@@ -267,11 +316,15 @@ pub async fn frame_at(
 }
 
 /// The contact sheet PNG for a video of `duration` seconds.
-pub async fn contact_sheet(ffmpeg: &Path, video: &Path, duration: f64) -> Result<Vec<u8>, String> {
+pub async fn contact_sheet(
+    decoder: &dyn VideoDecoder,
+    video: &Path,
+    duration: f64,
+) -> Result<Vec<u8>, String> {
     let mut frames = Vec::new();
     for time in sheet_times(duration, SHEET_FRAMES) {
-        let png = frame_at(ffmpeg, video, time, Some(TILE_WIDTH)).await?;
-        frames.push(image::load_from_memory(&png).map_err(|e| e.to_string())?);
+        let encoded = decoder.frame(video, time, Some(TILE_WIDTH)).await?;
+        frames.push(image::load_from_memory(&encoded).map_err(|e| e.to_string())?);
     }
     compose_sheet(&frames, SHEET_COLUMNS, TILE_WIDTH)
         .ok_or_else(|| "could not compose frames".into())
@@ -355,7 +408,8 @@ mod tests {
         run(&ffmpeg, &args).await.unwrap();
         let info = probe(&ffprobe, &clip).await.unwrap();
         assert_eq!((info.width, info.height), (Some(320), Some(240)));
-        let sheet = contact_sheet(&ffmpeg, &clip, info.duration_secs.unwrap())
+        let decoder = Ffmpeg { ffmpeg, ffprobe };
+        let sheet = contact_sheet(&decoder, &clip, info.duration_secs.unwrap())
             .await
             .unwrap();
         assert!(sheet.starts_with(b"\x89PNG"));

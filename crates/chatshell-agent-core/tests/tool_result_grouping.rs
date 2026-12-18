@@ -126,6 +126,7 @@ async fn wire_messages(messages: Vec<ChatMessage>) -> Vec<Value> {
         stream_errors: StreamErrors::Log,
         ask_user: false,
         web: Default::default(),
+        read: None,
     };
     let observer: RequestObserver = Arc::new(|_| {});
     tokio::time::timeout(

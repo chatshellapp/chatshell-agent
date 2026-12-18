@@ -3,6 +3,7 @@ mod android_tls;
 mod ask_user;
 mod attachment_ingest;
 mod attachment_projection;
+mod attachment_reader;
 mod auto_review;
 mod conversation_title;
 mod conversions;
@@ -28,6 +29,7 @@ mod translation;
 mod visual;
 mod web;
 
+pub use attachment_reader::*;
 pub use mcp::*;
 pub use model_capabilities::*;
 pub use providers::*;

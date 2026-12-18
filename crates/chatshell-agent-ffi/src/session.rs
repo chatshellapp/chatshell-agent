@@ -663,6 +663,7 @@ impl From<TurnRequest> for CoreTurnRequest {
             stream_errors: chatshell_agent_core::conversation::StreamErrors::Log,
             ask_user: value.ask_user,
             web: Default::default(),
+            read: None,
         }
     }
 }
@@ -687,7 +688,8 @@ impl ChatShellSession {
     /// Start a turn; `platform_tools` runs the request's platform tools,
     /// `mcp` connects the request's MCP servers (core runs their tools),
     /// `skills` serves the request's skills, `web` offers core's
-    /// `web_search` and `web_fetch` tools, and events arrive on `listener`
+    /// `web_search` and `web_fetch` tools, `read` offers core's `read` tool
+    /// over the conversation's attachments, and events arrive on `listener`
     /// (text and reasoning deltas joined per frame, see `delta_batch`). With
     /// `reply`, the turn saves its reply as it runs and reports
     /// `ReplyRecorded` before its terminal event.
@@ -701,6 +703,7 @@ impl ChatShellSession {
         skills: Option<Arc<crate::skills::SkillLibrary>>,
         reply: Option<Arc<crate::store::ReplyRecording>>,
         web: Option<Arc<crate::web::WebTools>>,
+        read: Option<Arc<crate::attachment_reader::AttachmentReader>>,
         listener: Arc<dyn TurnListener>,
     ) -> Arc<TurnHandle> {
         let permission = request.permission.clone().map(Into::into);
@@ -726,6 +729,7 @@ impl ChatShellSession {
         if let Some(web) = &web {
             request.web = web.turn_tools();
         }
+        request.read = read.map(|reader| reader.tool());
         let handle = self.inner.start_recorded_turn(
             request,
             permission,
@@ -1016,6 +1020,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             listener.clone(),
         );
         wait_finished(&handle, &listener);
@@ -1173,6 +1178,7 @@ mod tests {
             None,
             Some(store.record_reply(reply.id.clone())),
             None,
+            None,
             listener.clone(),
         );
         wait_finished(&handle, &listener);
@@ -1265,6 +1271,7 @@ mod tests {
                 ask_user: false,
             },
             Arc::new(NoTools),
+            None,
             None,
             None,
             None,
@@ -1396,6 +1403,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             listener.clone(),
         );
         for _ in 0..1000 {
@@ -1523,6 +1531,7 @@ mod tests {
                 ask_user: true,
             },
             Arc::new(Recording(Mutex::new(Vec::new()))),
+            None,
             None,
             None,
             None,
@@ -1673,6 +1682,7 @@ mod tests {
             None,
             None,
             Some(web),
+            None,
             listener.clone(),
         );
         for _ in 0..1000 {
@@ -1925,6 +1935,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             listener.clone(),
         );
         for _ in 0..1000 {
@@ -2099,6 +2110,7 @@ mod tests {
             Arc::new(Recording(Mutex::new(Vec::new()))),
             None,
             Some(library),
+            None,
             None,
             None,
             listener.clone(),

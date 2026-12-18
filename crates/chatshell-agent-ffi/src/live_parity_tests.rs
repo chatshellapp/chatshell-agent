@@ -258,6 +258,7 @@ impl Fixture {
             Some(self.skills.clone()),
             None,
             None,
+            None,
             recorder.clone(),
         );
         let deadline = Instant::now() + Duration::from_secs(600);

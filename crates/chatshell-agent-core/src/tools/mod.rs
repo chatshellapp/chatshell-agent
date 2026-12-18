@@ -10,6 +10,7 @@ pub mod bash;
 pub mod bash_output;
 pub mod bash_sandbox;
 pub mod bash_session_manager;
+pub mod conversation_references;
 pub mod edit;
 pub mod glob;
 pub mod grep;

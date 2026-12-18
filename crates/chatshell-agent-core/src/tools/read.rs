@@ -25,6 +25,17 @@ const MAX_IMAGE_SIZE: u64 = 20 * 1024 * 1024; // 20 MB
 /// Raw-bytes cap for non-image URL reads (text, JSON, XML, …).
 const MAX_URL_TEXT_BYTES: usize = 100 * 1024;
 
+/// What a [`ReadTool::references_only`] tool tells the model.
+const REFERENCES_ONLY_DESCRIPTION: &str = "Read a file attached to this conversation, by the \
+    attachment://... reference given in the conversation. Text files return their content with \
+    line numbers (\"offset\"/\"limit\" select lines; a negative offset counts from the end). \
+    PDFs return their text; \"pages\" selects 1-based pages (\"3\", \"1-5\", \"1,4,7\"), and \
+    pages without a text layer (scans) return their page image. .docx/.pptx return Markdown; \
+    .xlsx/.xlsm return a bounded TSV view with a sheet list (\"sheet\" and \"range\" page it, \
+    \"formulas\" shows formulas). Images return their pixels; videos return a contact sheet \
+    (\"time\" selects one frame). For an image, a video frame or one scanned PDF page, \
+    \"question\" returns a text answer from a vision model instead of the image.";
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReadArgs {
     /// Absolute path to the file to read
@@ -112,6 +123,28 @@ pub struct ReadTool {
     /// references fail with an explanation.
     #[serde(skip, default)]
     references: Option<Arc<dyn ReferenceResolver>>,
+    /// Hosts without a workspace (the phones) read only conversation
+    /// references: plain paths are refused and the tool describes itself
+    /// as an attachment reader.
+    #[serde(skip, default)]
+    references_only: bool,
+    /// Host video decoder; `None` uses an installed ffmpeg.
+    #[serde(skip, default)]
+    video: Option<Arc<dyn crate::video::VideoDecoder>>,
+}
+
+impl std::fmt::Debug for ReadTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadTool")
+            .field("project_root", &self.project_root)
+            .field("main_model_vision", &self.main_model_vision)
+            .field("image_question", &self.image_question.is_some())
+            .field("url_fetcher", &self.url_fetcher.is_some())
+            .field("references", &self.references.is_some())
+            .field("references_only", &self.references_only)
+            .field("video", &self.video.is_some())
+            .finish()
+    }
 }
 
 impl Default for ReadTool {
@@ -129,6 +162,8 @@ impl ReadTool {
             main_model_vision: None,
             url_fetcher: None,
             references: None,
+            references_only: false,
+            video: None,
         }
     }
 
@@ -170,6 +205,21 @@ impl ReadTool {
     /// resolver.
     pub fn with_reference_resolver(mut self, resolver: Arc<dyn ReferenceResolver>) -> Self {
         self.references = Some(resolver);
+        self
+    }
+
+    /// Decode videos through the host (the phones' media APIs) instead of
+    /// an installed ffmpeg.
+    pub fn with_video_decoder(mut self, decoder: Arc<dyn crate::video::VideoDecoder>) -> Self {
+        self.video = Some(decoder);
+        self
+    }
+
+    /// Read only conversation references (`attachment://…`): for hosts
+    /// with no workspace, where a plain path names nothing the model may
+    /// read. URL reads still follow the [`Self::with_url_fetcher`] gate.
+    pub fn references_only(mut self) -> Self {
+        self.references_only = true;
         self
     }
 
@@ -244,12 +294,14 @@ impl ReadTool {
         question: Option<&str>,
     ) -> Result<String, ReadError> {
         use crate::video;
-        let (Some(ffmpeg), Some(ffprobe)) =
-            (video::find_tool("ffmpeg"), video::find_tool("ffprobe"))
-        else {
-            return Ok(video::missing_tools_message());
+        let decoder: Arc<dyn video::VideoDecoder> = match &self.video {
+            Some(decoder) => decoder.clone(),
+            None => match video::Ffmpeg::find() {
+                Some(ffmpeg) => Arc::new(ffmpeg),
+                None => return Ok(video::missing_tools_message()),
+            },
         };
-        let info = match video::probe(&ffprobe, path).await {
+        let info = match decoder.probe(path).await {
             Ok(info) => info,
             Err(e) => return Ok(format!("[Video] Could not read the video: {e}")),
         };
@@ -269,7 +321,7 @@ impl ReadTool {
                         video::format_timestamp(duration)
                     )));
                 }
-                let frame = video::frame_at(&ffmpeg, path, seconds, None).await;
+                let frame = decoder.frame(path, seconds, None).await;
                 (
                     format!("frame at {}", video::format_timestamp(seconds)),
                     frame,
@@ -278,9 +330,9 @@ impl ReadTool {
             None => {
                 let duration = info.duration_secs.unwrap_or(0.0);
                 let sheet = if duration > 0.0 {
-                    video::contact_sheet(&ffmpeg, path, duration).await
+                    video::contact_sheet(decoder.as_ref(), path, duration).await
                 } else {
-                    video::frame_at(&ffmpeg, path, 0.0, Some(960)).await
+                    decoder.frame(path, 0.0, Some(960)).await
                 };
                 (
                     "contact sheet: 6 frames spread over the video, left to right, top to bottom"
@@ -293,8 +345,13 @@ impl ReadTool {
             Ok(png) => png,
             Err(e) => return Ok(format!("{header}\nCould not extract frames: {e}")),
         };
+        // A host decoder may hand back JPEG frames.
+        let (ext, mime) = match image::guess_format(&png) {
+            Ok(image::ImageFormat::Jpeg) => ("jpg", "image/jpeg"),
+            _ => ("png", "image/png"),
+        };
         if let Some(question) = question {
-            let image = build_loaded_image(png, "png")?;
+            let image = build_loaded_image(png, ext)?;
             let answer = self
                 .answer_image_question_bytes(image, &path.display().to_string(), question)
                 .await?;
@@ -313,7 +370,7 @@ impl ReadTool {
         }
         let (bytes, mime) = match crate::image_fit::fit_image(&png) {
             Ok(fitted) => (fitted.bytes, fitted.mime_type),
-            Err(_) => (png, "image/png".to_string()),
+            Err(_) => (png, mime.to_string()),
         };
         Ok(format!(
             "{header} ({label}; use \"time\" for a single full-size frame)\ndata:{mime};base64,{}",
@@ -640,6 +697,9 @@ impl Tool for ReadTool {
     type Output = String;
 
     fn description(&self) -> String {
+        if self.references_only {
+            return REFERENCES_ONLY_DESCRIPTION.to_string();
+        }
         "Read the contents of a file from the filesystem, a remote URL, or a \
                 conversation reference (attachment://... for chat attachments, \
                 tool-output://... for saved tool output). \
@@ -670,7 +730,11 @@ impl Tool for ReadTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Absolute path to a local file, an HTTP/HTTPS URL, or a reference given in the conversation (attachment://..., tool-output://...)"
+                    "description": if self.references_only {
+                        "A reference given in the conversation (attachment://...)"
+                    } else {
+                        "Absolute path to a local file, an HTTP/HTTPS URL, or a reference given in the conversation (attachment://..., tool-output://...)"
+                    }
                 },
                 "offset": {
                     "type": "number",
@@ -744,6 +808,7 @@ impl Tool for ReadTool {
         // tool output); that grant replaces the private-directory floor.
         // Every other path goes through the read policy.
         let resolved;
+        let is_reference = reference_scheme(&args.path).is_some();
         let path = if let Some(scheme) = reference_scheme(&args.path) {
             let Some(resolver) = self.references.as_ref() else {
                 return Err(ReadError(format!(
@@ -754,6 +819,13 @@ impl Tool for ReadTool {
             };
             resolved = resolver.resolve(&args.path).await.map_err(ReadError)?;
             resolved.as_path()
+        } else if self.references_only {
+            return Err(ReadError(format!(
+                "Only files attached to this conversation can be read here; pass \
+                 the attachment://... reference given in the conversation, not \
+                 a path: {}",
+                args.path
+            )));
         } else {
             let path = std::path::Path::new(&args.path);
             path_policy::check_read(path, self.project_root.as_deref()).map_err(ReadError)?;
@@ -843,15 +915,32 @@ impl Tool for ReadTool {
             return read_office(self.fs.as_ref(), path, &ext, &args);
         }
 
-        read_text(self.fs.as_ref(), path, &args)
+        read_text(self.fs.as_ref(), path, &args, is_reference)
     }
 }
 
 /// Read a text file with line numbers and offset/limit support.
-fn read_text(fs: &dyn Fs, path: &std::path::Path, args: &ReadArgs) -> Result<String, ReadError> {
+///
+/// An attachment (a conversation reference) is decoded like attachment
+/// ingest does: UTF-8, then BOM-marked UTF-16, then Latin-1. A workspace
+/// file stays strict UTF-8, since the edit tool writes back what was read.
+fn read_text(
+    fs: &dyn Fs,
+    path: &std::path::Path,
+    args: &ReadArgs,
+    attachment: bool,
+) -> Result<String, ReadError> {
     let raw_bytes = fs
         .read(path)
         .map_err(|e| ReadError(format!("Failed to read file: {}", e)))?;
+
+    let utf16_bom = raw_bytes.starts_with(&[0xFF, 0xFE]) || raw_bytes.starts_with(&[0xFE, 0xFF]);
+    if attachment && (utf16_bom || std::str::from_utf8(&raw_bytes).is_err()) {
+        let content = crate::attachment_ingest::decode_text(&raw_bytes);
+        if !content.contains('\0') {
+            return Ok(number_lines(path, args, content));
+        }
+    }
 
     let check_len = raw_bytes.len().min(BINARY_CHECK_SIZE);
     if raw_bytes[..check_len].contains(&0) {
@@ -872,6 +961,12 @@ fn read_text(fs: &dyn Fs, path: &std::path::Path, args: &ReadArgs) -> Result<Str
         ))
     })?;
 
+    Ok(number_lines(path, args, content))
+}
+
+/// `content` with line numbers, the offset/limit window, the edit anchor and
+/// the recovery footers.
+fn number_lines(path: &std::path::Path, args: &ReadArgs, content: String) -> String {
     // Mint the content anchor for the edit tool ([path#TAG] protocol).
     let anchor_header = crate::anchor_store::record_anchor(path, &content)
         .map(|tag| format!("{}\n", crate::edit_anchor::tag_header(&args.path, &tag)));
@@ -949,7 +1044,7 @@ fn read_text(fs: &dyn Fs, path: &std::path::Path, args: &ReadArgs) -> Result<Str
         total_lines
     );
 
-    Ok(output)
+    output
 }
 
 /// Image bytes plus the shared `[Image: …]` metadata header.
@@ -1536,7 +1631,7 @@ mod tests {
             }
         }
         let args: ReadArgs = serde_json::from_value(serde_json::Value::Object(map)).unwrap();
-        read_text(&StdFs, path, &args).unwrap()
+        read_text(&StdFs, path, &args, false).unwrap()
     }
 
     #[test]
@@ -2261,6 +2356,158 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Not an attachment"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn references_only_refuses_plain_paths_and_reads_references() {
+        let (_dir, path) = write_temp("first\nsecond\n");
+        let resolver = MapResolver(
+            [("attachment://abc.txt".to_string(), path.clone())]
+                .into_iter()
+                .collect(),
+        );
+        let tool = ReadTool::new()
+            .with_reference_resolver(std::sync::Arc::new(resolver))
+            .references_only();
+
+        let out = call_read(&tool, reference_args("attachment://abc.txt"))
+            .await
+            .unwrap();
+        assert!(out.contains("second"), "{out}");
+
+        // The same file by its path is refused before any policy check.
+        let err = call_read(&tool, reference_args(&path.to_string_lossy()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Only files attached"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn attachments_decode_utf16_and_latin1_but_workspace_files_stay_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let utf16 = dir.path().join("notes.txt");
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "caf\u{e9} notes\nline two".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&utf16, &bytes).unwrap();
+        let latin1 = dir.path().join("old.txt");
+        std::fs::write(&latin1, b"caf\xe9\n").unwrap();
+        let resolver = MapResolver(
+            [
+                ("attachment://notes.txt".to_string(), utf16.clone()),
+                ("attachment://old.txt".to_string(), latin1.clone()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let tool = ReadTool::new().with_reference_resolver(std::sync::Arc::new(resolver));
+
+        let out = call_read(&tool, reference_args("attachment://notes.txt"))
+            .await
+            .unwrap();
+        assert!(out.contains("caf\u{e9} notes"), "{out}");
+        assert!(out.contains("     2\tline two"), "{out}");
+        let out = call_read(&tool, reference_args("attachment://old.txt"))
+            .await
+            .unwrap();
+        assert!(out.contains("caf\u{e9}"), "{out}");
+
+        // The same bytes as a workspace file keep the strict reading.
+        let err = call_read(&tool, reference_args(&utf16.to_string_lossy()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Binary file"), "{err}");
+    }
+
+    /// A host decoder (the phones' media APIs) answering with JPEG frames.
+    struct FakeDecoder;
+
+    impl crate::video::VideoDecoder for FakeDecoder {
+        fn probe(
+            &self,
+            _video: &std::path::Path,
+        ) -> BoxFuture<'static, Result<crate::video::VideoInfo, String>> {
+            Box::pin(async {
+                Ok(crate::video::VideoInfo {
+                    duration_secs: Some(12.0),
+                    width: Some(64),
+                    height: Some(48),
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn frame(
+            &self,
+            _video: &std::path::Path,
+            _seconds: f64,
+            width: Option<u32>,
+        ) -> BoxFuture<'static, Result<Vec<u8>, String>> {
+            let width = width.unwrap_or(64);
+            Box::pin(async move {
+                let frame = image::DynamicImage::new_rgb8(width, width * 3 / 4);
+                let mut jpeg = Vec::new();
+                frame
+                    .write_to(
+                        &mut std::io::Cursor::new(&mut jpeg),
+                        image::ImageFormat::Jpeg,
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(jpeg)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn videos_decode_through_the_host_decoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.mp4");
+        std::fs::write(&clip, b"not decoded by the core").unwrap();
+        let resolver = MapResolver(
+            [("attachment://clip.mp4".to_string(), clip.clone())]
+                .into_iter()
+                .collect(),
+        );
+        let tool = ReadTool::new()
+            .with_reference_resolver(std::sync::Arc::new(resolver))
+            .with_video_decoder(std::sync::Arc::new(FakeDecoder))
+            .references_only();
+
+        let sheet = call_read(&tool, reference_args("attachment://clip.mp4"))
+            .await
+            .unwrap();
+        assert!(sheet.starts_with("[Video: 0:12, 64x48"), "{sheet}");
+        assert!(sheet.contains("contact sheet"), "{sheet}");
+        assert!(sheet.contains("data:image/"), "{sheet}");
+
+        let frame = call_read(
+            &tool,
+            ReadArgs {
+                time: Some("0:05".into()),
+                ..reference_args("attachment://clip.mp4")
+            },
+        )
+        .await
+        .unwrap();
+        assert!(frame.contains("frame at 0:05"), "{frame}");
+        assert!(frame.contains("data:image/jpeg;base64,"), "{frame}");
+    }
+
+    #[test]
+    fn references_only_describes_itself_as_an_attachment_reader() {
+        use rig::tool::Tool as _;
+        let tool = ReadTool::new().references_only();
+        let description = tool.description();
+        assert!(description.contains("attachment://"), "{description}");
+        assert!(!description.contains("filesystem"), "{description}");
+        let path = tool.parameters()["properties"]["path"]["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!path.contains("Absolute path"), "{path}");
+        // The full tool keeps its filesystem description.
+        assert!(ReadTool::new().description().contains("filesystem"));
     }
 
     #[tokio::test]

@@ -153,6 +153,9 @@ impl Session {
                 if let Some(tool) = &request.web.fetch {
                     core_tools.push(crate::tool_registry::dynamic_tool(tool.clone()));
                 }
+                if let Some(tool) = &request.read {
+                    core_tools.push(crate::tool_registry::dynamic_tool(tool.clone()));
+                }
                 if request.ask_user {
                     let emit: super::ask_user::AskUserEmitter = {
                         let observer = observer.clone();
@@ -568,6 +571,7 @@ mod tests {
                 stream_errors: crate::conversation::StreamErrors::Log,
                 ask_user: false,
                 web: Default::default(),
+                read: None,
             },
             None,
             None,
@@ -646,6 +650,7 @@ mod tests {
                 stream_errors: crate::conversation::StreamErrors::Log,
                 ask_user: false,
                 web: Default::default(),
+                read: None,
             },
             None,
             None,

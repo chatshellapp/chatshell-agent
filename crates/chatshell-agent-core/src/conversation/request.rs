@@ -40,6 +40,9 @@ pub struct TurnRequest {
     pub ask_user: bool,
     /// Core's `web_search` and `web_fetch` tools, over the host's browser.
     pub web: crate::tools::web::WebTools,
+    /// Core's `read` tool, set up by the host (the phones: references only,
+    /// over the conversation's attachments).
+    pub read: Option<crate::tools::read::ReadTool>,
 }
 
 /// Everything a host observes during a request turn.
@@ -364,6 +367,7 @@ mod tests {
             stream_errors: StreamErrors::Log,
             ask_user: false,
             web: Default::default(),
+            read: None,
         };
         let observer: RequestObserver = Arc::new(|_| {});
         let error = run_request(request, None, &CancellationToken::new(), observer)

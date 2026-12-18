@@ -42,3 +42,5 @@ rustls-platform-verifier = "0.7"
 chatshell-agent-core = { path = "../chatshell-agent-core", default-features = false, features = ["test-support"] }
 rmcp = { workspace = true, features = ["server", "transport-async-rw"] }
 tempfile = "3"
+image.workspace = true
+rig.workspace = true

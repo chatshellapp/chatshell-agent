@@ -255,6 +255,7 @@ impl GenerationJudge {
             stream_errors: StreamErrors::Caller,
             ask_user: false,
             web: Default::default(),
+            read: None,
         }
     }
 }
