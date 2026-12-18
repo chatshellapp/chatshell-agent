@@ -196,7 +196,27 @@ pub struct SearchOutput {
     /// Which engines failed before it, when any did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    pub results: Vec<SearchResult>,
+    pub results: Vec<SearchOutputResult>,
+}
+
+/// One result in a [`SearchOutput`], with the id the model cites it by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchOutputResult {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+impl From<SearchOutputResult> for SearchResult {
+    fn from(result: SearchOutputResult) -> Self {
+        Self {
+            title: result.title,
+            url: result.url,
+            snippet: result.snippet,
+        }
+    }
 }
 
 impl SearchOutput {
@@ -217,7 +237,16 @@ impl SearchOutput {
             query: query.to_string(),
             engine: engine.to_string(),
             note,
-            results: outcome.results.clone(),
+            results: outcome
+                .results
+                .iter()
+                .map(|r| SearchOutputResult {
+                    id: crate::citations::new_citation_id(),
+                    title: r.title.clone(),
+                    url: r.url.clone(),
+                    snippet: r.snippet.clone(),
+                })
+                .collect(),
         }
     }
 }
@@ -235,7 +264,7 @@ pub fn format_search_outcome(query: &str, outcome: &SearchOutcome) -> String {
 /// snippet, entries separated by a blank line).
 pub fn parse_search_output(output: &str) -> Vec<SearchResult> {
     if let Ok(parsed) = serde_json::from_str::<SearchOutput>(output) {
-        return parsed.results;
+        return parsed.results.into_iter().map(Into::into).collect();
     }
     let markdown = output.starts_with("## Search Results for:")
         || output.lines().any(|line| line.starts_with("### "));
@@ -590,6 +619,11 @@ pub fn format_fetch_output(
     // The fetch report lets the model retry in another mode instead of
     // trusting a page that silently came back incomplete.
     output.push_str(&format!("**URL:** {}\n", resource.url));
+    output.push_str(&format!(
+        "{}{}\n",
+        crate::citations::FETCH_CITATION_LABEL,
+        crate::citations::new_citation_id()
+    ));
     output.push_str(&format!("**Content Type:** {}\n", resource.mime_type));
     output.push_str(&format!(
         "**Content Format:** {}\n",
@@ -721,8 +755,13 @@ mod tests {
             )
             .await
             .unwrap();
+        let mut parsed = serde_json::from_str::<Value>(&output).unwrap();
+        // Each result carries a fresh citation id.
+        let id = parsed["results"][0]["id"].take();
+        assert!(id.as_str().is_some_and(|id| id.len() == 6), "{output}");
+        parsed["results"][0].as_object_mut().unwrap().remove("id");
         assert_eq!(
-            serde_json::from_str::<Value>(&output).unwrap(),
+            parsed,
             serde_json::json!({
                 "query": "rust",
                 "engine": "DuckDuckGo",
@@ -857,6 +896,12 @@ mod tests {
             .await
             .unwrap();
         assert!(output.starts_with("# Rendered\n\n"), "{output}");
+        // The page carries a citation id the model can cite.
+        let source = &crate::citations::citation_sources("web_fetch", &output)[0];
+        assert_eq!(
+            (source.title.as_str(), source.url.as_str()),
+            ("Rendered", url.as_str())
+        );
         assert!(
             output.contains("**Fetch:** mode=auto, tier=webview, escalated=false, partial=false"),
             "{output}"

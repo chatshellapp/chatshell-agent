@@ -5,6 +5,7 @@ pub mod attachment_ingest;
 pub mod attachment_projection;
 pub mod bash_ast;
 pub mod bash_security;
+pub mod citations;
 pub mod compaction;
 pub mod context_pruning;
 pub mod conversation;

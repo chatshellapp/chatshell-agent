@@ -212,6 +212,30 @@ pub fn parse_web_search_output(output: String) -> Vec<SearchResult> {
         .collect()
 }
 
+/// One tool call of a reply, for [`link_citations`].
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CitationToolCall {
+    pub tool_name: String,
+    pub output: Option<String>,
+}
+
+/// A reply's text for display: each `[cite:id]` marker becomes a numbered
+/// markdown link to the `web_search` result or `web_fetch` page it names,
+/// taken from the reply's own tool calls; unknown markers are dropped.
+#[uniffi::export]
+pub fn link_citations(content: String, tool_calls: Vec<CitationToolCall>) -> String {
+    let calls: Vec<core::citations::ToolOutput<'_>> = tool_calls
+        .iter()
+        .filter_map(|call| {
+            Some(core::citations::ToolOutput {
+                tool_name: &call.tool_name,
+                output: call.output.as_deref()?,
+            })
+        })
+        .collect();
+    core::citations::link_citations_for_calls(&content, &calls)
+}
+
 /// An engine that did not answer the query: "no results", or why its page
 /// did not load.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

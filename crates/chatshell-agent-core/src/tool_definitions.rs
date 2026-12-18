@@ -29,8 +29,10 @@ pub fn web_search_definition() -> ClientToolDefinition {
             Returns a list of relevant search results with titles, URLs, and snippets. \
             Engines fall back automatically when one is blocked or returns nothing; \
             the response names the engine that served the results. \
-            Use web_fetch on a result URL to read the full page."
-            .to_string(),
+            Use web_fetch on a result URL to read the full page. \
+            Each result has an id. "
+            .to_string()
+            + crate::citations::CITE_INSTRUCTION,
         parameters_json: serde_json::json!({
             "type": "object",
             "properties": {
@@ -73,8 +75,10 @@ pub fn web_fetch_definition() -> ClientToolDefinition {
             drops the part you need. \
             Long pages come back in parts: when the report says the page continues, call \
             again with the start_index it gives to keep reading. \
-            Direct image URLs are not extracted; call the read tool on the URL instead."
-            .to_string(),
+            Direct image URLs are not extracted; call the read tool on the URL instead. \
+            The report gives the page a citation id. "
+            .to_string()
+            + crate::citations::CITE_INSTRUCTION,
         parameters_json: serde_json::json!({
             "type": "object",
             "properties": {
