@@ -186,6 +186,28 @@ impl From<core::web_search_chain::SearchEngine> for SearchEngine {
     }
 }
 
+impl From<core::store::search_provider::SearchProvider> for SearchEngine {
+    fn from(value: core::store::search_provider::SearchProvider) -> Self {
+        core::web_search_chain::SearchEngine::from(value).into()
+    }
+}
+
+/// The engine used when the user has not chosen one, for an IANA timezone
+/// id: Bing in mainland-China timezones (DuckDuckGo and Yahoo are
+/// unreachable there), DuckDuckGo elsewhere. Desktop resolves the same
+/// default from the system timezone.
+#[uniffi::export]
+pub fn default_search_engine(time_zone: String) -> SearchEngine {
+    core::store::search_provider::SearchProvider::for_timezone(&time_zone).into()
+}
+
+/// The engine a stored setting id names ("duckduckgo", "yahoo", "bing",
+/// in any case); None for anything else.
+#[uniffi::export]
+pub fn search_engine_from_id(id: String) -> Option<SearchEngine> {
+    core::store::search_provider::SearchProvider::from_id(&id).map(Into::into)
+}
+
 /// The results page `engine` serves for `query`.
 #[uniffi::export]
 pub fn search_results_url(engine: SearchEngine, query: String) -> String {
@@ -533,6 +555,39 @@ mod fetch_chain_tests {
 #[cfg(test)]
 mod search_tests {
     use super::*;
+
+    #[test]
+    fn default_engine_follows_the_time_zone() {
+        assert_eq!(
+            default_search_engine("Asia/Shanghai".into()),
+            SearchEngine::Bing
+        );
+        assert_eq!(
+            default_search_engine("Asia/Kashgar".into()),
+            SearchEngine::Bing
+        );
+        assert_eq!(
+            default_search_engine("Europe/Berlin".into()),
+            SearchEngine::DuckDuckGo
+        );
+        assert_eq!(
+            default_search_engine(String::new()),
+            SearchEngine::DuckDuckGo
+        );
+    }
+
+    #[test]
+    fn engine_from_settings_id() {
+        assert_eq!(
+            search_engine_from_id("YAHOO".into()),
+            Some(SearchEngine::Yahoo)
+        );
+        assert_eq!(
+            search_engine_from_id("bing".into()),
+            Some(SearchEngine::Bing)
+        );
+        assert_eq!(search_engine_from_id("google".into()), None);
+    }
 
     const DDG_PAGE: &str = r#"<div class="result results_links web-result"><div class="links_main">
         <h2 class="result__title"><a class="result__a" href="https://www.rust-lang.org/">Rust</a></h2>
