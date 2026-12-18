@@ -362,6 +362,173 @@ pub fn image_annotation(images: &[(String, String)], tools_available: bool) -> S
     out
 }
 
+/// One attachment of the turn being sent, for [`project_files`] (the
+/// projection of hosts that send documents as separate file parts).
+#[derive(Debug, Clone, Copy)]
+pub struct ProjectFile<'a> {
+    pub name: &'a str,
+    pub mime_type: &'a str,
+    /// Extracted text (empty for containers without one).
+    pub content: &'a str,
+    /// Length of the original bytes, for binary documents.
+    pub byte_len: Option<usize>,
+    /// A binary document without a usable text layer.
+    pub opaque: bool,
+    /// `attachment://` reference of the stored copy, when it was stored.
+    pub reference: Option<&'a str>,
+    /// Attachments-relative storage path of the stored copy.
+    pub storage_path: Option<&'a str>,
+}
+
+/// What [`project_files`] sends for one file as a document part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineFile {
+    /// The file as attached (by index).
+    Keep(usize),
+    /// Text that replaces the file's content (a head preview, or a note
+    /// that the document cannot be read).
+    Text {
+        index: usize,
+        content: String,
+        mime_type: String,
+    },
+}
+
+/// A manifest entry with where the host stored the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedEntry {
+    pub entry: ManifestEntry,
+    /// Attachments-relative storage path (not rendered).
+    pub storage_path: String,
+}
+
+impl std::ops::Deref for ProjectedEntry {
+    type Target = ManifestEntry;
+
+    fn deref(&self) -> &ManifestEntry {
+        &self.entry
+    }
+}
+
+/// Split the turn's files into document parts and manifest entries.
+/// Files go to the manifest when the plan says so and they were stored;
+/// otherwise they inline (an unreadable binary as a note instead of
+/// vanishing from the prompt).
+pub fn project_files(
+    files: &[ProjectFile<'_>],
+    read_available: bool,
+) -> (Vec<InlineFile>, Vec<ProjectedEntry>) {
+    let plan_files: Vec<PlanFile<'_>> = files
+        .iter()
+        .map(|f| PlanFile {
+            name: f.name,
+            content: f.content,
+            opaque: f.opaque,
+        })
+        .collect();
+    let plans = plan(&plan_files, read_available);
+    let mut inline = Vec::new();
+    let mut manifest = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        let is_pdf = file.mime_type.eq_ignore_ascii_case("application/pdf");
+        let is_video = file.mime_type.to_ascii_lowercase().starts_with("video/");
+        if plans[index] != Projection::Inline
+            && let Some(path) = file.reference
+        {
+            let preview = match plans[index] {
+                Projection::Head { lines, total_lines } => {
+                    inline.push(InlineFile::Text {
+                        index,
+                        content: head_content(file.content, path, is_pdf, lines, total_lines),
+                        mime_type: file.mime_type.to_string(),
+                    });
+                    None
+                }
+                _ if file.opaque => None,
+                _ => Some(manifest_preview(file.name, file.content)),
+            };
+            manifest.push(ProjectedEntry {
+                entry: ManifestEntry {
+                    name: file.name.to_string(),
+                    mime_type: file.mime_type.to_string(),
+                    size: file.byte_len.unwrap_or(file.content.len()) as u64,
+                    path: path.to_string(),
+                    preview,
+                    bash_path: None,
+                    note: if is_pdf && file.opaque {
+                        Some(scanned_pdf_note(0))
+                    } else if is_video {
+                        Some(VIDEO_NOTE.to_string())
+                    } else {
+                        None
+                    },
+                },
+                storage_path: file.storage_path.unwrap_or_default().to_string(),
+            });
+            continue;
+        }
+        if file.opaque {
+            inline.push(InlineFile::Text {
+                index,
+                content: unreadable_document_note(file.name, file.mime_type),
+                mime_type: "text/plain".to_string(),
+            });
+            continue;
+        }
+        inline.push(InlineFile::Keep(index));
+    }
+    (inline, manifest)
+}
+
+/// Where data-file attachments are copied so bash can compute over them:
+/// the attachments store itself is a private read root.
+#[derive(Debug, Clone, Copy)]
+pub struct BashCopies<'a> {
+    pub attachments_dir: &'a std::path::Path,
+    pub target_dir: &'a std::path::Path,
+}
+
+impl BashCopies<'_> {
+    /// Copy `storage_path` (named `name`) into the target directory, once
+    /// (an existing copy of the same size is kept).
+    pub fn copy(&self, storage_path: &str, name: &str) -> Option<String> {
+        let source = self.attachments_dir.join(storage_path);
+        let stem = std::path::Path::new(storage_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file");
+        let prefix: String = stem.chars().take(8).collect();
+        let safe_name: String = name
+            .chars()
+            .map(|c| {
+                if c == '/' || c == '\\' || c.is_control() {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let target = self.target_dir.join(format!("{prefix}-{safe_name}"));
+        let current = std::fs::metadata(&target).ok().map(|m| m.len());
+        let wanted = std::fs::metadata(&source).ok()?.len();
+        if current != Some(wanted) {
+            std::fs::create_dir_all(self.target_dir).ok()?;
+            if let Err(e) = std::fs::copy(&source, &target) {
+                tracing::warn!("Could not copy attachment {name} for bash: {e}");
+                return None;
+            }
+        }
+        Some(target.to_string_lossy().into_owned())
+    }
+
+    /// Give every data-file entry a copy bash can open.
+    pub fn apply(&self, entries: &mut [ProjectedEntry]) {
+        for entry in entries.iter_mut().filter(|e| is_data_file(&e.entry.name)) {
+            entry.entry.bash_path = self.copy(&entry.storage_path, &entry.entry.name);
+        }
+    }
+}
+
 /// What kind of file a [`TurnFile`] is, as far as projection cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnFileKind {
@@ -473,6 +640,53 @@ pub fn project_turn(files: &[TurnFile<'_>], read_available: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_files_manifests_stored_large_files_and_notes_unreadable_ones() {
+        let big = "line\n".repeat(20_000);
+        let files = [
+            ProjectFile {
+                name: "small.txt",
+                mime_type: "text/plain",
+                content: "hello",
+                byte_len: None,
+                opaque: false,
+                reference: Some("attachment://a.txt"),
+                storage_path: Some("files/a.txt"),
+            },
+            ProjectFile {
+                name: "big.csv",
+                mime_type: "text/csv",
+                content: &big,
+                byte_len: None,
+                opaque: false,
+                reference: Some("attachment://b.csv"),
+                storage_path: Some("files/b.csv"),
+            },
+            ProjectFile {
+                name: "scan.docx",
+                mime_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                content: "",
+                byte_len: Some(10),
+                opaque: true,
+                reference: None,
+                storage_path: None,
+            },
+        ];
+        let (inline, manifest) = project_files(&files, true);
+        assert_eq!(inline[0], InlineFile::Keep(0));
+        assert!(
+            matches!(&inline[inline.len() - 1], InlineFile::Text { index: 2, mime_type, .. } if mime_type == "text/plain")
+        );
+        assert_eq!(manifest.len(), 1);
+        assert_eq!(manifest[0].path, "attachment://b.csv");
+        assert_eq!(manifest[0].storage_path, "files/b.csv");
+
+        // Without the read tool everything readable inlines.
+        let (inline, manifest) = project_files(&files[..2], false);
+        assert_eq!(inline, vec![InlineFile::Keep(0), InlineFile::Keep(1)]);
+        assert!(manifest.is_empty());
+    }
 
     fn file<'a>(name: &'a str, content: &'a str) -> PlanFile<'a> {
         PlanFile {
