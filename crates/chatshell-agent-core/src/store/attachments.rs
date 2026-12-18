@@ -20,6 +20,59 @@ pub struct MessageFileBytes<'a> {
     pub display_order: Option<i32>,
 }
 
+/// What a stored attachment holds, read back for a new request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredContent {
+    /// Image bytes.
+    Image(Vec<u8>),
+    /// A binary document (PDF, Office, video) with its text layer (PDFs
+    /// only; empty otherwise; the read tool parses the rest).
+    Document { text: String, bytes: Vec<u8> },
+    /// Text content (code, markdown, extracted PDF text).
+    Text(String),
+}
+
+/// How a stored attachment is read back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredKind {
+    Image,
+    /// Raw container bytes (Office documents, videos).
+    BinaryDocument,
+    /// Original PDF bytes; the text layer is extracted again.
+    Pdf,
+    /// Text content (code, markdown, extracted PDF text stored as `.txt`).
+    Text,
+}
+
+/// The kind of a stored attachment, by MIME type and stored extension.
+pub fn stored_kind(mime_type: &str, storage_path: &str) -> StoredKind {
+    if mime_type.to_ascii_lowercase().starts_with("image/") {
+        return StoredKind::Image;
+    }
+    let ext = std::path::Path::new(storage_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if crate::office::is_office_extension(&ext) || crate::video::is_video_extension(&ext) {
+        StoredKind::BinaryDocument
+    } else if ext == "pdf" {
+        StoredKind::Pdf
+    } else {
+        StoredKind::Text
+    }
+}
+
+/// One attachment of a stored message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAttachment {
+    pub file_name: String,
+    pub mime_type: String,
+    /// Attachments-relative storage path.
+    pub storage_path: String,
+    pub content: StoredContent,
+}
+
 /// Why a generated-image data URL could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum ImageDataUrlError {
@@ -237,6 +290,48 @@ impl Database {
         saved
     }
 
+    /// Read back the attachments of `message_id` from `attachments_dir`,
+    /// in display order. Files whose bytes are missing on this device (not
+    /// yet fetched by sync) are skipped with a warning.
+    pub async fn read_message_attachments(
+        &self,
+        attachments_dir: &std::path::Path,
+        message_id: &str,
+    ) -> Result<Vec<StoredAttachment>> {
+        let mut out = Vec::new();
+        for attachment in self.get_message_attachments(message_id).await? {
+            let UserAttachment::File(file) = attachment;
+            let path = attachments_dir.join(&file.storage_path);
+            let content = match stored_kind(&file.mime_type, &file.storage_path) {
+                StoredKind::Image => std::fs::read(&path).map(StoredContent::Image),
+                StoredKind::BinaryDocument => {
+                    std::fs::read(&path).map(|bytes| StoredContent::Document {
+                        text: String::new(),
+                        bytes,
+                    })
+                }
+                StoredKind::Pdf => std::fs::read(&path).map(|bytes| StoredContent::Document {
+                    text: crate::pdf_text::extract_pdf_text(&bytes).unwrap_or_default(),
+                    bytes,
+                }),
+                StoredKind::Text => std::fs::read_to_string(&path).map(StoredContent::Text),
+            };
+            match content {
+                Ok(content) => out.push(StoredAttachment {
+                    file_name: file.file_name,
+                    mime_type: file.mime_type,
+                    storage_path: file.storage_path,
+                    content,
+                }),
+                Err(e) => tracing::warn!(
+                    "Attachment {} is not available locally ({e}); continuing without it",
+                    file.file_name
+                ),
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn get_message_attachments(&self, message_id: &str) -> Result<Vec<UserAttachment>> {
         let rows = sqlx::query(
             "SELECT attachment_id, display_order
@@ -405,6 +500,74 @@ mod tests {
             .await;
         assert!(failed.is_err());
         assert_eq!(db.get_message_attachments(&msg).await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn stored_attachments_reenter_by_kind() {
+        assert_eq!(stored_kind("image/png", "files/a.png"), StoredKind::Image);
+        assert_eq!(
+            stored_kind(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "files/a.docx"
+            ),
+            StoredKind::BinaryDocument
+        );
+        // Text-only PDFs persist as `.txt`; PDFs with bytes as `.pdf`.
+        assert_eq!(
+            stored_kind("application/pdf", "files/a.txt"),
+            StoredKind::Text
+        );
+        assert_eq!(
+            stored_kind("application/pdf", "files/a.pdf"),
+            StoredKind::Pdf
+        );
+        assert_eq!(stored_kind("text/markdown", "files/a.md"), StoredKind::Text);
+        assert_eq!(
+            stored_kind("video/mp4", "files/a.mp4"),
+            StoredKind::BinaryDocument
+        );
+    }
+
+    #[tokio::test]
+    async fn read_message_attachments_reads_kinds_and_skips_missing() {
+        let (db, dir) = test_db().await;
+        let msg = message(&db, "files").await;
+        let root = dir.path().join("attachments");
+        let write = |path: &str, bytes: &[u8]| {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap())?;
+            std::fs::write(full, bytes)?;
+            Ok(())
+        };
+        for (name, mime, ext, bytes) in [
+            ("a.png", "image/png", "png", &b"\x89PNG"[..]),
+            ("notes.md", "text/markdown", "md", &b"# notes"[..]),
+            ("deck.pptx", "application/octet-stream", "pptx", &b"PK"[..]),
+        ] {
+            db.store_message_file(
+                MessageFileBytes {
+                    message_id: &msg,
+                    file_name: name,
+                    mime_type: mime,
+                    ext,
+                    bytes,
+                    display_order: None,
+                },
+                write,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        }
+        std::fs::remove_file(root.join(crate::blob_sync::file_storage_path(
+            &crate::blob_sync::blob_hash(b"PK"),
+            "pptx",
+        )))
+        .unwrap();
+        let read = db.read_message_attachments(&root, &msg).await.unwrap();
+        assert_eq!(read.len(), 2, "the missing pptx is skipped");
+        assert_eq!(read[0].content, StoredContent::Image(b"\x89PNG".to_vec()));
+        assert_eq!(read[1].content, StoredContent::Text("# notes".into()));
     }
 
     #[tokio::test]
