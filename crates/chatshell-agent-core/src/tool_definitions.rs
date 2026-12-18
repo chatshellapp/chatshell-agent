@@ -71,6 +71,8 @@ pub fn web_fetch_definition() -> ClientToolDefinition {
             tier for JavaScript shells. Use mode=\"http_only\" to skip the browser chain, or \
             mode=\"raw\" to get the HTTP body without readability extraction when extraction \
             drops the part you need. \
+            Long pages come back in parts: when the report says the page continues, call \
+            again with the start_index it gives to keep reading. \
             Direct image URLs are not extracted; call the read tool on the URL instead."
             .to_string(),
         parameters_json: serde_json::json!({
@@ -83,6 +85,10 @@ pub fn web_fetch_definition() -> ClientToolDefinition {
                 "max_chars": {
                     "type": "number",
                     "description": "Maximum characters to return (default: 50000). Use smaller values for quick summaries."
+                },
+                "start_index": {
+                    "type": "integer",
+                    "description": "Character offset to continue a long page from (default: 0). Use the value the previous call reported."
                 },
                 "mode": {
                     "type": "string",

@@ -4,7 +4,9 @@
 //! renderers for fetch, in the order to try them (desktop: Obscura, the
 //! system WebView, headless Chrome; mobile: the WebView).
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use rig::tool::{Tool, ToolContext, ToolErrorKind, ToolExecutionError};
 use serde_json::Value;
@@ -24,6 +26,12 @@ const MAX_SEARCH_RESULTS: usize = 20;
 pub const DEFAULT_FETCH_CHARS: usize = 50_000;
 /// The most characters one fetch may ask for.
 const MAX_FETCH_CHARS: usize = 100_000;
+/// The most characters of one page kept for reading in parts.
+const MAX_PAGE_CHARS: usize = 1_000_000;
+/// How long a fetched page is reused, so reading it in parts fetches once.
+const PAGE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+/// How many fetched pages are kept.
+const PAGE_CACHE_ENTRIES: usize = 16;
 
 /// The web tools one turn offers; `None` leaves a tool out.
 #[derive(Clone, Default)]
@@ -351,11 +359,15 @@ impl WebFetchTool {
         &self.options
     }
 
-    /// Fetch `url` in `mode`, returning the text the model reads.
+    /// Fetch `url` in `mode` and return the text the model reads: at most
+    /// `max_chars` characters from `start_index` on. The whole page is
+    /// fetched once and reused for [`PAGE_CACHE_TTL`], so reading a long
+    /// page in parts does not fetch it again.
     pub async fn fetch(
         &self,
         url: &str,
         max_chars: Option<usize>,
+        start_index: usize,
         mode: WebFetchMode,
     ) -> Result<String, WebToolError> {
         let max_chars = max_chars
@@ -363,13 +375,48 @@ impl WebFetchTool {
             .unwrap_or(DEFAULT_FETCH_CHARS)
             .min(MAX_FETCH_CHARS);
         tracing::info!(
-            "🔧 [tool-call] web_fetch: url=\"{url}\" max_chars={max_chars} mode={}",
+            "🔧 [tool-call] web_fetch: url=\"{url}\" max_chars={max_chars} start_index={start_index} mode={}",
             mode.as_str()
         );
-        let resource = match mode {
+        let resource = match PAGE_CACHE.get(url, mode) {
+            Some(resource) => resource,
+            None => {
+                let resource = Arc::new(self.fetch_page(url, mode).await);
+                if let Some(error) = &resource.extraction_error {
+                    tracing::warn!("🔧 [tool-error] web_fetch failed: {error}");
+                    return Err(WebToolError(format!("Failed to fetch {url}: {error}")));
+                }
+                // A partial page may come back whole on a later try.
+                if !resource.metadata.partial {
+                    PAGE_CACHE.put(url, mode, resource.clone());
+                }
+                resource
+            }
+        };
+        let page = PageWindow::of(&resource.content, start_index, max_chars).ok_or_else(|| {
+            WebToolError(format!(
+                "start_index {start_index} is past the end of the page ({} characters)",
+                resource.content.chars().count()
+            ))
+        })?;
+        tracing::info!(
+            "🔧 [tool-result] web_fetch: characters {}..{} of {} from \"{}\" (tier={:?}, partial={})",
+            page.start,
+            page.end,
+            page.total,
+            resource.title.as_deref().unwrap_or("(no title)"),
+            resource.metadata.tier,
+            resource.metadata.partial
+        );
+        Ok(format_fetch_output(&resource, mode, &page))
+    }
+
+    async fn fetch_page(&self, url: &str, mode: WebFetchMode) -> FetchedWebResource {
+        let limit = Some(MAX_PAGE_CHARS);
+        match mode {
             WebFetchMode::Auto => {
                 let options = FetchOptions {
-                    max_chars: Some(max_chars),
+                    max_chars: limit,
                     ..self.options.clone()
                 };
                 let renderers: Vec<&dyn PageRenderer> =
@@ -381,25 +428,85 @@ impl WebFetchTool {
             WebFetchMode::HttpOnly => {
                 let options = FetchOptions {
                     mode: FetchMode::HttpOnly,
-                    max_chars: Some(max_chars),
+                    max_chars: limit,
                     jina_api_key: None,
                 };
                 fetch_resource(url, &options, &[]).await
             }
-            WebFetchMode::Raw => crate::web_fetch::fetch_raw_http(url, Some(max_chars)).await,
-        };
-        if let Some(error) = &resource.extraction_error {
-            tracing::warn!("🔧 [tool-error] web_fetch failed: {error}");
-            return Err(WebToolError(format!("Failed to fetch {url}: {error}")));
+            WebFetchMode::Raw => crate::web_fetch::fetch_raw_http(url, limit).await,
         }
-        tracing::info!(
-            "🔧 [tool-result] web_fetch: fetched {} chars from \"{}\" (tier={:?}, partial={})",
-            resource.content.len(),
-            resource.title.as_deref().unwrap_or("(no title)"),
-            resource.metadata.tier,
-            resource.metadata.partial
-        );
-        Ok(format_fetch_output(&resource, mode, max_chars))
+    }
+}
+
+/// Recently fetched pages, newest last.
+struct PageCache(Mutex<VecDeque<CachedPage>>);
+
+struct CachedPage {
+    url: String,
+    mode: WebFetchMode,
+    fetched_at: Instant,
+    resource: Arc<FetchedWebResource>,
+}
+
+static PAGE_CACHE: LazyLock<PageCache> = LazyLock::new(|| PageCache(Mutex::new(VecDeque::new())));
+
+impl PageCache {
+    fn get(&self, url: &str, mode: WebFetchMode) -> Option<Arc<FetchedWebResource>> {
+        let mut pages = self.0.lock().ok()?;
+        pages.retain(|page| page.fetched_at.elapsed() < PAGE_CACHE_TTL);
+        pages
+            .iter()
+            .find(|page| page.url == url && page.mode == mode)
+            .map(|page| page.resource.clone())
+    }
+
+    fn put(&self, url: &str, mode: WebFetchMode, resource: Arc<FetchedWebResource>) {
+        let Ok(mut pages) = self.0.lock() else {
+            return;
+        };
+        pages.retain(|page| !(page.url == url && page.mode == mode));
+        if pages.len() >= PAGE_CACHE_ENTRIES {
+            pages.pop_front();
+        }
+        pages.push_back(CachedPage {
+            url: url.to_string(),
+            mode,
+            fetched_at: Instant::now(),
+            resource,
+        });
+    }
+}
+
+/// The part of a page one call returns, in characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageWindow {
+    pub start: usize,
+    pub end: usize,
+    pub total: usize,
+    pub text: String,
+}
+
+impl PageWindow {
+    /// At most `len` characters of `content` from `start`; `None` when
+    /// `start` is past the end of a non-empty page.
+    pub fn of(content: &str, start: usize, len: usize) -> Option<Self> {
+        let total = content.chars().count();
+        if start > 0 && start >= total {
+            return None;
+        }
+        let text: String = content.chars().skip(start).take(len).collect();
+        let end = start + text.chars().count();
+        Some(Self {
+            start,
+            end,
+            total,
+            text,
+        })
+    }
+
+    /// Where the next part starts, when the page goes on.
+    pub fn next_start(&self) -> Option<usize> {
+        (self.end < self.total).then_some(self.end)
     }
 }
 
@@ -442,18 +549,25 @@ impl Tool for WebFetchTool {
                 ))
             })?,
         };
-        self.fetch(url, positive_arg(&args, "max_chars"), mode)
+        let start_index = match args.get("start_index") {
+            None | Some(Value::Null) => 0,
+            Some(value) => value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| invalid_args("start_index must be a non-negative integer"))?,
+        };
+        self.fetch(url, positive_arg(&args, "max_chars"), start_index, mode)
             .await
     }
 }
 
 /// A fetched page as the model reads it: title, a fetch report (which tier
-/// produced it, whether a browser took over, whether it is partial), then
-/// the content.
+/// produced it, whether a browser took over, whether it is partial, which
+/// part of the page this is), then the content.
 pub fn format_fetch_output(
     resource: &FetchedWebResource,
     mode: WebFetchMode,
-    max_chars: usize,
+    page: &PageWindow,
 ) -> String {
     let mut output = String::new();
     if let Some(title) = &resource.title {
@@ -481,13 +595,25 @@ pub fn format_fetch_output(
              for the raw source.\n",
         );
     }
+    if page.start > 0 || page.next_start().is_some() {
+        output.push_str(&format!(
+            "**Range:** characters {}-{} of {}\n",
+            page.start, page.end, page.total
+        ));
+    }
+    if let Some(next) = page.next_start() {
+        output.push_str(&format!(
+            "**More:** the page continues; call web_fetch again with start_index={next} \
+             to keep reading.\n"
+        ));
+    }
     if resource.metadata.truncated {
         output.push_str(&format!(
-            "**Note:** Content was truncated to {max_chars} characters\n"
+            "**Note:** The page was cut at {MAX_PAGE_CHARS} characters.\n"
         ));
     }
     output.push_str("\n---\n\n");
-    output.push_str(&resource.content);
+    output.push_str(&page.text);
     output
 }
 
@@ -700,9 +826,10 @@ mod tests {
         );
         assert!(output.ends_with("\n---\n\nxxx"), "{output}");
 
+        // Another URL: the page above is cached.
         let without_browser = WebFetchTool::new(FetchOptions::default(), None);
         let error = without_browser
-            .call(&mut context, serde_json::json!({"url": url}))
+            .call(&mut context, serde_json::json!({"url": closed_url()}))
             .await
             .unwrap_err();
         assert!(error.0.starts_with("Failed to fetch"), "{}", error.0);
@@ -722,7 +849,7 @@ mod tests {
         let html = b"<html><body><p>raw &amp; unfiltered</p></body></html>".to_vec();
         let url = serve_one_response("text/html; charset=utf-8", html).await;
         let tool = WebFetchTool::new(FetchOptions::default(), Some(Arc::new(Rendered)));
-        let output = tool.fetch(&url, None, WebFetchMode::Raw).await.unwrap();
+        let output = tool.fetch(&url, None, 0, WebFetchMode::Raw).await.unwrap();
         assert!(
             output.contains("**Fetch:** mode=raw, tier=http"),
             "{output}"
@@ -741,7 +868,7 @@ mod tests {
         };
         let tool = WebFetchTool::new(options, Some(Arc::new(Rendered)));
         let output = tool
-            .fetch(&url, None, WebFetchMode::HttpOnly)
+            .fetch(&url, None, 0, WebFetchMode::HttpOnly)
             .await
             .unwrap();
         assert!(
@@ -752,12 +879,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn long_pages_are_read_in_parts_from_one_fetch() {
+        // The server answers once: the second part must come from the cache.
+        let url = serve_one_response("text/plain", b"abcdefghijklmnopqrstuvwxyz".to_vec()).await;
+        let tool = WebFetchTool::new(FetchOptions::default(), None);
+        let mut context = ToolContext::default();
+
+        let first = tool
+            .call(
+                &mut context,
+                serde_json::json!({"url": url, "mode": "raw", "max_chars": 10}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            first.contains("**Range:** characters 0-10 of 26"),
+            "{first}"
+        );
+        assert!(first.contains("start_index=10"), "{first}");
+        assert!(first.ends_with("\n---\n\nabcdefghij"), "{first}");
+
+        let last = tool
+            .call(
+                &mut context,
+                serde_json::json!({"url": url, "mode": "raw", "max_chars": 20, "start_index": 20}),
+            )
+            .await
+            .unwrap();
+        assert!(last.contains("**Range:** characters 20-26 of 26"), "{last}");
+        assert!(!last.contains("**More:**"), "{last}");
+        assert!(last.ends_with("uvwxyz"), "{last}");
+
+        let error = tool
+            .call(
+                &mut context,
+                serde_json::json!({"url": url, "mode": "raw", "start_index": 26}),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.0.contains("past the end of the page (26 characters)"),
+            "{}",
+            error.0
+        );
+        let error = tool
+            .call(
+                &mut context,
+                serde_json::json!({"url": url, "start_index": -1}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, "start_index must be a non-negative integer");
+    }
+
+    #[test]
+    fn page_windows_count_characters_not_bytes() {
+        let window = PageWindow::of("héllo wörld", 1, 4).unwrap();
+        assert_eq!(window.text, "éllo");
+        assert_eq!((window.start, window.end, window.total), (1, 5, 11));
+        assert_eq!(window.next_start(), Some(5));
+        assert_eq!(PageWindow::of("", 0, 10).unwrap().next_start(), None);
+        assert!(PageWindow::of("abc", 3, 1).is_none());
+    }
+
+    #[tokio::test]
     async fn direct_images_are_steered_to_read() {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         png.extend_from_slice(b"payload");
         let url = serve_one_response("image/png", png).await;
         let tool = WebFetchTool::new(FetchOptions::default(), None);
-        let output = tool.fetch(&url, None, WebFetchMode::Auto).await.unwrap();
+        let output = tool.fetch(&url, None, 0, WebFetchMode::Auto).await.unwrap();
         assert!(output.contains("read tool"), "{output}");
     }
 
@@ -770,5 +961,7 @@ mod tests {
             serde_json::json!(["auto", "http_only", "raw"])
         );
         assert!(tool.description().contains("read tool"));
+        assert!(tool.description().contains("start_index"));
+        assert_eq!(params["properties"]["start_index"]["type"], "integer");
     }
 }
