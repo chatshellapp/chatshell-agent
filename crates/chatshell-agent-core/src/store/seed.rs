@@ -10,7 +10,32 @@ use crate::store::models::{
     CreateModelRequest, CreatePromptRequest, CreateProviderRequest, CreateUserRequest,
 };
 
+/// When a seeded setting was written: before any choice a user makes on
+/// any device, so a new device joining sync never overrides one (the merge
+/// is last-writer-wins on `updated_at`).
+const SEED_TIMESTAMP: &str = "1970-01-01T00:00:00+00:00";
+
 impl Database {
+    /// Fresh installs start conversations in `auto` (resolved through the
+    /// auto-review capability gate at first use). Existing installs keep
+    /// their setting; unset, unknown, or unreadable values still fall back
+    /// to `ask`. Runs for a database the store creates (every app) and in
+    /// desktop's first-launch seed.
+    pub(crate) async fn seed_default_permission_mode(&self) -> Result<()> {
+        let inserted = sqlx::query(
+            "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, 'auto', ?)",
+        )
+        .bind(super::DEFAULT_PERMISSION_MODE_KEY)
+        .bind(SEED_TIMESTAMP)
+        .execute(self.pool.as_ref())
+        .await?
+        .rows_affected();
+        if inserted > 0 {
+            tracing::info!("🌱 [db] Seeded default permission mode: auto");
+        }
+        Ok(())
+    }
+
     /// Seed the default rows a fresh install starts with. Idempotent: each
     /// part is skipped once its rows exist.
     pub async fn seed_default_data(&self) -> Result<()> {
@@ -319,14 +344,8 @@ impl Database {
             }
         }
 
-        // Fresh installs start conversations in `auto` (resolved through
-        // the auto-review capability gate at first use). Existing installs
-        // keep their setting; unset, unknown, or unreadable values still
-        // fall back to `ask`.
-        let mode_key = super::DEFAULT_PERMISSION_MODE_KEY;
-        if fresh_install && self.get_setting(mode_key).await?.is_none() {
-            tracing::info!("🌱 [db] Seeding default permission mode: auto");
-            self.set_setting(mode_key, "auto").await?;
+        if fresh_install {
+            self.seed_default_permission_mode().await?;
         }
 
         tracing::info!("🎉 [db] Seeding complete!");
@@ -368,6 +387,37 @@ mod tests {
         );
         assert_eq!(
             crate::store::models::PermissionMode::FAIL_SAFE,
+            crate::store::models::PermissionMode::Ask
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_database_starts_in_auto_without_overriding_a_synced_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let db = Database::new(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(
+            db.default_permission_mode().await,
+            crate::store::models::PermissionMode::Auto
+        );
+        // Stamped before any real choice, so the merge keeps another
+        // device's setting.
+        let (stamp,): (String,) =
+            sqlx::query_as("SELECT updated_at FROM settings WHERE key = 'default_permission_mode'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(stamp, SEED_TIMESTAMP);
+
+        // A database that already exists is not seeded again.
+        sqlx::query("DELETE FROM settings WHERE key = 'default_permission_mode'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        drop(db);
+        let reopened = Database::new(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(
+            reopened.default_permission_mode().await,
             crate::store::models::PermissionMode::Ask
         );
     }

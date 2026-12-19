@@ -457,6 +457,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_row_without_a_selection_follows_the_global_one() {
+        let (db, _dir) = db().await;
+        let server = mcp_server(&db, "files").await;
+        let id = conversation(&db).await;
+        // A phone saving only the mode leaves the other columns NULL.
+        db.save_permission_mode_section(&id, "yolo").await.unwrap();
+
+        let tools = db
+            .turn_tools(&id, None, ToolSupport::default(), everywhere)
+            .await
+            .unwrap();
+        assert_eq!(tools.mcp_server_ids, vec![server]);
+        assert_eq!(tools.builtin_tool_ids.len(), all_builtins().len());
+    }
+
+    #[tokio::test]
     async fn a_tool_switched_off_for_the_conversation_stays_off() {
         let (db, _dir) = db().await;
         let id = conversation(&db).await;

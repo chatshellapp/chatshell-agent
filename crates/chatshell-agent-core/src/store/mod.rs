@@ -113,10 +113,21 @@ impl Database {
             local_pool: Arc::new(open_pool(local_path).await?),
         };
 
+        // A file without tables is a new install (an adopted or existing
+        // file has its tables).
+        let (tables,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'")
+                .fetch_one(db.pool.as_ref())
+                .await?;
+        let fresh = tables == 0;
+
         // A file another library managed (the iOS app's) becomes the
         // store's own first, keeping its data.
         adopt::adopt_foreign_file(db.pool.as_ref().clone(), schema::CURRENT_SCHEMA_VERSION).await?;
         schema::init_schema(&db.pool).await?;
+        if fresh {
+            db.seed_default_permission_mode().await?;
+        }
         schema::init_local_schema(&db.local_pool).await?;
 
         // Secrets in the store are sealed with the key the host installed

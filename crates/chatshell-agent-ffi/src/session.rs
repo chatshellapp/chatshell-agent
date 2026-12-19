@@ -139,6 +139,16 @@ pub enum ApprovalMode {
     Yolo,
 }
 
+impl From<core::store::models::PermissionMode> for ApprovalMode {
+    fn from(value: core::store::models::PermissionMode) -> Self {
+        match value {
+            core::store::models::PermissionMode::Ask => ApprovalMode::Ask,
+            core::store::models::PermissionMode::Auto => ApprovalMode::Auto,
+            core::store::models::PermissionMode::Yolo => ApprovalMode::Yolo,
+        }
+    }
+}
+
 impl From<ApprovalMode> for PermissionMode {
     fn from(value: ApprovalMode) -> Self {
         match value {

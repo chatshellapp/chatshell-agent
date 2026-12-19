@@ -33,27 +33,28 @@ impl Database {
         let default_mode = self.default_permission_mode().await;
 
         match row {
-            Some(row) => Ok(self.row_to_conversation_settings(&row, default_mode)),
+            Some(row) => {
+                let mut settings = self.row_to_conversation_settings(&row, default_mode);
+                // A NULL selection is no conversation-level choice (a phone
+                // saving another section first): it follows the global one,
+                // as a conversation without a row does.
+                let tools_unset = row
+                    .get::<Option<String>, _>("enabled_mcp_server_ids")
+                    .is_none();
+                let skills_unset = row.get::<Option<String>, _>("enabled_skill_ids").is_none();
+                if tools_unset || skills_unset {
+                    let (tool_ids, skill_ids) = self.inherited_selection().await?;
+                    if tools_unset {
+                        settings.enabled_mcp_server_ids = tool_ids;
+                    }
+                    if skills_unset {
+                        settings.enabled_skill_ids = skill_ids;
+                    }
+                }
+                Ok(settings)
+            }
             None => {
-                // Return default settings if none exist, inheriting globally enabled tools
-                // This includes both MCP servers and builtin tools
-                let mut enabled_tool_ids: Vec<String> = Vec::new();
-
-                // Add enabled MCP servers
-                let mcp_tools = self.list_enabled_tools_by_type("mcp").await?;
-                enabled_tool_ids.extend(mcp_tools.into_iter().map(|tool| tool.id));
-
-                // Add enabled builtin tools
-                let builtin_tools = self.list_enabled_tools_by_type("builtin").await?;
-                enabled_tool_ids.extend(builtin_tools.into_iter().map(|tool| tool.id));
-
-                // Add globally enabled skills
-                let all_skills = self.list_skills().await?;
-                let enabled_skill_ids: Vec<String> = all_skills
-                    .into_iter()
-                    .filter(|s| s.is_enabled)
-                    .map(|s| s.id)
-                    .collect();
+                let (enabled_tool_ids, enabled_skill_ids) = self.inherited_selection().await?;
 
                 Ok(ConversationSettings {
                     conversation_id: conversation_id.to_string(),
@@ -302,6 +303,25 @@ impl Database {
         Ok(())
     }
 
+    /// What a conversation without its own selections offers: the
+    /// globally enabled MCP servers, then the enabled builtin tools, and the
+    /// enabled skills.
+    async fn inherited_selection(&self) -> Result<(Vec<String>, Vec<String>)> {
+        let mut tool_ids: Vec<String> = Vec::new();
+        let mcp_tools = self.list_enabled_tools_by_type("mcp").await?;
+        tool_ids.extend(mcp_tools.into_iter().map(|tool| tool.id));
+        let builtin_tools = self.list_enabled_tools_by_type("builtin").await?;
+        tool_ids.extend(builtin_tools.into_iter().map(|tool| tool.id));
+        let skill_ids = self
+            .list_skills()
+            .await?
+            .into_iter()
+            .filter(|s| s.is_enabled)
+            .map(|s| s.id)
+            .collect();
+        Ok((tool_ids, skill_ids))
+    }
+
     /// The mode new conversations start in: the `default_permission_mode`
     /// setting, or [`PermissionMode::FAIL_SAFE`] when unset or unreadable.
     pub async fn default_permission_mode(&self) -> PermissionMode {
@@ -330,13 +350,42 @@ impl Database {
         Ok(stored.flatten().as_deref().and_then(PermissionMode::parse))
     }
 
+    /// The mode a turn of this conversation runs in: the one it stores, or
+    /// else the device default, which the turn pins so that a later change
+    /// of the default leaves a conversation that has run alone. Only the
+    /// mode column is written. A failed pin is logged and the turn still
+    /// runs in the default.
+    pub async fn turn_permission_mode(&self, conversation_id: &str) -> PermissionMode {
+        match self.stored_permission_mode(conversation_id).await {
+            Ok(Some(mode)) => return mode,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("stored permission mode unreadable: {e}");
+                return self.default_permission_mode().await;
+            }
+        }
+        let mode = self.default_permission_mode().await;
+        if let Err(e) = self
+            .save_permission_mode_section(conversation_id, mode.as_str())
+            .await
+        {
+            tracing::warn!("could not pin the permission mode: {e}");
+        }
+        mode
+    }
+
     fn row_to_conversation_settings(
         &self,
         row: &sqlx::sqlite::SqliteRow,
         default_mode: PermissionMode,
     ) -> ConversationSettings {
-        let use_provider_defaults: i32 = row.get("use_provider_defaults");
-        let use_custom_parameters: i32 = row.get("use_custom_parameters");
+        // NULL (a row a section save created): the column defaults.
+        let use_provider_defaults: i32 = row
+            .get::<Option<i32>, _>("use_provider_defaults")
+            .unwrap_or(1);
+        let use_custom_parameters: i32 = row
+            .get::<Option<i32>, _>("use_custom_parameters")
+            .unwrap_or(0);
         let parameter_overrides_json: Option<String> = row.get("parameter_overrides");
         let system_prompt_mode_str: String = row.get("system_prompt_mode");
         let user_prompt_mode_str: String = row.get("user_prompt_mode");
@@ -978,7 +1027,13 @@ mod tests {
     async fn new_conversations_follow_the_default_mode_setting() {
         let (db, _dir) = test_db().await;
         let conversation_id = new_conversation(&db).await;
-        // No setting (unseeded database) -> fail-safe ask.
+        // A new database starts in auto; no setting falls back to ask.
+        assert_eq!(db.default_permission_mode().await, PermissionMode::Auto);
+        sqlx::query("DELETE FROM settings WHERE key = ?")
+            .bind(DEFAULT_PERMISSION_MODE_KEY)
+            .execute(db.pool.as_ref())
+            .await
+            .unwrap();
         assert_eq!(db.default_permission_mode().await, PermissionMode::Ask);
         assert_eq!(
             db.get_conversation_settings(&conversation_id)
@@ -1035,6 +1090,58 @@ mod tests {
                 .unwrap()
                 .permission_mode,
             PermissionMode::Ask
+        );
+    }
+
+    #[tokio::test]
+    async fn a_first_turn_pins_the_default_mode() {
+        let (db, _dir) = test_db().await;
+        let conversation_id = new_conversation(&db).await;
+        db.set_setting(DEFAULT_PERMISSION_MODE_KEY, "auto")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            db.turn_permission_mode(&conversation_id).await,
+            PermissionMode::Auto
+        );
+        assert_eq!(
+            db.stored_permission_mode(&conversation_id).await.unwrap(),
+            Some(PermissionMode::Auto)
+        );
+        // Later default changes leave the conversation alone.
+        db.set_setting(DEFAULT_PERMISSION_MODE_KEY, "yolo")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.turn_permission_mode(&conversation_id).await,
+            PermissionMode::Auto
+        );
+        // The pin writes the mode only: the selections still follow the
+        // global ones.
+        let row = db.settings_row(&conversation_id).await.unwrap().unwrap();
+        assert_eq!(row.enabled_mcp_server_ids, None);
+        let settings = db
+            .get_conversation_settings(&conversation_id)
+            .await
+            .unwrap();
+        assert!(settings.use_provider_defaults);
+        assert_eq!(settings.enabled_mcp_server_ids, global_tool_ids(&db).await);
+    }
+
+    #[tokio::test]
+    async fn a_turn_keeps_the_mode_the_conversation_chose() {
+        let (db, _dir) = test_db().await;
+        let conversation_id = new_conversation(&db).await;
+        db.save_permission_mode_section(&conversation_id, "yolo")
+            .await
+            .unwrap();
+        db.set_setting(DEFAULT_PERMISSION_MODE_KEY, "ask")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.turn_permission_mode(&conversation_id).await,
+            PermissionMode::Yolo
         );
     }
 }

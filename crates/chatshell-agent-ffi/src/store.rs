@@ -1735,6 +1735,19 @@ impl ChatShellStore {
         })
     }
 
+    /// The mode this turn of the conversation runs in: its stored mode,
+    /// else the `default_permission_mode` setting, which the turn pins
+    /// (only the mode column), so a later change of the default leaves the
+    /// conversation alone. Call it once per send, as desktop does.
+    pub fn turn_permission_mode(
+        &self,
+        conversation_id: String,
+    ) -> Result<crate::session::ApprovalMode, StoreError> {
+        let db = self.db.clone();
+        let mode = blocking(async move { Ok(db.turn_permission_mode(&conversation_id).await) })?;
+        Ok(mode.into())
+    }
+
     /// The conversation's newest live compaction, if any.
     pub fn latest_compaction(
         &self,
@@ -2647,6 +2660,34 @@ mod tests {
     fn open(dir: &tempfile::TempDir) -> Arc<ChatShellStore> {
         let path = dir.path().join("app.db").to_str().unwrap().to_string();
         open_chat_shell_store(path).unwrap()
+    }
+
+    #[test]
+    fn a_first_turn_pins_the_default_permission_mode() {
+        use crate::session::ApprovalMode;
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let conversation = store.create_conversation(None, "c".into()).unwrap();
+        store
+            .set_setting("default_permission_mode".into(), "auto".into())
+            .unwrap();
+        assert_eq!(
+            store.turn_permission_mode(conversation.id.clone()).unwrap(),
+            ApprovalMode::Auto
+        );
+        store
+            .set_setting("default_permission_mode".into(), "yolo".into())
+            .unwrap();
+        assert_eq!(
+            store.turn_permission_mode(conversation.id.clone()).unwrap(),
+            ApprovalMode::Auto
+        );
+        let settings = store
+            .conversation_settings(conversation.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.permission_mode.as_deref(), Some("auto"));
+        assert_eq!(settings.enabled_mcp_server_ids, None);
     }
 
     #[test]
