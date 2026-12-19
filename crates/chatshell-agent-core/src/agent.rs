@@ -147,6 +147,10 @@ pub fn build_agent(
         .as_deref()
         .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
     builder = builder.options(generation_options(additional.as_ref()));
+    // A finish reason outside rig's vocabulary (a compatible server's own
+    // value) ends the call as a stop, as before rig 0.47, which fails the
+    // turn on one by default. A filtered reply still fails.
+    builder = builder.accept_unknown_finish_reasons(true);
     if let Some(prompt) = system_prompt {
         builder = builder.preamble(prompt);
     }

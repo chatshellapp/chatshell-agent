@@ -680,6 +680,63 @@ async fn a_later_filtered_call_does_not_pass_on_earlier_text() {
     );
 }
 
+/// An agent built the way every host builds one (`build_agent`).
+fn shared_agent(calls: Vec<Vec<MockEvent>>, with_echo_tool: bool) -> Agent {
+    let mut builder = AgentBuilder::new(scripted_model(calls));
+    if with_echo_tool {
+        builder = builder.tool(EchoTool);
+    }
+    crate::agent::build_agent(
+        builder,
+        None,
+        &crate::types::SamplingParameters::default(),
+        crate::agent::AgentExtras::default(),
+    )
+    .expect("agent builds")
+}
+
+#[tokio::test]
+async fn an_unknown_finish_reason_ends_the_reply_normally() {
+    let (result, events) = record_agent(shared_agent(
+        vec![vec![text_event("Done."), unknown_final_event("eos_token")]],
+        false,
+    ))
+    .await;
+    let result = result.expect("an unknown finish reason is a stop");
+    assert_eq!(result.content, "Done.");
+    assert_eq!(result.interrupted, None);
+    assert_eq!(events, vec![text("Done.")]);
+}
+
+#[tokio::test]
+async fn tool_calls_run_after_an_unknown_finish_reason() {
+    let (result, events) = record_agent(shared_agent(
+        vec![
+            vec![
+                tool_call_event("c1", "echo", json!({ "text": "x" })),
+                unknown_final_event("tool_use_custom"),
+            ],
+            vec![text_event("ok"), final_event()],
+        ],
+        true,
+    ))
+    .await;
+    let result = result.expect("the turn continues after the tool");
+    assert_eq!(result.content, "ok");
+    assert_eq!(result.interrupted, None);
+    assert!(events.contains(&completed("c1", "echo: x")));
+}
+
+#[tokio::test]
+async fn a_filtered_reply_without_text_fails_on_a_shared_agent() {
+    let (result, _) = record_agent(shared_agent(
+        vec![vec![content_filter_final_event()]],
+        false,
+    ))
+    .await;
+    assert!(result.is_err());
+}
+
 /// Counts the calls running at once.
 struct OverlapTool {
     running: Arc<std::sync::atomic::AtomicUsize>,

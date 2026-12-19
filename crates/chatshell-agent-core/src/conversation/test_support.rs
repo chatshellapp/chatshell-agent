@@ -83,6 +83,14 @@ pub fn content_filter_final_event() -> MockEvent {
     MockStreamEvent::FinalResponse(finish)
 }
 
+/// The end of a model call with a finish reason rig does not know (a
+/// compatible server's own value).
+pub fn unknown_final_event(reason: &str) -> MockEvent {
+    let mut finish = mock_final(Usage::default());
+    finish.reason = Some(FinishReason::Other(reason.to_owned()));
+    MockStreamEvent::FinalResponse(finish)
+}
+
 pub fn error_event(message: &str) -> MockEvent {
     MockStreamEvent::Error(MockError::provider(message))
 }
