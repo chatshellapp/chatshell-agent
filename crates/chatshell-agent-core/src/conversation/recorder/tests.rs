@@ -234,6 +234,25 @@ async fn an_error_output_marks_the_call_failed() {
 }
 
 #[tokio::test]
+async fn a_denied_call_is_recorded_failed() {
+    let f = fixture().await;
+    let denial = format!(
+        "{}User denied this tool call",
+        crate::gate::PERMISSION_DENIED_PREFIX
+    );
+    run(
+        &f,
+        &[queued("t1"), completed("t1", &denial)],
+        Some(&result("Understood.")),
+    )
+    .await;
+
+    let call = &f.db.reply_tool_calls(&f.reply_id).await.unwrap()[0];
+    assert_eq!(call.status, "error");
+    assert_eq!(call.tool_output.as_deref(), Some(denial.as_str()));
+}
+
+#[tokio::test]
 async fn unfinished_calls_end_cancelled_after_a_stop_and_failed_otherwise() {
     let f = fixture().await;
     let stopped = TurnResult {

@@ -345,7 +345,10 @@ impl TurnRecorder {
             RequestEvent::Turn(TurnEvent::ToolCallCompleted { id, output }) => {
                 let duration = self.durations.remove(id);
                 if let Some(call) = self.tool_mut(id) {
-                    let failed = output.starts_with(TOOL_ERROR_PREFIX);
+                    // A denied call never ran: record it as failed, not as
+                    // a success whose output happens to be the denial.
+                    let failed = output.starts_with(TOOL_ERROR_PREFIX)
+                        || output.starts_with(crate::gate::PERMISSION_DENIED_PREFIX);
                     call.tool_output = Some(output.clone());
                     call.status = if failed { "error" } else { "success" }.into();
                     call.error = failed.then(|| output.clone());

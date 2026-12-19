@@ -67,6 +67,10 @@ pub const PERMISSION_RESOLVED_EVENT: &str = "permission-resolved";
 /// auto) for one tool call — the transcript marker.
 pub const AUTO_REVIEW_EVENT: &str = "auto-review-decided";
 
+/// The prefix of the tool result a denied call returns to the model
+/// (followed by the reason). The call never ran, so it is recorded as failed.
+pub const PERMISSION_DENIED_PREFIX: &str = "Permission denied: ";
+
 /// How long the gate waits for the user before denying. Generous: the
 /// turn keeps running, so an idle dialog must not kill a task.
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -1794,7 +1798,9 @@ impl AgentHook for PermissionHook {
 fn to_action(outcome: CheckOutcome) -> DispatchAction {
     match outcome {
         CheckOutcome::Allow => DispatchAction::Proceed,
-        CheckOutcome::Deny(reason) => DispatchAction::skip(format!("Permission denied: {reason}")),
+        CheckOutcome::Deny(reason) => {
+            DispatchAction::skip(format!("{PERMISSION_DENIED_PREFIX}{reason}"))
+        }
     }
 }
 
