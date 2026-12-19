@@ -10,23 +10,19 @@ use crate::store::models::{
     CreateModelRequest, CreatePromptRequest, CreateProviderRequest, CreateUserRequest,
 };
 
-/// When a seeded setting was written: before any choice a user makes on
-/// any device, so a new device joining sync never overrides one (the merge
-/// is last-writer-wins on `updated_at`).
-const SEED_TIMESTAMP: &str = "1970-01-01T00:00:00+00:00";
-
 impl Database {
     /// Fresh installs start conversations in `auto` (resolved through the
     /// auto-review capability gate at first use). Existing installs keep
     /// their setting; unset, unknown, or unreadable values still fall back
     /// to `ask`. Runs for a database the store creates (every app) and in
-    /// desktop's first-launch seed.
+    /// desktop's first-launch seed. Stamped [`SEEDED_AT`](crate::sync::SEEDED_AT),
+    /// so the seed stays on this device until the user picks a mode.
     pub(crate) async fn seed_default_permission_mode(&self) -> Result<()> {
         let inserted = sqlx::query(
             "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, 'auto', ?)",
         )
         .bind(super::DEFAULT_PERMISSION_MODE_KEY)
-        .bind(SEED_TIMESTAMP)
+        .bind(crate::sync::SEEDED_AT)
         .execute(self.pool.as_ref())
         .await?
         .rows_affected();
@@ -400,14 +396,14 @@ mod tests {
             db.default_permission_mode().await,
             crate::store::models::PermissionMode::Auto
         );
-        // Stamped before any real choice, so the merge keeps another
-        // device's setting.
+        // Stamped as a seed: it never syncs, and a value chosen on another
+        // device replaces it.
         let (stamp,): (String,) =
             sqlx::query_as("SELECT updated_at FROM settings WHERE key = 'default_permission_mode'")
                 .fetch_one(db.pool())
                 .await
                 .unwrap();
-        assert_eq!(stamp, SEED_TIMESTAMP);
+        assert_eq!(stamp, crate::sync::SEEDED_AT);
 
         // A database that already exists is not seeded again.
         sqlx::query("DELETE FROM settings WHERE key = 'default_permission_mode'")

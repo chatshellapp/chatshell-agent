@@ -711,6 +711,15 @@ struct ResolvedTurn {
 }
 
 impl ResolvedTurn {
+    /// Offers no tools; the host's permission mode stands.
+    fn nothing(conversation: &TurnConversation) -> Self {
+        Self {
+            tools: Default::default(),
+            withheld: conversation.supported_tool_ids.clone(),
+            mode: None,
+        }
+    }
+
     fn offers(&self, tool_id: &str) -> bool {
         self.tools.offers(tool_id)
     }
@@ -754,7 +763,7 @@ fn resolve_conversation_turn(
     use core::store::turn_tools::ToolSupport;
     use core::tools::skill::SkillCatalogEntry;
     let db = store.db();
-    let supported = conversation.supported_tool_ids.clone();
+    let conversation_for_fallback = conversation.clone();
     let conversation = conversation.clone();
     let result = crate::store::blocking(async move {
         let tools = db
@@ -793,11 +802,7 @@ fn resolve_conversation_turn(
         }
         Err(e) => {
             tracing::error!("Resolving the turn's tools failed: {e:?}");
-            ResolvedTurn {
-                tools: Default::default(),
-                withheld: supported,
-                mode: None,
-            }
+            ResolvedTurn::nothing(&conversation_for_fallback)
         }
     }
 }
@@ -846,12 +851,18 @@ impl ChatShellSession {
         listener: Arc<dyn TurnListener>,
     ) -> Arc<TurnHandle> {
         let mut request = request;
-        let resolved = match (&request.conversation, &store) {
-            (Some(conversation), Some(store)) => {
-                Some(resolve_conversation_turn(store, conversation))
-            }
-            _ => None,
-        };
+        // A request that names its conversation passes everything the
+        // device can run; without the store to resolve it, offer nothing.
+        let resolved = request
+            .conversation
+            .as_ref()
+            .map(|conversation| match &store {
+                Some(store) => resolve_conversation_turn(store, conversation),
+                None => {
+                    tracing::error!("A turn named its conversation without the store");
+                    ResolvedTurn::nothing(conversation)
+                }
+            });
         if let Some(resolved) = &resolved {
             resolved.apply(&mut request);
         }
@@ -2278,6 +2289,17 @@ mod tests {
         let mut web = fetch_only();
         resolved.apply_web(&mut web);
         assert!(web.fetch.is_some());
+
+        // Without the store, nothing is offered.
+        let mut request = conversation_request(conversation(None));
+        ResolvedTurn::nothing(request.conversation.as_ref().unwrap()).apply(&mut request);
+        let names: Vec<&str> = request
+            .platform_tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(names, ["upper"]);
+        assert!(!request.ask_user && request.mcp_server_ids.is_empty());
 
         // A model without tool use gets none of them.
         let resolved = resolve_conversation_turn(&store, &conversation(Some(false)));

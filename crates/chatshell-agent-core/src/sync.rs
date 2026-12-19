@@ -103,6 +103,19 @@ fn synced_skill_sources_sql() -> String {
         .join(", ")
 }
 
+/// When a seeded row was written: the Unix epoch, before any choice a
+/// user makes. A seed loses every last-writer-wins merge against a real
+/// value, and [`settings_exchange_filter`] keeps it on its own device.
+pub const SEEDED_AT: &str = "1970-01-01T00:00:00+00:00";
+
+/// `settings` exchange filter: a seeded value (a new install's default
+/// permission mode) stays on its device. A peer without the setting keeps
+/// its own fallback instead of taking another device's seed; a value a
+/// user chose carries a real timestamp and travels.
+fn settings_exchange_filter(alias: &str, _schema: &str) -> String {
+    format!("{alias}.updated_at <> '{SEEDED_AT}'")
+}
+
 /// `skills` exchange filter: only synced sources travel.
 fn skills_exchange_filter(alias: &str, _schema: &str) -> String {
     format!("{alias}.source IN ({})", synced_skill_sources_sql())
@@ -138,7 +151,10 @@ pub const PRODUCTION_MERGE_TABLES: &[TableSpec] = &[
         ..tnk("skills", "name, source")
     },
     t("prompts"),
-    tpk("settings", "key"),
+    TableSpec {
+        exchange_filter: Some(settings_exchange_filter),
+        ..tpk("settings", "key")
+    },
     t("fetch_results"),
     t("files"),
     t("messages"),
@@ -2106,6 +2122,87 @@ CREATE TABLE conversations (
             assert!(!a.sync_now().unwrap().republished);
             assert!(!b.sync_now().unwrap().republished);
         }
+    }
+
+    /// A seeded setting stays on its device: a peer without the setting does
+    /// not take it, a chosen value on a peer replaces it, and the withheld
+    /// seed never reads as unshipped (no republish loop).
+    #[test]
+    fn seeded_settings_never_leave_their_device() {
+        static TABLES: &[TableSpec] = &[TableSpec {
+            exchange_filter: Some(settings_exchange_filter),
+            ..tpk("settings", "key")
+        }];
+        let space = dir("seeded-settings");
+        let cloud = space.path().join("cloud");
+        std::fs::create_dir_all(&cloud).unwrap();
+        let make = |name: &str| -> PathBuf {
+            let path = space.path().join(format!("{name}.db"));
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, \
+                 updated_at TEXT NOT NULL);
+                 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, \
+                 updated_at TEXT NOT NULL);",
+            )
+            .unwrap();
+            path
+        };
+        let a_path = make("a");
+        let b_path = make("b");
+        Connection::open(&a_path)
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO settings VALUES ('default_permission_mode', 'auto', '{SEEDED_AT}');
+                 INSERT INTO settings VALUES ('theme', 'dark', '2026-11-12T10:00:00+00:00');"
+            ))
+            .unwrap();
+        let engine = |p: &Path, tag: &str| {
+            let mut e = SyncEngine::new_with_tables(
+                p,
+                cloud.clone(),
+                space.path().join(format!("cache-{tag}")),
+                None,
+                TABLES,
+            )
+            .unwrap();
+            e.min_publish_interval = std::time::Duration::ZERO;
+            e
+        };
+        let mut a = engine(&a_path, "a");
+        let mut b = engine(&b_path, "b");
+        a.sync_now().unwrap();
+        b.sync_now().unwrap();
+        let value = |path: &Path, key: &str| -> Option<String> {
+            Connection::open(path)
+                .unwrap()
+                .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                    r.get(0)
+                })
+                .ok()
+        };
+        assert_eq!(value(&b_path, "theme").as_deref(), Some("dark"));
+        assert_eq!(value(&b_path, "default_permission_mode"), None);
+        for _ in 0..3 {
+            assert!(!a.sync_now().unwrap().republished);
+            assert!(!b.sync_now().unwrap().republished);
+        }
+
+        // A mode chosen on b replaces a's seed.
+        Connection::open(&b_path)
+            .unwrap()
+            .execute(
+                "INSERT INTO settings VALUES ('default_permission_mode', 'ask', \
+                 '2026-11-13T10:00:00+00:00')",
+                [],
+            )
+            .unwrap();
+        b.sync_now().unwrap();
+        a.sync_now().unwrap();
+        assert_eq!(
+            value(&a_path, "default_permission_mode").as_deref(),
+            Some("ask")
+        );
     }
 
     /// Skills from other agents' directories stay on the device that found
