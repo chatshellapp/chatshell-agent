@@ -118,7 +118,7 @@ pub struct TurnRequest {
     /// passed to `start_turn`; core offers their tools.
     #[uniffi(default)]
     pub mcp_server_ids: Vec<String>,
-    /// Skills (ids from `SkillLibrary.resolve`) core offers through its
+    /// Skills (ids from `ChatShellStore.turn_tools`) core offers through its
     /// `skill` tool, read through the `SkillLibrary` passed to `start_turn`.
     #[uniffi(default)]
     pub skill_ids: Vec<String>,
@@ -126,6 +126,29 @@ pub struct TurnRequest {
     /// as `AskUserRequested`, answers go to `answer_ask_user`.
     #[uniffi(default)]
     pub ask_user: bool,
+    /// The conversation the turn belongs to. With it (and the store passed
+    /// to `start_turn`), core resolves the turn's tools from the store:
+    /// `mcp_server_ids` and `skill_ids` are replaced, `ask_user`, the web
+    /// tools and builtin-named `platform_tools` are kept only when the
+    /// conversation offers them, and the permission mode is the one
+    /// `ChatShellStore.turn_permission_mode` returns (pinned on first use).
+    #[uniffi(default)]
+    pub conversation: Option<TurnConversation>,
+}
+
+/// What a turn's conversation is and what the device can run: core reads
+/// the rest from the store (ADR 14 decision 6).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TurnConversation {
+    pub conversation_id: String,
+    /// The active assistant, whose bound tools and skills the turn offers.
+    #[uniffi(default)]
+    pub assistant_id: Option<String>,
+    /// Builtin tool ids (desktop ids) the device runs.
+    pub supported_tool_ids: Vec<String>,
+    /// The model's tool-use capability; `Some(false)` offers no tools.
+    #[uniffi(default)]
+    pub supports_tool_use: Option<bool>,
 }
 
 /// A conversation's tool-approval mode (desktop `PermissionMode`).
@@ -678,6 +701,107 @@ impl From<TurnRequest> for CoreTurnRequest {
     }
 }
 
+/// What core resolved for a turn named by its conversation.
+struct ResolvedTurn {
+    tools: core::store::turn_tools::TurnTools,
+    /// Builtin ids the device runs but the turn does not offer.
+    withheld: Vec<String>,
+    /// `None` when the store could not be read: the host's mode stands.
+    mode: Option<core::store::models::PermissionMode>,
+}
+
+impl ResolvedTurn {
+    fn offers(&self, tool_id: &str) -> bool {
+        self.tools.offers(tool_id)
+    }
+
+    fn apply(&self, request: &mut TurnRequest) {
+        use core::store::tools::{BUILTIN_ASK_USER_ID, mobile_tool_name};
+        request.mcp_server_ids = self.tools.mcp_server_ids.clone();
+        request.skill_ids = self.tools.skill_ids.clone();
+        request.ask_user = request.ask_user && self.offers(BUILTIN_ASK_USER_ID);
+        let withheld: Vec<&str> = self
+            .withheld
+            .iter()
+            .filter_map(|id| mobile_tool_name(id))
+            .collect();
+        request
+            .platform_tools
+            .retain(|tool| !withheld.contains(&tool.name.as_str()));
+        if let (Some(permission), Some(mode)) = (request.permission.as_mut(), self.mode) {
+            permission.mode = mode.into();
+        }
+    }
+
+    fn apply_web(&self, web: &mut core::tools::web::WebTools) {
+        use core::store::tools::{BUILTIN_WEB_FETCH_ID, BUILTIN_WEB_SEARCH_ID};
+        if !self.offers(BUILTIN_WEB_SEARCH_ID) {
+            web.search = None;
+        }
+        if !self.offers(BUILTIN_WEB_FETCH_ID) {
+            web.fetch = None;
+        }
+    }
+}
+
+/// The conversation's tools by the shared rule, and its permission mode
+/// (pinned on a conversation that never chose one). A store that cannot
+/// be read offers no tools.
+fn resolve_conversation_turn(
+    store: &crate::store::ChatShellStore,
+    conversation: &TurnConversation,
+) -> ResolvedTurn {
+    use core::store::turn_tools::ToolSupport;
+    use core::tools::skill::SkillCatalogEntry;
+    let db = store.db();
+    let supported = conversation.supported_tool_ids.clone();
+    let conversation = conversation.clone();
+    let result = crate::store::blocking(async move {
+        let tools = db
+            .turn_tools(
+                &conversation.conversation_id,
+                conversation.assistant_id.as_deref(),
+                ToolSupport {
+                    builtin_tool_ids: Some(&conversation.supported_tool_ids),
+                    supports_tool_use: conversation.supports_tool_use,
+                },
+                |skill| SkillCatalogEntry::stored(skill).is_some(),
+            )
+            .await?;
+        let mode = db.turn_permission_mode(&conversation.conversation_id).await;
+        let withheld = conversation
+            .supported_tool_ids
+            .iter()
+            .filter(|id| !tools.offers(id))
+            .cloned()
+            .collect();
+        Ok(ResolvedTurn {
+            tools,
+            withheld,
+            mode: Some(mode),
+        })
+    });
+    match result {
+        Ok(resolved) => {
+            if !resolved.tools.unsupported_skills.is_empty() {
+                tracing::info!(
+                    "Skills needing tools this device cannot run (skipped): {}",
+                    resolved.tools.unsupported_skills.join(", ")
+                );
+            }
+            resolved
+        }
+        Err(e) => {
+            tracing::error!("Resolving the turn's tools failed: {e:?}");
+            ResolvedTurn {
+                tools: Default::default(),
+                withheld: supported,
+                mode: None,
+            }
+        }
+    }
+}
+
 /// A host's entry point for running turns. Keep one for the app: it holds
 /// what outlives a turn (open prompts, chat grants, auto-review state).
 #[derive(uniffi::Object)]
@@ -702,8 +826,12 @@ impl ChatShellSession {
     /// over the conversation's attachments, and events arrive on `listener`
     /// (text and reasoning deltas joined per frame, see `delta_batch`). With
     /// `reply`, the turn saves its reply as it runs and reports
-    /// `ReplyRecorded` before its terminal event.
-    /// Returns immediately.
+    /// `ReplyRecorded` before its terminal event. With `store` and a
+    /// request that names its conversation, core resolves the turn's tools
+    /// and permission mode from the store (see `TurnRequest.conversation`).
+    /// Returns once the turn's servers, skills and mode are read (store
+    /// reads only: call it off the main thread, like every store call); the
+    /// turn itself runs in the background.
     #[allow(clippy::too_many_arguments)]
     pub fn start_turn(
         &self,
@@ -714,8 +842,19 @@ impl ChatShellSession {
         reply: Option<Arc<crate::store::ReplyRecording>>,
         web: Option<Arc<crate::web::WebTools>>,
         read: Option<Arc<crate::attachment_reader::AttachmentReader>>,
+        store: Option<Arc<crate::store::ChatShellStore>>,
         listener: Arc<dyn TurnListener>,
     ) -> Arc<TurnHandle> {
+        let mut request = request;
+        let resolved = match (&request.conversation, &store) {
+            (Some(conversation), Some(store)) => {
+                Some(resolve_conversation_turn(store, conversation))
+            }
+            _ => None,
+        };
+        if let Some(resolved) = &resolved {
+            resolved.apply(&mut request);
+        }
         let permission = request.permission.clone().map(Into::into);
         let recorder = reply.as_ref().and_then(|reply| reply.take());
         let turn_mcp = match &mcp {
@@ -738,6 +877,9 @@ impl ChatShellSession {
         let mut request: CoreTurnRequest = request.into();
         if let Some(web) = &web {
             request.web = web.turn_tools();
+        }
+        if let Some(resolved) = &resolved {
+            resolved.apply_web(&mut request.web);
         }
         request.read = read.map(|reader| reader.tool());
         let handle = self.inner.start_recorded_turn(
@@ -1024,8 +1166,10 @@ mod tests {
                 mcp_server_ids: vec![],
                 skill_ids: vec![],
                 ask_user: false,
+                conversation: None,
             },
             Arc::new(Upper),
+            None,
             None,
             None,
             None,
@@ -1182,11 +1326,13 @@ mod tests {
                 mcp_server_ids: vec![],
                 skill_ids: vec![],
                 ask_user: false,
+                conversation: None,
             },
             Arc::new(Upper),
             None,
             None,
             Some(store.record_reply(reply.id.clone())),
+            None,
             None,
             None,
             listener.clone(),
@@ -1279,8 +1425,10 @@ mod tests {
                 mcp_server_ids: vec![],
                 skill_ids: vec![],
                 ask_user: false,
+                conversation: None,
             },
             Arc::new(NoTools),
+            None,
             None,
             None,
             None,
@@ -1407,8 +1555,10 @@ mod tests {
                 mcp_server_ids: vec![],
                 skill_ids: vec![],
                 ask_user: false,
+                conversation: None,
             },
             tools.clone(),
+            None,
             None,
             None,
             None,
@@ -1539,8 +1689,10 @@ mod tests {
                 mcp_server_ids: vec![],
                 skill_ids: vec![],
                 ask_user: true,
+                conversation: None,
             },
             Arc::new(Recording(Mutex::new(Vec::new()))),
+            None,
             None,
             None,
             None,
@@ -1686,12 +1838,14 @@ mod tests {
                 mcp_server_ids: vec![],
                 skill_ids: vec![],
                 ask_user: false,
+                conversation: None,
             },
             Arc::new(NoTools),
             None,
             None,
             None,
             Some(web),
+            None,
             None,
             listener.clone(),
         );
@@ -1939,9 +2093,11 @@ mod tests {
                 mcp_server_ids: vec!["srv-docs".into()],
                 skill_ids: vec![],
                 ask_user: false,
+                conversation: None,
             },
             Arc::new(Recording(Mutex::new(Vec::new()))),
             Some(manager),
+            None,
             None,
             None,
             None,
@@ -2023,6 +2179,111 @@ mod tests {
             updated_at: "2026-12-14T00:00:00Z".into(),
             deleted_at: None,
         }
+    }
+
+    fn conversation_request(conversation: TurnConversation) -> TurnRequest {
+        let definition = |name: &str| ClientToolDefinition {
+            name: name.into(),
+            description: name.into(),
+            parameters_json: "{}".into(),
+        };
+        TurnRequest {
+            provider: ProviderConfig {
+                provider_type: "custom_openai".into(),
+                api_key: None,
+                base_url: None,
+                api_style: None,
+            },
+            model: "m".into(),
+            messages: vec![],
+            parameters: SamplingParameters::default(),
+            platform_tools: vec![definition("web_search"), definition("upper")],
+            max_turns: 8,
+            permission: Some(TurnPermission {
+                conversation_id: conversation.conversation_id.clone(),
+                mode: ApprovalMode::Ask,
+                mcp_tool_hints: vec![],
+                mcp_servers: vec![],
+                judge: None,
+                history: vec![],
+            }),
+            mcp_server_ids: vec!["stale".into()],
+            skill_ids: vec!["stale".into()],
+            ask_user: true,
+            conversation: Some(conversation),
+        }
+    }
+
+    #[test]
+    fn a_turn_named_by_its_conversation_takes_its_tools_from_the_store() {
+        use chatshell_agent_core::store::tools::{
+            BUILTIN_ASK_USER_ID, BUILTIN_WEB_FETCH_ID, BUILTIN_WEB_SEARCH_ID,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::open_chat_shell_store(
+            dir.path().join("app.db").to_str().unwrap().to_string(),
+        )
+        .unwrap();
+        store
+            .set_setting("default_permission_mode".into(), "yolo".into())
+            .unwrap();
+        let id = store.create_conversation(None, "t".into()).unwrap().id;
+        store
+            .execute_sql(format!(
+                "INSERT INTO conversation_settings (conversation_id, enabled_mcp_server_ids, \
+                 enabled_skill_ids, updated_at) \
+                 VALUES ('{id}', '[\"{BUILTIN_WEB_FETCH_ID}\"]', '[]', '')"
+            ))
+            .unwrap();
+        let conversation = |supports_tool_use| TurnConversation {
+            conversation_id: id.clone(),
+            assistant_id: None,
+            supported_tool_ids: vec![
+                BUILTIN_WEB_SEARCH_ID.into(),
+                BUILTIN_WEB_FETCH_ID.into(),
+                BUILTIN_ASK_USER_ID.into(),
+            ],
+            supports_tool_use,
+        };
+        let fetch_only = || chatshell_agent_core::tools::web::WebTools {
+            search: None,
+            fetch: Some(chatshell_agent_core::tools::web::WebFetchTool::new(
+                Default::default(),
+                None,
+            )),
+        };
+
+        // The conversation offers web_fetch alone.
+        let resolved = resolve_conversation_turn(&store, &conversation(None));
+        let mut request = conversation_request(conversation(None));
+        resolved.apply(&mut request);
+        let names: Vec<&str> = request
+            .platform_tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(names, ["upper"]);
+        assert!(!request.ask_user);
+        assert!(request.mcp_server_ids.is_empty());
+        assert!(request.skill_ids.is_empty());
+        // The mode is the default, pinned on the conversation.
+        assert_eq!(request.permission.unwrap().mode, ApprovalMode::Yolo);
+        store
+            .set_setting("default_permission_mode".into(), "ask".into())
+            .unwrap();
+        assert_eq!(
+            store.turn_permission_mode(id.clone()).unwrap(),
+            ApprovalMode::Yolo
+        );
+        let mut web = fetch_only();
+        resolved.apply_web(&mut web);
+        assert!(web.fetch.is_some());
+
+        // A model without tool use gets none of them.
+        let resolved = resolve_conversation_turn(&store, &conversation(Some(false)));
+        let mut web = fetch_only();
+        resolved.apply_web(&mut web);
+        assert!(web.fetch.is_none());
     }
 
     #[test]
@@ -2123,10 +2384,12 @@ mod tests {
                 mcp_server_ids: vec![],
                 skill_ids: resolved.skill_ids,
                 ask_user: false,
+                conversation: None,
             },
             Arc::new(Recording(Mutex::new(Vec::new()))),
             None,
             Some(library),
+            None,
             None,
             None,
             None,

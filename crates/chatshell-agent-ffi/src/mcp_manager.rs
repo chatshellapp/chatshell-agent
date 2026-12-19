@@ -13,7 +13,7 @@ use chatshell_agent_core::mcp::{
     list_all_prompts_bounded,
 };
 use chatshell_agent_core::store::Database;
-use chatshell_agent_core::store::models::Tool;
+use chatshell_agent_core::store::models::{McpTransportType, Tool};
 
 use crate::RUNTIME;
 use crate::store::ChatShellStore;
@@ -242,8 +242,16 @@ impl McpManager {
         RUNTIME.spawn(async move {
             let _ = tx.send(db.get_tools_by_ids(&server_ids).await);
         });
+        // The phones reach HTTP servers only (iOS `isReachableFromiOS`,
+        // Android `isReachable`); a stdio server is desktop's.
         let servers = match rx.recv() {
-            Ok(Ok(servers)) => servers,
+            Ok(Ok(servers)) => servers
+                .into_iter()
+                .filter(|server| {
+                    server.get_transport_type() == McpTransportType::Http
+                        && server.endpoint.as_deref().is_some_and(|e| !e.is_empty())
+                })
+                .collect(),
             Ok(Err(e)) => {
                 tracing::warn!("⚠️ [mcp] Could not read the turn's servers: {e:#}");
                 Vec::new()
