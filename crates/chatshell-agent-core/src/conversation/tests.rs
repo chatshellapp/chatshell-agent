@@ -635,3 +635,107 @@ async fn usage_is_summed_over_every_model_call_of_the_turn() {
         }
     );
 }
+
+#[tokio::test]
+async fn a_refusal_with_text_is_the_reply_not_a_failure() {
+    let (result, events) = record(
+        vec![vec![
+            text_event("I can't help with that."),
+            content_filter_final_event(),
+        ]],
+        false,
+    )
+    .await;
+    let result = result.expect("the refusal is a reply");
+    assert_eq!(result.content, "I can't help with that.");
+    assert_eq!(result.interrupted, None);
+    assert!(!result.cancelled);
+    assert_eq!(events.len(), 1);
+}
+
+#[tokio::test]
+async fn a_filtered_reply_without_text_still_fails() {
+    let (result, _) = record(vec![vec![content_filter_final_event()]], false).await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn a_later_filtered_call_does_not_pass_on_earlier_text() {
+    let (result, _) = record(
+        vec![
+            vec![
+                text_event("Let me check. "),
+                tool_call_event("c1", "echo", json!({ "text": "x" })),
+                final_event(),
+            ],
+            vec![content_filter_final_event()],
+        ],
+        true,
+    )
+    .await;
+    let result = result.expect("the earlier text is kept");
+    assert!(
+        result.interrupted.is_some(),
+        "the filtered call is reported"
+    );
+}
+
+/// Counts the calls running at once.
+struct OverlapTool {
+    running: Arc<std::sync::atomic::AtomicUsize>,
+    most: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl rig::tool::Tool for OverlapTool {
+    const NAME: &'static str = "echo";
+    type Args = serde_json::Value;
+    type Output = String;
+    type Error = std::convert::Infallible;
+
+    fn description(&self) -> String {
+        "Wait a moment".into()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        _args: serde_json::Value,
+    ) -> Result<String, std::convert::Infallible> {
+        use std::sync::atomic::Ordering;
+        let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        Ok("done".into())
+    }
+}
+
+/// The permission gate and every host's approval card assume one call
+/// runs at a time.
+#[tokio::test]
+async fn the_calls_of_one_reply_run_one_at_a_time() {
+    let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let model = scripted_model(vec![
+        vec![
+            tool_call_event("c1", "echo", json!({})),
+            tool_call_event("c2", "echo", json!({})),
+            tool_call_event("c3", "echo", json!({})),
+            final_event(),
+        ],
+        vec![text_event("ok"), final_event()],
+    ]);
+    let agent = AgentBuilder::new(model)
+        .tool(OverlapTool {
+            running: Arc::default(),
+            most: most.clone(),
+        })
+        .build();
+    let (result, _) = record_agent(agent).await;
+    result.expect("the turn succeeds");
+    assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(TOOL_CONCURRENCY, 1);
+}

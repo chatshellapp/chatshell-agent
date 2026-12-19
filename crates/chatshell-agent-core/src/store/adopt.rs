@@ -249,4 +249,86 @@ mod tests {
         let db = Database::new(path.to_str().unwrap()).await.unwrap();
         assert!(!adopt_foreign_file(db.pool().clone(), 13).await.unwrap());
     }
+
+    fn message(conversation_id: &str, content: &str) -> crate::store::models::CreateMessageRequest {
+        crate::store::models::CreateMessageRequest {
+            conversation_id: Some(conversation_id.into()),
+            parent_id: None,
+            sender_type: "user".into(),
+            sender_id: None,
+            content: content.into(),
+            tokens: None,
+        }
+    }
+
+    /// An iOS file from before search existed has no `messages_fts`; it is
+    /// adopted at the current version, so the ladder step that creates the
+    /// table never runs. Opening it creates and fills the table, and new
+    /// messages save.
+    #[tokio::test]
+    async fn a_file_without_the_search_table_gets_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = testflight_copy(&dir);
+        {
+            let pool = sqlx::SqlitePool::connect(&format!("sqlite:{path}"))
+                .await
+                .unwrap();
+            sqlx::query("DROP TABLE messages_fts")
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+
+        let db = Database::new(&path).await.unwrap();
+
+        assert!(
+            !db.search_message_rows("Kyoto", 10, 0)
+                .await
+                .unwrap()
+                .is_empty(),
+            "existing messages are indexed"
+        );
+        let conversation = db.list_conversations().await.unwrap().remove(0);
+        db.create_message(message(&conversation.id, "and Nara afterwards"))
+            .await
+            .unwrap();
+        assert!(
+            !db.search_message_rows("Nara", 10, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A message insert that fails part-way leaves nothing behind, so the
+    /// retry with the same id succeeds once the cause is gone.
+    #[tokio::test]
+    async fn a_failed_insert_can_be_retried_with_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = testflight_copy(&dir);
+        let db = Database::new(&path).await.unwrap();
+        let conversation = db.list_conversations().await.unwrap().remove(0);
+
+        sqlx::query("ALTER TABLE messages_fts RENAME TO messages_fts_away")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let id = uuid::Uuid::now_v7().to_string();
+        assert!(
+            db.create_message_with_id(id.clone(), message(&conversation.id, "first try"))
+                .await
+                .is_err()
+        );
+        assert!(db.get_message(&id).await.unwrap().is_none());
+
+        sqlx::query("ALTER TABLE messages_fts_away RENAME TO messages_fts")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.create_message_with_id(id.clone(), message(&conversation.id, "first try"))
+            .await
+            .unwrap();
+        assert!(db.get_message(&id).await.unwrap().is_some());
+    }
 }

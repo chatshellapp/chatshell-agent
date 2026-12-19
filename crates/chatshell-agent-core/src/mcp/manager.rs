@@ -1422,7 +1422,9 @@ mod tests {
     #[test]
     fn sanitize_name_keeps_safe_characters() {
         assert_eq!(sanitize_name("My Server 01"), "My Server 01");
-        assert_eq!(sanitize_name("服务器"), "服务器");
+        for name in ["服务器", "サーバー", "서버"] {
+            assert_eq!(sanitize_name(name), name);
+        }
         assert_eq!(sanitize_name(""), "");
     }
 

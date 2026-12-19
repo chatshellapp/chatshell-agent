@@ -15,7 +15,7 @@ use super::TurnResult;
 use super::mcp::{McpTurnEvent, TurnMcp};
 use super::permission::{AutoModeResolution, GateEvent, SessionGate, TurnPermission};
 use super::platform::PlatformToolExecutor;
-use super::recorder::{RecordedReply, TurnRecorder};
+use super::recorder::{RecordedReply, TurnEnd, TurnRecorder};
 use super::request::{RequestEvent, RequestObserver, TurnRequest, run_request_gated};
 use crate::types::AgentError;
 
@@ -339,7 +339,13 @@ impl Session {
                 let _ = tx.send(None);
                 match task.await {
                     Ok(recorder) => {
-                        let recorded = recorder.finish(result.as_ref().ok()).await;
+                        let end = match &result {
+                            Ok(result) => TurnEnd::Settled(result),
+                            Err(AgentError::Cancelled) => TurnEnd::Stopped,
+                            Err(_) if cancellation.is_cancelled() => TurnEnd::Stopped,
+                            Err(_) => TurnEnd::Failed,
+                        };
+                        let recorded = recorder.finish(end).await;
                         observer(SessionEvent::Recorded(recorded));
                     }
                     Err(error) => tracing::error!("turn recorder stopped: {error}"),

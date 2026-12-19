@@ -142,6 +142,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<()> {
     ensure_search_result_items_column(pool).await?;
     ensure_message_tree_columns(pool).await?;
     ensure_skill_files_manifest_column(pool).await?;
+    search::ensure_messages_fts_table(pool).await?;
 
     Ok(())
 }

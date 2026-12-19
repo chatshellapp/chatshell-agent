@@ -81,6 +81,10 @@ impl Database {
             },
         };
 
+        // The row, its search entry and the conversation's leaf land
+        // together: a failure part-way leaves nothing, so a retry with the
+        // same id can succeed.
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO messages (id, conversation_id, parent_id, sender_type, sender_id, content, tokens, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -94,7 +98,7 @@ impl Database {
         .bind(req.tokens)
         .bind(&now)
         .bind(&now)
-        .execute(self.pool.as_ref())
+        .execute(&mut *tx)
         .await?;
 
         let tokenized = tokenizer::tokenize_for_search(&req.content);
@@ -105,7 +109,7 @@ impl Database {
         .bind(&tokenized)
         .bind(&id)
         .bind(conv_id)
-        .execute(self.pool.as_ref())
+        .execute(&mut *tx)
         .await?;
 
         if !conv_id.is_empty() {
@@ -117,9 +121,10 @@ impl Database {
             .bind(&now)
             .bind(&id)
             .bind(conv_id)
-            .execute(self.pool.as_ref())
+            .execute(&mut *tx)
             .await?;
         }
+        tx.commit().await?;
 
         tracing::info!("✅ [db] INSERT completed");
 

@@ -44,6 +44,15 @@ pub struct ChatMessageImage {
     pub media_type: String,
 }
 
+/// A text document attached to a user message (a file's text, or a PDF's
+/// extracted text).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMessageDocument {
+    pub name: String,
+    pub content: String,
+    pub media_type: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatToolCall {
     pub id: String,

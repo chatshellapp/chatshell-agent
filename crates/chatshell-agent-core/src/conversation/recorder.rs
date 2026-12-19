@@ -311,9 +311,15 @@ impl TurnRecorder {
             }) => {
                 let display_order = self.order.on_tool_call();
                 let row_id = self.row_ids.assign(id);
+                // The row id is ours; the provider's id is what the next turn
+                // replays, so it is kept as the call id.
+                let call_id = call_id
+                    .clone()
+                    .filter(|call_id| !call_id.is_empty())
+                    .or_else(|| (row_id != *id).then(|| id.clone()));
                 let call = ReplyToolCall {
                     id: row_id,
-                    call_id: call_id.clone(),
+                    call_id,
                     tool_name: name.clone(),
                     tool_input: Some(arguments_json.clone()),
                     tool_output: None,
@@ -366,9 +372,13 @@ impl TurnRecorder {
         }
     }
 
-    /// Write the reply's final state; `result` is `None` for a turn that
-    /// failed before producing output.
-    pub async fn finish(mut self, result: Option<&TurnResult>) -> RecordedReply {
+    /// Write the reply's final state. Calls still open end `cancelled`
+    /// after a stop and `error` when the turn failed.
+    pub async fn finish(mut self, end: TurnEnd<'_>) -> RecordedReply {
+        let result = match end {
+            TurnEnd::Settled(result) => Some(result),
+            TurnEnd::Failed | TurnEnd::Stopped => None,
+        };
         let parsed = crate::thinking::parse_thinking_content(&self.text);
         let content = result
             .map(|r| r.content.clone())
@@ -441,7 +451,11 @@ impl TurnRecorder {
                 error: Some(error),
             };
         }
-        let cancelled = result.is_none_or(|r| r.cancelled);
+        let cancelled = match end {
+            TurnEnd::Settled(result) => result.cancelled,
+            TurnEnd::Failed => false,
+            TurnEnd::Stopped => true,
+        };
         for call in &mut self.tools {
             if call.status == "pending" || call.status == "running" {
                 call.status = if cancelled { "cancelled" } else { "error" }.into();
@@ -638,11 +652,22 @@ impl TurnRecorder {
     }
 }
 
-/// Row id per tool call id. The saved id is also the id the next turn
-/// replays to the provider, so a provider's own id stays the row id
-/// (Responses API `fc_` items and Mistral's nine-character ids are
-/// validated on replay). Ids too plain to key a row (`call_0`, `0`, from
-/// local servers, which accept any id) get a UUID v7. A recorded turn
+/// How a recorded turn ended.
+#[derive(Clone, Copy, Debug)]
+pub enum TurnEnd<'a> {
+    /// The turn settled with a result (which may itself be a stop).
+    Settled(&'a TurnResult),
+    /// The turn failed without a result.
+    Failed,
+    /// The user stopped the turn before it had a result.
+    Stopped,
+}
+
+/// Row id per tool call id. Every row gets a UUID v7 (database keys are
+/// UUID v7; provider ids repeat across replies on local servers, `call_0`).
+/// The provider's id is saved as the row's `call_id`, which the next turn
+/// replays, so ids a provider validates on replay (Responses API `fc_`
+/// items, Mistral's nine-character ids) go back unchanged. A recorded turn
 /// reports its calls under their row ids everywhere (stream events, gate
 /// cards, the host's tool calls), so what a host shows live is what it
 /// reads back.
@@ -678,12 +703,19 @@ impl RowIds {
                 call_id,
                 name,
                 arguments_json,
-            }) => RequestEvent::Turn(TurnEvent::ToolCallQueued {
-                id: self.assign(&id),
-                call_id,
-                name,
-                arguments_json,
-            }),
+            }) => {
+                let row_id = self.assign(&id);
+                // The provider's id stays with the call as its replay id.
+                let call_id = call_id
+                    .filter(|call_id| !call_id.is_empty())
+                    .or_else(|| (row_id != id).then_some(id));
+                RequestEvent::Turn(TurnEvent::ToolCallQueued {
+                    id: row_id,
+                    call_id,
+                    name,
+                    arguments_json,
+                })
+            }
             RequestEvent::Turn(TurnEvent::ToolCallCompleted { id, output }) => {
                 RequestEvent::Turn(TurnEvent::ToolCallCompleted {
                     id: self.assign(&id),
@@ -749,20 +781,13 @@ impl PlatformToolExecutor for RowIdExecutor {
     }
 }
 
-/// A tool call's row id: the turn's id when it is a UUID v7, else a new one.
+/// A tool call's row id: the id itself when it is already a row id (a
+/// UUID v7, as events a host replays carry), else a new UUID v7.
 fn row_id_for(id: &str) -> String {
-    if is_distinctive(id) {
-        id.to_string()
-    } else {
-        Uuid::now_v7().to_string()
+    match Uuid::parse_str(id) {
+        Ok(uuid) if uuid.get_version_num() == 7 => id.to_string(),
+        _ => Uuid::now_v7().to_string(),
     }
-}
-
-/// An id unlikely to repeat in another reply: at least nine characters and
-/// not a counter (a prefix followed by digits only).
-fn is_distinctive(id: &str) -> bool {
-    let tail = id.rsplit(['_', '-', ':']).next().unwrap_or(id);
-    id.len() >= 9 && !tail.is_empty() && !tail.chars().all(|c| c.is_ascii_digit())
 }
 
 /// Heuristic duplicate detection for streamed images. The API may re-send

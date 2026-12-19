@@ -155,7 +155,12 @@ mod tests {
     fn multibyte_paths_survive_chunk_boundaries() {
         let mut wide = launch();
         wide.denied = (0..3000)
-            .map(|i| PathBuf::from(format!(r"C:\工作\{i}\.env")))
+            .map(|i| {
+                // Chinese, Japanese and Korean folder names, all three
+                // bytes a character in UTF-8.
+                let folder = ["工作", "作業", "작업"][i % 3];
+                PathBuf::from(format!(r"C:\{folder}\{i}\.env"))
+            })
             .collect();
         let mut env = Vec::new();
         encode(&wide, &mut env).unwrap();

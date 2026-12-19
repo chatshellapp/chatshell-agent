@@ -1256,7 +1256,23 @@ impl ReplyRecording {
             };
         };
         let result = terminal.turn_result();
-        let recorded = blocking(async move { Ok(recorder.finish(result.as_ref()).await) });
+        let stopped = matches!(
+            terminal,
+            crate::session::TurnEvent::Failed {
+                kind: crate::session::TurnFailureKind::Cancelled,
+                ..
+            }
+        );
+        let recorded = blocking(async move {
+            let end = match &result {
+                Some(result) => {
+                    chatshell_agent_core::conversation::recorder::TurnEnd::Settled(result)
+                }
+                None if stopped => chatshell_agent_core::conversation::recorder::TurnEnd::Stopped,
+                None => chatshell_agent_core::conversation::recorder::TurnEnd::Failed,
+            };
+            Ok(recorder.finish(end).await)
+        });
         let info = match recorded {
             Ok(recorded) => RecordedReplyInfo {
                 discarded: recorded.discarded,
@@ -3378,8 +3394,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = open(&dir);
         let conversation = store.create_conversation(None, "t".into()).unwrap();
+        // Multibyte text (Chinese, Japanese, Korean) is cut by characters.
         store
-            .create_message(user_message(&conversation.id, &"结论".repeat(1000)))
+            .create_message(user_message(&conversation.id, &"结论結論결론".repeat(400)))
             .unwrap();
         let listed = store.conversations().unwrap();
         let preview = listed[0].last_message.clone().unwrap();

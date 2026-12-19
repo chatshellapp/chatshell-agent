@@ -652,12 +652,15 @@ mod tests {
 
     #[test]
     fn build_line_snippet_handles_multibyte_matches() {
-        let line = format!("{}針{}", "日".repeat(50), "日".repeat(50));
-        let out = build_line_snippet(&line, &["針"], 120);
-        assert!(out.contains("針"));
-        assert!(out.starts_with("..."));
-        assert!(out.ends_with("..."));
-        assert_eq!(out.len(), 3 + 87 + 3); // fragment is 29 chars = 87 bytes
+        // Japanese kanji and Korean hangul, both three bytes a character.
+        for (filler, needle) in [("日", "針"), ("한", "침")] {
+            let line = format!("{}{needle}{}", filler.repeat(50), filler.repeat(50));
+            let out = build_line_snippet(&line, &[needle], 120);
+            assert!(out.contains(needle));
+            assert!(out.starts_with("..."));
+            assert!(out.ends_with("..."));
+            assert_eq!(out.len(), 3 + 87 + 3); // fragment is 29 chars = 87 bytes
+        }
     }
 
     #[test]

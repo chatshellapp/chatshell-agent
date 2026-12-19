@@ -47,7 +47,6 @@ hkdf.workspace = true
 sha2.workspace = true
 anyhow.workspace = true
 futures.workspace = true
-nanoid.workspace = true
 rand.workspace = true
 regex.workspace = true
 ab_glyph.workspace = true

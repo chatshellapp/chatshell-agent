@@ -76,7 +76,9 @@ pub mod web_fetch_chain;
 pub mod web_search;
 pub mod web_search_chain;
 
-pub use agent::{AgentExtras, build_agent, create_http_client, generation_options, http_transport};
+pub use agent::{
+    AgentExtras, build_agent, create_http_client, generation_options, http_transport, user_content,
+};
 pub use history::{HistoryRole, HistoryRow, ToolCallRow, pair_history};
 pub use mcp::{McpHttpConfig, McpToolInfo};
 pub use provider_model::{ProviderModel, completion_model};
@@ -89,8 +91,8 @@ pub use thinking::{ParsedContent, parse_thinking_content};
 pub use tokenizer::{tokenize_for_search, tokenize_query};
 pub use tool_definitions::{builtin_tool_definitions, web_fetch_definition, web_search_definition};
 pub use types::{
-    AgentError, AgentRequest, ChatMessage, ChatMessageImage, ChatToolCall, ClientToolDefinition,
-    MessageRole, ProviderConfig, SamplingParameters,
+    AgentError, AgentRequest, ChatMessage, ChatMessageDocument, ChatMessageImage, ChatToolCall,
+    ClientToolDefinition, MessageRole, ProviderConfig, SamplingParameters,
 };
 pub use web_fetch::FetchedResource;
 pub use web_search::SearchResult;

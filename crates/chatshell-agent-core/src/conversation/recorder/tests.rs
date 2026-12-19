@@ -93,7 +93,11 @@ async fn run(f: &Fixture, events: &[RequestEvent], result: Option<&TurnResult>) 
     for event in events {
         recorder.record(event).await;
     }
-    recorder.finish(result).await
+    let end = match result {
+        Some(result) => TurnEnd::Settled(result),
+        None => TurnEnd::Failed,
+    };
+    recorder.finish(end).await
 }
 
 #[tokio::test]
@@ -283,6 +287,18 @@ async fn unfinished_calls_end_cancelled_after_a_stop_and_failed_otherwise() {
         g.db.reply_tool_calls(&g.reply_id).await.unwrap()[0].status,
         "error"
     );
+
+    // A turn that failed without a result is an error, not a stop.
+    for (end, status) in [(TurnEnd::Failed, "error"), (TurnEnd::Stopped, "cancelled")] {
+        let h = fixture().await;
+        let mut recorder = TurnRecorder::new(h.db.clone(), &h.reply_id);
+        recorder.record(&queued("t1")).await;
+        recorder.finish(end).await;
+        assert_eq!(
+            h.db.reply_tool_calls(&h.reply_id).await.unwrap()[0].status,
+            status
+        );
+    }
 }
 
 #[tokio::test]
@@ -294,7 +310,7 @@ async fn a_turn_with_nothing_discards_the_placeholder() {
         move |conversation: &str| seen.lock().unwrap().push(conversation.to_string()),
     ));
 
-    let recorded = recorder.finish(None).await;
+    let recorded = recorder.finish(TurnEnd::Failed).await;
 
     assert!(recorded.discarded);
     assert!(f.db.get_message(&f.reply_id).await.unwrap().is_none());
@@ -406,23 +422,52 @@ fn duplicate_images_match_exact_and_near_size_copies() {
 }
 
 #[test]
-fn provider_ids_stay_row_ids_unless_too_plain() {
-    for kept in [
+fn every_row_id_is_a_uuid_v7() {
+    for provider_id in [
         "call_8f2a9c1d7b",
         "toolu_01A09q90qw90lq917835lq9",
         "fc_68af3e2b",
         "D681PevKs",
+        "call_0",
+        "0",
     ] {
-        assert_eq!(row_id_for(kept), kept);
-    }
-    for plain in ["call_0", "0", "c1", "tool_12345678", "call-42424242"] {
-        let row_id = row_id_for(plain);
+        let row_id = row_id_for(provider_id);
         assert_eq!(
             Uuid::parse_str(&row_id).unwrap().get_version_num(),
             7,
-            "{plain}"
+            "{provider_id}"
         );
     }
+    // An id that already is a row id keeps it.
+    let row_id = Uuid::now_v7().to_string();
+    assert_eq!(row_id_for(&row_id), row_id);
+}
+
+#[test]
+fn the_provider_id_travels_as_the_call_id() {
+    let ids = RowIds::default();
+    let event = ids.map_event(RequestEvent::Turn(TurnEvent::ToolCallQueued {
+        id: "toolu_01A09q90qw90lq917835lq9".into(),
+        call_id: None,
+        name: "read".into(),
+        arguments_json: "{}".into(),
+    }));
+    let RequestEvent::Turn(TurnEvent::ToolCallQueued { id, call_id, .. }) = event else {
+        panic!("a queued call");
+    };
+    assert_eq!(Uuid::parse_str(&id).unwrap().get_version_num(), 7);
+    assert_eq!(call_id.as_deref(), Some("toolu_01A09q90qw90lq917835lq9"));
+    // A Responses call keeps its own correlator.
+    let event = ids.map_event(RequestEvent::Turn(TurnEvent::ToolCallQueued {
+        id: "fc_68af3e2b".into(),
+        call_id: Some("call_8f2a9c1d7b".into()),
+        name: "read".into(),
+        arguments_json: "{}".into(),
+    }));
+    let RequestEvent::Turn(TurnEvent::ToolCallQueued { call_id, .. }) = event else {
+        panic!("a queued call");
+    };
+    assert_eq!(call_id.as_deref(), Some("call_8f2a9c1d7b"));
 }
 
 #[tokio::test]
@@ -505,7 +550,7 @@ async fn a_new_reply_is_written_on_the_first_output() {
     assert_eq!(row.parent_id.as_deref(), Some(reply.parent_id.as_str()));
     assert_eq!(row.sender_id.as_deref(), Some("m1"));
 
-    let recorded = recorder.finish(Some(&result("Hi"))).await;
+    let recorded = recorder.finish(TurnEnd::Settled(&result("Hi"))).await;
     assert!(!recorded.discarded);
     assert_eq!(
         f.db.get_message(&reply.id).await.unwrap().unwrap().content,
@@ -519,7 +564,7 @@ async fn a_new_reply_without_output_leaves_no_row_at_all() {
     let reply = new_reply(&f).await;
 
     let recorded = TurnRecorder::new_reply(f.db.clone(), reply.clone())
-        .finish(None)
+        .finish(TurnEnd::Failed)
         .await;
 
     assert!(recorded.discarded);
@@ -537,7 +582,7 @@ async fn a_new_reply_whose_output_came_only_with_the_result_is_written() {
     let reply = new_reply(&f).await;
 
     TurnRecorder::new_reply(f.db.clone(), reply.clone())
-        .finish(Some(&result("all at once")))
+        .finish(TurnEnd::Settled(&result("all at once")))
         .await;
 
     assert_eq!(
@@ -580,7 +625,7 @@ async fn a_reply_row_that_failed_to_write_is_retried_on_the_next_output() {
     assert!(f.db.get_message(&reply.id).await.unwrap().is_some());
 
     recorder.record(&completed("t1", "done")).await;
-    let recorded = recorder.finish(Some(&result("Hello"))).await;
+    let recorded = recorder.finish(TurnEnd::Settled(&result("Hello"))).await;
     assert!(!recorded.discarded);
     assert_eq!(recorded.error, None);
     assert_eq!(
@@ -600,7 +645,7 @@ async fn a_reply_row_that_never_writes_is_reported_not_saved() {
 
     block_insert(&f, &reply.id).await;
     recorder.record(&text("Hello")).await;
-    let recorded = recorder.finish(Some(&result("Hello"))).await;
+    let recorded = recorder.finish(TurnEnd::Settled(&result("Hello"))).await;
 
     assert!(!recorded.discarded);
     let error = recorded.error.expect("the lost reply is reported");
@@ -624,7 +669,7 @@ async fn a_reply_row_that_fails_until_the_end_is_written_by_the_final_attempts()
             .await
             .unwrap();
     });
-    let recorded = recorder.finish(Some(&result("Hello"))).await;
+    let recorded = recorder.finish(TurnEnd::Settled(&result("Hello"))).await;
     unblock.await.unwrap();
 
     assert_eq!(recorded.error, None);

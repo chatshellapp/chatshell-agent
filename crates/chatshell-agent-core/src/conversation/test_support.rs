@@ -75,6 +75,14 @@ pub fn length_final_event() -> MockEvent {
     MockStreamEvent::FinalResponse(finish)
 }
 
+/// The end of a model call the provider's content filter stopped (an
+/// Anthropic `refusal`, an OpenAI `content_filter`).
+pub fn content_filter_final_event() -> MockEvent {
+    let mut finish = mock_final(Usage::default());
+    finish.reason = Some(FinishReason::ContentFilter);
+    MockStreamEvent::FinalResponse(finish)
+}
+
 pub fn error_event(message: &str) -> MockEvent {
     MockStreamEvent::Error(MockError::provider(message))
 }

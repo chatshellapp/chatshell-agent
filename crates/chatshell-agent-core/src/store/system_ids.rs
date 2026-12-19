@@ -7,8 +7,9 @@
 //! split identities across devices (real-device findings: FK failures on
 //! fresh joins, duplicated providers breaking the model picker).
 //!
-//! iOS never seeds these rows (it receives them via sync), so this module
-//! is desktop-only by design.
+//! Every app seeds through the shared store, so the same label gives the
+//! same id on desktop, iOS and Android, and a row seeded on two devices
+//! merges into one.
 
 use uuid::Uuid;
 

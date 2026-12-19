@@ -205,6 +205,10 @@ fn is_turn_limit_end(error: &PromptError) -> bool {
     }
 }
 
+/// Tool calls of one model call that may run at once. Hosts and the
+/// permission gate rely on one: see [`run_turn`].
+pub const TOOL_CONCURRENCY: usize = 1;
+
 macro_rules! stream_error {
     ($errors:expr, $($arg:tt)*) => {
         match $errors {
@@ -233,7 +237,13 @@ pub async fn run_turn(
     let mut request = agent
         .prompt(prompt)
         .history(history)
-        .max_turns(options.max_turns);
+        .max_turns(options.max_turns)
+        // One call at a time, in call order: the permission gate holds at
+        // most one approval per turn, each host shows one approval card per
+        // conversation, and tools such as bash and write act on the same
+        // workspace. rig's default is the same; it is set here so a change
+        // of default cannot run calls side by side.
+        .tool_concurrency(TOOL_CONCURRENCY);
     if let Some(hook) = limit::FinalCallHook::for_budget(options.max_turns) {
         request = request.add_hook(hook);
     }
@@ -255,6 +265,10 @@ pub async fn run_turn(
     // transient error followed by more output is recovered and cleared.
     let mut trailing_error: Option<String> = None;
     let mut output_limited = false;
+    // A model call the provider's filter stopped after it wrote text, and
+    // where the text of the current model call starts.
+    let mut refused = false;
+    let mut call_text_start = 0;
     let mut usage = TurnUsage::default();
 
     tracing::info!("📥 [{}] Processing stream...", log_prefix);
@@ -368,6 +382,9 @@ pub async fn run_turn(
                 trailing_error = None;
                 model_calls += 1;
                 output_limited = call.finish_reason == Some(FinishReason::Length);
+                refused = call.finish_reason == Some(FinishReason::ContentFilter)
+                    && full_content.len() > call_text_start;
+                call_text_start = full_content.len();
             }
             Ok(MultiTurnStreamItem::ToolCall { tool_call }) => {
                 consecutive_errors = 0;
@@ -454,6 +471,17 @@ pub async fn run_turn(
             Ok(_) => {
                 consecutive_errors = 0;
                 trailing_error = None;
+            }
+            Err(e) if refused => {
+                // A refusal is the model's answer: rig fails the turn on a
+                // filtered finish, but the text it wrote is the reply, as
+                // a refusal that finishes normally would be.
+                tracing::info!(
+                    "🚫 [{}] The provider filtered the reply; keeping its text as the answer: {}",
+                    log_prefix,
+                    strip_internal_prefixes(&e.to_string())
+                );
+                break;
             }
             Err(e) if is_turn_limit_end(&e) && !full_content.is_empty() => {
                 // The budget is spent: the turn ends on the text so far.

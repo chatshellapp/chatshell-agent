@@ -1,9 +1,15 @@
 use rig::agent::{Agent, AgentBuilder};
 use rig::completion::{GenerationOptions, Message, OnUnsupported};
 use rig::http_client::{DynHttpClient, ReqwestClient};
-use rig::message::{DocumentSourceKind, Image, ImageDetail, ImageMediaType, UserContent};
+use rig::message::{
+    DocumentContent, DocumentData, DocumentMediaType, DocumentSourceKind, Image, ImageDetail,
+    ImageMediaType, UserContent,
+};
 
-use crate::types::{AgentError, AgentRequest, ChatMessage, MessageRole, SamplingParameters};
+use crate::types::{
+    AgentError, AgentRequest, ChatMessage, ChatMessageDocument, ChatMessageImage, MessageRole,
+    SamplingParameters,
+};
 
 /// The sampling parameters of an Anthropic request: the caller's, plus a
 /// model-sized `max_tokens` (required by the API) and a readable-thinking
@@ -218,9 +224,32 @@ pub(crate) fn build_messages(
 
 /// A user message with its images.
 fn user_message(message: &ChatMessage) -> Message {
+    Message::User {
+        content: user_content(&message.content, &message.images, &[]),
+    }
+}
+
+/// A user turn's content for every host: the text, then each attached
+/// document as text, then the images. Images of a type no provider takes
+/// are left out rather than failing the request.
+pub fn user_content(
+    text: &str,
+    images: &[ChatMessageImage],
+    documents: &[ChatMessageDocument],
+) -> Vec<UserContent> {
     let mut contents: Vec<UserContent> = Vec::new();
-    contents.push(UserContent::text(message.content.clone()));
-    for image in &message.images {
+    contents.push(UserContent::text(text));
+    for document in documents {
+        contents.push(UserContent::Document(DocumentContent {
+            data: DocumentData::Text(format!(
+                "<document>\n<filename>{}</filename>\n<content>\n{}\n</content>\n</document>",
+                document.name, document.content
+            )),
+            media_type: Some(document_media_type(&document.media_type)),
+            additional_params: None,
+        }));
+    }
+    for image in images {
         if let Some(media_type) = mime_to_image_media_type(&image.media_type) {
             contents.push(UserContent::Image(Image {
                 data: DocumentSourceKind::Base64(image.base64.clone()),
@@ -233,7 +262,24 @@ fn user_message(message: &ChatMessage) -> Message {
             }));
         }
     }
-    Message::User { content: contents }
+    contents
+}
+
+/// The media type a text document is sent as. Documents carry text, so a
+/// PDF (its extracted text) and unknown types go as plain text: rig's Chat
+/// Completions adapter rejects a `String` source declared as PDF ("PDF
+/// documents must be base64-encoded"), and text-only providers drop it.
+fn document_media_type(mime: &str) -> DocumentMediaType {
+    match mime.to_ascii_lowercase().as_str() {
+        "text/markdown" => DocumentMediaType::MARKDOWN,
+        "text/html" => DocumentMediaType::HTML,
+        "text/css" => DocumentMediaType::CSS,
+        "text/csv" => DocumentMediaType::CSV,
+        "application/xml" | "text/xml" => DocumentMediaType::XML,
+        "text/javascript" | "application/javascript" => DocumentMediaType::Javascript,
+        "text/x-python" => DocumentMediaType::Python,
+        _ => DocumentMediaType::TXT,
+    }
 }
 
 /// Convert a MIME string (e.g. `image/png`) to rig's `ImageMediaType`.
