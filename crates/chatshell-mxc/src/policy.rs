@@ -1,7 +1,9 @@
 //! Portable translation of a [`MxcLaunch`] into a native MXC request.
 //!
 //! Profile (requirements FR-23), identical in shape to Seatbelt/bubblewrap:
-//! - reads: every local volume root read-only (recursive), minus `denied`;
+//! - reads: every mounted local volume root read-only (recursive), minus
+//!   `denied` (letters with no usable volume are left out, see
+//!   [`select_read_roots`]);
 //! - writes: the writable roots, minus the `read_only` carveouts
 //!   (BaseContainer lets a more specific path override an ancestor grant);
 //! - network: loopback only (both directions, so local dev servers work)
@@ -147,6 +149,75 @@ pub fn build_request(
     })
 }
 
+/// How the host reports one drive letter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveState {
+    /// A local volume that is mounted and readable.
+    Ready,
+    /// A network drive: never granted by default.
+    Remote,
+    /// A local letter with no usable volume behind it: an empty optical
+    /// drive or card reader, a file system Windows cannot read, a locked
+    /// volume, a dangling `subst`. The process security environment refuses
+    /// to start when such a root is granted (`ERROR_INVALID_DRIVE`).
+    Unavailable,
+}
+
+/// Default read roots for a launch.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ReadRoots {
+    /// Roots to grant read-only.
+    pub granted: Vec<PathBuf>,
+    /// Local roots left out because no usable volume is behind them; only
+    /// reported in launch errors.
+    pub skipped: Vec<PathBuf>,
+}
+
+/// Choose the default read roots: every ready local drive, plus the root
+/// of `cwd` when it is not among them (a share, or a drive that is not
+/// ready; the latter still fails the launch, which then names it).
+pub fn select_read_roots(
+    drives: impl IntoIterator<Item = (PathBuf, DriveState)>,
+    cwd: &Path,
+) -> ReadRoots {
+    let mut roots = ReadRoots::default();
+    for (root, state) in drives {
+        match state {
+            DriveState::Ready => roots.granted.push(root),
+            DriveState::Unavailable => roots.skipped.push(root),
+            DriveState::Remote => {}
+        }
+    }
+    if let Some(cwd_root) = cwd.ancestors().last()
+        && !roots.granted.iter().any(|root| root == cwd_root)
+    {
+        roots.skipped.retain(|root| root != cwd_root);
+        roots.granted.push(cwd_root.to_path_buf());
+    }
+    roots
+}
+
+impl ReadRoots {
+    /// One line for launch errors: which volumes were granted and skipped.
+    pub fn describe(&self) -> String {
+        let list = |paths: &[PathBuf]| {
+            paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut text = format!("volumes granted: {}", list(&self.granted));
+        if !self.skipped.is_empty() {
+            text.push_str(&format!(
+                "; skipped as unavailable: {}",
+                list(&self.skipped)
+            ));
+        }
+        text
+    }
+}
+
 fn unicode(path: &Path) -> Result<String> {
     path.to_str()
         .map(str::to_owned)
@@ -255,6 +326,66 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("SYSTEMROOT"), "{error}");
+    }
+
+    fn drives(entries: &[(&str, DriveState)]) -> Vec<(PathBuf, DriveState)> {
+        entries
+            .iter()
+            .map(|(root, state)| (PathBuf::from(root), *state))
+            .collect()
+    }
+
+    #[test]
+    fn unavailable_and_network_drives_are_not_granted() {
+        // Issue #7: an empty optical drive made every sandboxed launch fail.
+        let roots = select_read_roots(
+            drives(&[
+                ("/c", DriveState::Ready),
+                ("/f", DriveState::Unavailable),
+                ("/n", DriveState::Remote),
+                ("/z", DriveState::Ready),
+            ]),
+            Path::new("/c/work"),
+        );
+        // The cwd root (`/` off Windows) is always added.
+        assert_eq!(
+            roots.granted,
+            vec![PathBuf::from("/c"), PathBuf::from("/z"), "/".into()]
+        );
+        assert_eq!(roots.skipped, vec![PathBuf::from("/f")]);
+    }
+
+    #[test]
+    fn the_working_directory_root_is_granted_even_when_unavailable() {
+        let roots = select_read_roots(
+            drives(&[("/", DriveState::Unavailable), ("/z", DriveState::Ready)]),
+            Path::new("/work"),
+        );
+        assert_eq!(roots.granted, vec![PathBuf::from("/z"), PathBuf::from("/")]);
+        assert!(roots.skipped.is_empty());
+    }
+
+    #[test]
+    fn the_working_directory_root_is_not_granted_twice() {
+        let roots = select_read_roots(drives(&[("/", DriveState::Ready)]), Path::new("/work"));
+        assert_eq!(roots.granted, vec![PathBuf::from("/")]);
+    }
+
+    #[test]
+    fn the_description_names_granted_and_skipped_volumes() {
+        let roots = ReadRoots {
+            granted: vec!["C:\\".into(), "Z:\\".into()],
+            skipped: vec!["F:\\".into()],
+        };
+        assert_eq!(
+            roots.describe(),
+            "volumes granted: C:\\, Z:\\; skipped as unavailable: F:\\"
+        );
+        let roots = ReadRoots {
+            granted: vec!["C:\\".into()],
+            skipped: Vec::new(),
+        };
+        assert_eq!(roots.describe(), "volumes granted: C:\\");
     }
 
     #[test]

@@ -32,10 +32,12 @@ use mxc_sdk::process_security_environment_spec::process_security_environment_lay
 use windows_sys::Win32::Foundation::{GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     FindClose, FindFirstFileNameW, FindNextFileNameW, GetDriveTypeW, GetLogicalDrives,
+    GetVolumeInformationW,
 };
-use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
+use windows_sys::Win32::System::WindowsProgramming::{DRIVE_NO_ROOT_DIR, DRIVE_REMOTE};
 
-use crate::policy::{Host, build_request};
+use crate::policy::{DriveState, Host, ReadRoots, build_request, select_read_roots};
 
 pub(crate) fn is_available() -> bool {
     static USABLE: OnceLock<bool> = OnceLock::new();
@@ -103,7 +105,7 @@ pub(crate) fn run() -> Result<i32> {
             .map(|(key, value)| format!("{key}={value}"))
             .collect(),
         &Host {
-            read_roots: &read_roots,
+            read_roots: &read_roots.granted,
             hardlink_names: &hardlink_names,
         },
     )?;
@@ -112,34 +114,62 @@ pub(crate) fn run() -> Result<i32> {
     // only the launch error message is surfaced.
     let mut child = BaseContainerRunner::new()
         .spawn(&request, &mut logger, StdioMode::Inherit)
-        .map_err(|error| anyhow::anyhow!("{}", error.error_message))?;
+        .map_err(|error| anyhow::anyhow!("{} ({})", error.error_message, read_roots.describe()))?;
     child.wait().context("waiting for the sandboxed command")
 }
 
-/// Local (non-network) drive roots, plus the root of `cwd` if it lives on
-/// a share.
-fn local_read_roots(cwd: &Path) -> Result<Vec<PathBuf>> {
+/// Default read roots: every local drive letter with a usable volume,
+/// plus the root of `cwd` (see [`select_read_roots`]).
+fn local_read_roots(cwd: &Path) -> Result<ReadRoots> {
     let mask = unsafe { GetLogicalDrives() };
     ensure!(
         mask != 0,
         "cannot enumerate volumes: {}",
         std::io::Error::last_os_error()
     );
-    let mut roots: Vec<PathBuf> = (0..26u8)
+    let drives = (0..26u8)
         .filter(|index| mask & (1 << index) != 0)
-        .map(|index| PathBuf::from(format!("{}:\\", (b'A' + index) as char)))
-        .filter(|root| {
-            let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
-            let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
-            drive_type != DRIVE_REMOTE
-        })
-        .collect();
-    if let Some(cwd_root) = cwd.ancestors().last()
-        && !roots.iter().any(|root| root == cwd_root)
-    {
-        roots.push(cwd_root.to_path_buf());
+        .map(|index| {
+            let root = PathBuf::from(format!("{}:\\", (b'A' + index) as char));
+            let state = drive_state(&root);
+            (root, state)
+        });
+    Ok(select_read_roots(drives, cwd))
+}
+
+/// Classify one drive root. Network drives are never probed (a dead share
+/// can stall); a local one counts only if its volume answers, which an empty
+/// optical drive or card reader (`ERROR_NOT_READY`) or a file system
+/// Windows cannot read (`ERROR_UNRECOGNIZED_VOLUME`) does not.
+fn drive_state(root: &Path) -> DriveState {
+    let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
+    match unsafe { GetDriveTypeW(wide.as_ptr()) } {
+        DRIVE_REMOTE => DriveState::Remote,
+        DRIVE_NO_ROOT_DIR => DriveState::Unavailable,
+        _ => {
+            // No "insert a disk" dialog from legacy drivers while probing.
+            let mut previous = 0;
+            unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut previous) };
+            let ready = unsafe {
+                GetVolumeInformationW(
+                    wide.as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } != 0;
+            unsafe { SetThreadErrorMode(previous, std::ptr::null_mut()) };
+            if ready {
+                DriveState::Ready
+            } else {
+                DriveState::Unavailable
+            }
+        }
     }
-    Ok(roots)
 }
 
 /// Every hard-link name of `path` (requirements FR-25): MXC grants are
