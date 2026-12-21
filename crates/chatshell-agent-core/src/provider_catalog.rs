@@ -82,6 +82,9 @@ pub struct ProviderRoute {
     /// Shown in the built-in provider picker. Custom endpoints are created
     /// through the "custom" sentinel instead.
     pub builtin: bool,
+    /// Name of the brand icon every app bundles for this provider (without
+    /// extension); `None` shows a letter. Defaults to the row's id.
+    pub logo: Option<&'static str>,
 }
 
 impl ProviderRoute {
@@ -121,6 +124,7 @@ const fn row(
         listing: ModelListing::Rig,
         default_api_style: None,
         builtin: true,
+        logo: Some(id),
     }
 }
 
@@ -160,12 +164,15 @@ pub static PROVIDERS: &[ProviderRoute] = &[
         "https://api.anthropic.com",
         Backend::Anthropic(&anthropic_wire::ANTHROPIC),
     ),
-    row(
-        "gemini",
-        "Google Gemini",
-        "https://generativelanguage.googleapis.com",
-        Backend::Gemini,
-    ),
+    ProviderRoute {
+        logo: Some("google"),
+        ..row(
+            "gemini",
+            "Google Gemini",
+            "https://generativelanguage.googleapis.com",
+            Backend::Gemini,
+        )
+    },
     ProviderRoute {
         listing: ModelListing::OpenRouter,
         ..row(
@@ -176,6 +183,7 @@ pub static PROVIDERS: &[ProviderRoute] = &[
         )
     },
     ProviderRoute {
+        logo: Some("openai"),
         credential: Credential::SignIn,
         ..row(
             "chatgpt",
@@ -185,6 +193,7 @@ pub static PROVIDERS: &[ProviderRoute] = &[
         )
     },
     ProviderRoute {
+        logo: Some("githubcopilot"),
         credential: Credential::SignIn,
         ..row(
             "copilot",
@@ -253,12 +262,15 @@ pub static PROVIDERS: &[ProviderRoute] = &[
         "https://api.minimax.io/v1",
         Backend::OpenAi(&openai_wire::MINIMAX),
     ),
-    row(
-        "minimax_cn",
-        "MiniMax CN",
-        "https://api.minimaxi.com/v1",
-        Backend::OpenAi(&openai_wire::MINIMAX_CHINA),
-    ),
+    ProviderRoute {
+        logo: Some("minimax"),
+        ..row(
+            "minimax_cn",
+            "MiniMax CN",
+            "https://api.minimaxi.com/v1",
+            Backend::OpenAi(&openai_wire::MINIMAX_CHINA),
+        )
+    },
     row(
         "mira",
         "Mira",
@@ -283,18 +295,24 @@ pub static PROVIDERS: &[ProviderRoute] = &[
         "https://opencode.ai/inference",
         Backend::OpenAi(&openai_wire::OPENCODE),
     ),
-    row(
-        "opencode_go",
-        "OpenCode Go",
-        "https://opencode.ai/inference/go",
-        Backend::OpenAi(&openai_wire::OPENCODE_GO),
-    ),
+    ProviderRoute {
+        logo: Some("opencode"),
+        ..row(
+            "opencode_go",
+            "OpenCode Go",
+            "https://opencode.ai/inference/go",
+            Backend::OpenAi(&openai_wire::OPENCODE_GO),
+        )
+    },
     // International
-    compatible(
-        "github_models",
-        "GitHub Models",
-        "https://models.inference.ai.azure.com",
-    ),
+    ProviderRoute {
+        logo: Some("github"),
+        ..compatible(
+            "github_models",
+            "GitHub Models",
+            "https://models.inference.ai.azure.com",
+        )
+    },
     compatible(
         "fireworks",
         "Fireworks AI",
@@ -319,12 +337,15 @@ pub static PROVIDERS: &[ProviderRoute] = &[
         "https://api.z.ai/api/paas/v4",
         Backend::OpenAi(&openai_wire::ZAI),
     ),
-    row(
-        "zai_coding",
-        "Z.ai Coding Plan",
-        "https://api.z.ai/api/coding/paas/v4",
-        Backend::OpenAi(&openai_wire::ZAI_CODING),
-    ),
+    ProviderRoute {
+        logo: Some("zai"),
+        ..row(
+            "zai_coding",
+            "Z.ai Coding Plan",
+            "https://api.z.ai/api/coding/paas/v4",
+            Backend::OpenAi(&openai_wire::ZAI_CODING),
+        )
+    },
     // Chinese AI
     row(
         "zhipu",
@@ -334,27 +355,39 @@ pub static PROVIDERS: &[ProviderRoute] = &[
     ),
     compatible("yi", "01.AI", "https://api.lingyiwanwu.com/v1"),
     compatible("baichuan", "Baichuan", "https://api.baichuan-ai.com/v1"),
-    compatible(
-        "dashscope",
-        "Alibaba Cloud Bailian",
-        "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    ),
+    ProviderRoute {
+        logo: Some("bailian"),
+        ..compatible(
+            "dashscope",
+            "Alibaba Cloud Bailian",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        )
+    },
     compatible("stepfun", "StepFun", "https://api.stepfun.com/v1"),
-    compatible(
-        "doubao",
-        "Volcengine",
-        "https://ark.cn-beijing.volces.com/api/v3",
-    ),
-    compatible(
-        "tokenhub",
-        "Tencent Cloud TokenHub",
-        "https://tokenhub.tencentmaas.com/v1",
-    ),
-    compatible(
-        "baidu_cloud",
-        "Baidu Cloud",
-        "https://qianfan.baidubce.com/v2",
-    ),
+    ProviderRoute {
+        logo: Some("volcengine"),
+        ..compatible(
+            "doubao",
+            "Volcengine",
+            "https://ark.cn-beijing.volces.com/api/v3",
+        )
+    },
+    ProviderRoute {
+        logo: Some("tencentcloud"),
+        ..compatible(
+            "tokenhub",
+            "Tencent Cloud TokenHub",
+            "https://tokenhub.tencentmaas.com/v1",
+        )
+    },
+    ProviderRoute {
+        logo: Some("baiducloud"),
+        ..compatible(
+            "baidu_cloud",
+            "Baidu Cloud",
+            "https://qianfan.baidubce.com/v2",
+        )
+    },
     compatible(
         "siliconflow",
         "SiliconFlow",
@@ -365,7 +398,10 @@ pub static PROVIDERS: &[ProviderRoute] = &[
         "ModelScope",
         "https://api-inference.modelscope.cn/v1",
     ),
-    compatible("xirang", "Xirang", "https://wishub-x1.ctyun.cn/v1"),
+    ProviderRoute {
+        logo: Some("statecloud"),
+        ..compatible("xirang", "Xirang", "https://wishub-x1.ctyun.cn/v1")
+    },
     row(
         "mimo",
         "Xiaomi MiMo",
@@ -396,6 +432,7 @@ pub static PROVIDERS: &[ProviderRoute] = &[
     local("ovms", "OVMS", "http://127.0.0.1:8000/v1"),
     // Retired platforms (2026-09-30), kept so stored rows still resolve.
     ProviderRoute {
+        logo: None,
         builtin: false,
         ..compatible(
             "hunyuan",
@@ -404,6 +441,7 @@ pub static PROVIDERS: &[ProviderRoute] = &[
         )
     },
     ProviderRoute {
+        logo: None,
         builtin: false,
         ..compatible(
             "tencent_cloud_ti",
@@ -423,6 +461,7 @@ pub static PROVIDERS: &[ProviderRoute] = &[
     },
     // Custom endpoints, created through the "custom" sentinel.
     ProviderRoute {
+        logo: None,
         default_api_style: Some("responses"),
         builtin: false,
         ..row(
@@ -433,6 +472,7 @@ pub static PROVIDERS: &[ProviderRoute] = &[
         )
     },
     ProviderRoute {
+        logo: None,
         builtin: false,
         ..row(
             "custom_anthropic",
@@ -453,6 +493,13 @@ pub fn resolve(provider_type: &str) -> Option<&'static ProviderRoute> {
     PROVIDERS.iter().find(|route| route.id == provider_type)
 }
 
+/// The brand icon for a provider type, from its row. `None` for unknown
+/// types and for rows without one (custom endpoints, retired platforms with
+/// no icon).
+pub fn provider_logo(provider_type: &str) -> Option<&'static str> {
+    resolve(provider_type).and_then(|route| route.logo)
+}
+
 /// Default base URL for a provider type, when it has one.
 pub fn default_base_url(provider_type: &str) -> Option<&'static str> {
     resolve(provider_type)
@@ -463,6 +510,20 @@ pub fn default_base_url(provider_type: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_builtin_provider_has_a_logo() {
+        let missing: Vec<_> = PROVIDERS
+            .iter()
+            .filter(|route| route.builtin && route.logo.is_none())
+            .map(|route| route.id)
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(provider_logo("chatgpt"), Some("openai"));
+        assert_eq!(provider_logo("galadriel"), Some("galadriel"));
+        assert_eq!(provider_logo("custom"), None);
+        assert_eq!(provider_logo("not-a-provider"), None);
+    }
 
     #[test]
     fn ids_are_unique() {

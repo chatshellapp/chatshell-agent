@@ -27,6 +27,7 @@ pub mod language_detect;
 pub mod link_attachments;
 pub mod mcp;
 pub mod model_capabilities;
+pub mod model_logo;
 pub mod mxc_launch;
 pub mod net_policy;
 pub mod office;

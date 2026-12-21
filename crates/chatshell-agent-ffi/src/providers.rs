@@ -57,6 +57,30 @@ pub fn resolve_provider_route(provider_type: String) -> Option<ProviderRoute> {
     core::provider_catalog::resolve(&provider_type).map(Into::into)
 }
 
+/// The brand icon a provider type shows: the file name (without extension)
+/// of the avatar every app bundles. `None` shows a letter.
+#[uniffi::export]
+pub fn provider_logo(provider_type: String) -> Option<String> {
+    core::provider_catalog::provider_logo(&provider_type).map(str::to_string)
+}
+
+/// The brand icon for a model, by its id and then its display name; the
+/// same file-name convention as [`provider_logo`]. `None` shows a letter.
+#[uniffi::export]
+pub fn model_logo(model_id: String, name: Option<String>) -> Option<String> {
+    core::model_logo::model_logo(&model_id, name.as_deref()).map(str::to_string)
+}
+
+/// Every icon name [`model_logo`] can return, so apps can check they bundle
+/// each one.
+#[uniffi::export]
+pub fn model_logo_names() -> Vec<String> {
+    core::model_logo::model_logo_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
 /// One model a provider offers. Mirrors `chatshell_agent_core::RemoteModel`.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct RemoteModel {
