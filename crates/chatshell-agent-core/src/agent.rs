@@ -37,6 +37,7 @@ pub(crate) fn anthropic_sampling_parameters(
                 .unwrap_or_else(|| crate::anthropic_models::anthropic_default_max_tokens(model_id)),
         ),
         additional_params_json: additional.map(|value| value.to_string()),
+        reasoning_level: None,
     })
 }
 

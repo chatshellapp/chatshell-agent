@@ -45,6 +45,7 @@ pub mod provider_catalog;
 pub mod provider_model;
 pub mod provider_models;
 pub mod provider_registry;
+pub mod reasoning_level;
 pub mod replay;
 pub mod request_history;
 pub mod sandbox;

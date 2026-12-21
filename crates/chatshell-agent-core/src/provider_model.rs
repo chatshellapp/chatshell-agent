@@ -16,6 +16,7 @@ use rig::providers::{chatgpt, copilot};
 
 use crate::agent::http_transport;
 use crate::provider_catalog::{self, Backend, Credential, ProviderRoute};
+use crate::reasoning_level::{self, ReasoningWire, reasoning_wire};
 use crate::types::{AgentError, ProviderConfig, SamplingParameters};
 
 /// A provider's completion model and how requests to it are shaped.
@@ -31,6 +32,8 @@ pub struct ProviderModel {
     pub move_tool_images: bool,
     /// Whether the request goes to the OpenAI Responses API.
     pub responses_api: bool,
+    /// The shape reasoning controls take on this provider and API pick.
+    pub reasoning_wire: Option<ReasoningWire>,
 }
 
 /// Build the completion model `model_id` of `provider`. Async because a
@@ -44,12 +47,14 @@ pub async fn completion_model(
     })?;
     let key = api_key(provider, route)?;
     let base_url = base_url(provider, route)?;
+    let reasoning_wire = reasoning_wire(&provider.provider_type, provider.api_style.as_deref());
     let built = |model: DynModel<Completion>, move_tool_images: bool, responses_api: bool| {
         Ok(ProviderModel {
             model,
             route,
             move_tool_images,
             responses_api,
+            reasoning_wire,
         })
     };
     match route.backend {
@@ -166,6 +171,12 @@ fn openai_family(
         route,
         move_tool_images,
         responses_api: responses && fixed_route,
+        // The configured route, so a user's API pick is followed exactly.
+        reasoning_wire: Some(if responses {
+            ReasoningWire::Responses
+        } else {
+            ReasoningWire::ChatCompletions
+        }),
     })
 }
 
@@ -267,21 +278,20 @@ impl ProviderModel {
     /// - OpenRouter: `reasoning.effort: medium` for tool-free agents (a
     ///   streaming upstream may drop the thinking signatures multi-turn
     ///   tool use needs), and image output for image models.
+    ///
+    /// A reasoning level is written in first ([`crate::reasoning_level`]),
+    /// so the defaults above that only fill unset parameters step aside.
     pub fn parameters(
         &self,
         model_id: &str,
         parameters: &SamplingParameters,
         has_tools: bool,
     ) -> Result<SamplingParameters, AgentError> {
+        let parameters = &self.with_reasoning_level(model_id, parameters)?;
         if matches!(self.route.backend, Backend::Anthropic(_)) {
             return crate::agent::anthropic_sampling_parameters(model_id, parameters);
         }
-        let mut additional = parameters
-            .additional_params_json
-            .as_deref()
-            .map(serde_json::from_str::<serde_json::Value>)
-            .transpose()
-            .map_err(|error| AgentError::InvalidProvider(error.to_string()))?;
+        let mut additional = parse_additional(parameters)?;
         let reasoning_default = serde_json::json!({ "reasoning": { "effort": "medium" } });
         match self.route.id {
             "openai" | "custom_openai"
@@ -307,13 +317,50 @@ impl ProviderModel {
             temperature: parameters.temperature,
             max_tokens: parameters.max_tokens,
             additional_params_json: additional.map(|value| value.to_string()),
+            reasoning_level: None,
         })
     }
+
+    /// `parameters` with its reasoning level written into the additional
+    /// parameters in this wire's shape, and the level cleared.
+    fn with_reasoning_level(
+        &self,
+        model_id: &str,
+        parameters: &SamplingParameters,
+    ) -> Result<SamplingParameters, AgentError> {
+        let Some(level) = parameters.reasoning_level else {
+            return Ok(parameters.clone());
+        };
+        let additional = reasoning_level::apply(
+            parse_additional(parameters)?,
+            self.reasoning_wire,
+            model_id,
+            level,
+        );
+        Ok(SamplingParameters {
+            additional_params_json: additional.map(|value| value.to_string()),
+            reasoning_level: None,
+            ..parameters.clone()
+        })
+    }
+}
+
+/// The additional parameters of `parameters`, parsed.
+fn parse_additional(
+    parameters: &SamplingParameters,
+) -> Result<Option<serde_json::Value>, AgentError> {
+    parameters
+        .additional_params_json
+        .as_deref()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .transpose()
+        .map_err(|error| AgentError::InvalidProvider(error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reasoning_level::ReasoningLevel;
 
     fn config(provider_type: &str) -> ProviderConfig {
         ProviderConfig::new(provider_type, Some("key".into()))
@@ -409,9 +456,15 @@ mod tests {
 
     fn params(json: Option<&str>) -> SamplingParameters {
         SamplingParameters {
-            temperature: None,
-            max_tokens: None,
             additional_params_json: json.map(str::to_string),
+            ..SamplingParameters::default()
+        }
+    }
+
+    fn leveled(json: Option<&str>, level: ReasoningLevel) -> SamplingParameters {
+        SamplingParameters {
+            reasoning_level: Some(level),
+            ..params(json)
         }
     }
 
@@ -453,6 +506,79 @@ mod tests {
         assert_eq!(additional(user).unwrap(), serde_json::json!({"a": 1}));
         let other = openai.parameters("gpt-4o", &params(None), true).unwrap();
         assert!(other.additional_params_json.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reasoning_level_follows_the_wire_and_replaces_the_defaults() {
+        use serde_json::json;
+        let openai = model(config("openai")).await;
+        let sent = openai
+            .parameters("gpt-5.1", &leveled(None, ReasoningLevel::High), true)
+            .unwrap();
+        assert_eq!(sent.reasoning_level, None);
+        assert_eq!(
+            additional(sent),
+            Some(json!({ "reasoning": { "effort": "high" } }))
+        );
+
+        let openrouter = model(config("openrouter")).await;
+        let sent = openrouter
+            .parameters("m", &leveled(None, ReasoningLevel::Off), false)
+            .unwrap();
+        assert_eq!(
+            additional(sent),
+            Some(json!({ "reasoning_effort": "none" }))
+        );
+
+        let mut chat = config("custom_openai");
+        chat.base_url = Some("https://gateway.example/v1".into());
+        chat.api_style = Some("chat_completions".into());
+        let sent = model(chat)
+            .await
+            .parameters(
+                "m",
+                &leveled(Some(r#"{"seed":1}"#), ReasoningLevel::Low),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            additional(sent),
+            Some(json!({ "seed": 1, "reasoning_effort": "low" }))
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_levels_keep_readable_thinking_unless_off() {
+        use serde_json::json;
+        let mut provider = config("custom_anthropic");
+        provider.base_url = Some("https://gateway.example".into());
+        let anthropic = model(provider).await;
+        let low = anthropic
+            .parameters("claude-opus-5-5", &leveled(None, ReasoningLevel::Low), true)
+            .unwrap();
+        let low = additional(low).unwrap();
+        assert_eq!(low["output_config"], json!({ "effort": "low" }));
+        assert_eq!(low["thinking"]["type"], "adaptive");
+        let off = anthropic
+            .parameters(
+                "claude-sonnet-5-5",
+                &leveled(None, ReasoningLevel::Off),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            additional(off),
+            Some(json!({ "thinking": { "type": "between_tools" } }))
+        );
+    }
+
+    #[tokio::test]
+    async fn providers_without_a_reasoning_control_ignore_the_level() {
+        let gemini = model(config("gemini")).await;
+        let sent = gemini
+            .parameters("gemini-3-pro", &leveled(None, ReasoningLevel::High), true)
+            .unwrap();
+        assert!(sent.additional_params_json.is_none());
     }
 
     #[tokio::test]

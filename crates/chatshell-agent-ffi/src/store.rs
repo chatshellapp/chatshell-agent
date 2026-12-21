@@ -1680,6 +1680,8 @@ impl ChatShellStore {
                 enabled_skill_ids: settings.enabled_skill_ids,
                 working_directory: settings.working_directory,
                 permission_mode: settings.permission_mode,
+                // The mobile clients don't pick a reasoning level yet.
+                reasoning_level: None,
                 updated_at: settings.updated_at,
             };
             db.insert_settings_row(&row).await

@@ -61,6 +61,8 @@ impl From<SamplingParameters> for core::SamplingParameters {
             temperature: value.temperature,
             max_tokens: value.max_tokens,
             additional_params_json: value.additional_params_json,
+            // The mobile clients don't send a conversation reasoning level yet.
+            reasoning_level: None,
         }
     }
 }

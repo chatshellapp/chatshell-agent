@@ -134,6 +134,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<()> {
     ensure_enabled_skill_ids_column(pool).await?;
     ensure_working_directory_column(pool).await?;
     ensure_permission_mode_column(pool).await?;
+    ensure_reasoning_level_column(pool).await?;
     ensure_api_style_column(pool).await?;
     ensure_auth_token_column(pool).await?;
     ensure_tool_call_id_column(pool).await?;
@@ -750,6 +751,21 @@ async fn ensure_permission_mode_column(pool: &SqlitePool) -> Result<()> {
         tracing::info!("Added permission_mode column to conversation_settings table");
     }
 
+    Ok(())
+}
+
+/// Ensure `conversation_settings.reasoning_level` exists. Idempotent.
+async fn ensure_reasoning_level_column(pool: &SqlitePool) -> Result<()> {
+    let columns: Vec<(String,)> =
+        sqlx::query_as("SELECT name FROM pragma_table_info('conversation_settings')")
+            .fetch_all(pool)
+            .await?;
+    if !columns.iter().any(|(name,)| name == "reasoning_level") {
+        sqlx::query("ALTER TABLE conversation_settings ADD COLUMN reasoning_level TEXT")
+            .execute(pool)
+            .await?;
+        tracing::info!("Added reasoning_level column to conversation_settings table");
+    }
     Ok(())
 }
 

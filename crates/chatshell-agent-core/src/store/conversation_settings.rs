@@ -3,6 +3,7 @@ use chrono::Utc;
 use sqlx::Row;
 
 use super::Database;
+use crate::reasoning_level::ReasoningLevel;
 use crate::store::models::{
     ConversationSettings, ModelParameterOverrides, PermissionMode, PromptMode,
     UpdateConversationSettingsRequest,
@@ -24,7 +25,7 @@ impl Database {
              system_prompt_mode, selected_system_prompt_id, custom_system_prompt,
              user_prompt_mode, selected_user_prompt_id, custom_user_prompt,
              enabled_mcp_server_ids, enabled_skill_ids, working_directory,
-             permission_mode
+             permission_mode, reasoning_level
              FROM conversation_settings WHERE conversation_id = ? AND deleted_at IS NULL",
         )
         .bind(conversation_id)
@@ -73,6 +74,7 @@ impl Database {
                     enabled_skill_ids,
                     working_directory: None,
                     permission_mode: default_mode,
+                    reasoning_level: None,
                 })
             }
         }
@@ -125,6 +127,7 @@ impl Database {
         let enabled_skill_ids = req.enabled_skill_ids.unwrap_or(existing.enabled_skill_ids);
         let working_directory = req.working_directory.unwrap_or(existing.working_directory);
         let permission_mode = req.permission_mode.unwrap_or(existing.permission_mode);
+        let reasoning_level = req.reasoning_level.unwrap_or(existing.reasoning_level);
 
         // Serialize parameter overrides to JSON
         let parameter_overrides_json = serde_json::to_string(&parameter_overrides)?;
@@ -141,8 +144,8 @@ impl Database {
                 system_prompt_mode, selected_system_prompt_id, custom_system_prompt,
                 user_prompt_mode, selected_user_prompt_id, custom_user_prompt,
                 enabled_mcp_server_ids, enabled_skill_ids, working_directory,
-                permission_mode, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                permission_mode, reasoning_level, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(conversation_id) DO UPDATE SET
                 deleted_at = NULL,
                 use_provider_defaults = excluded.use_provider_defaults,
@@ -160,6 +163,7 @@ impl Database {
                 enabled_skill_ids = excluded.enabled_skill_ids,
                 working_directory = excluded.working_directory,
                 permission_mode = excluded.permission_mode,
+                reasoning_level = excluded.reasoning_level,
                 updated_at = excluded.updated_at",
         )
         .bind(conversation_id)
@@ -178,6 +182,7 @@ impl Database {
         .bind(&enabled_skill_ids_json)
         .bind(&working_directory)
         .bind(permission_mode.as_str())
+        .bind(reasoning_level.map(ReasoningLevel::as_str))
         .bind(Utc::now().to_rfc3339())
         .execute(self.pool.as_ref())
         .await?;
@@ -425,6 +430,10 @@ impl Database {
                 .as_deref()
                 .and_then(PermissionMode::parse)
                 .unwrap_or(default_mode),
+            reasoning_level: row
+                .get::<Option<String>, _>("reasoning_level")
+                .as_deref()
+                .and_then(ReasoningLevel::parse),
         }
     }
 }
@@ -788,6 +797,7 @@ mod tests {
                     enabled_skill_ids: Some(vec!["skill-1".to_string()]),
                     working_directory: Some(Some("/tmp/chatshell".to_string())),
                     permission_mode: Some(PermissionMode::Ask),
+                    reasoning_level: Some(Some(ReasoningLevel::Low)),
                 },
             )
             .await
@@ -826,6 +836,7 @@ mod tests {
             vec!["tool-a".to_string(), "tool-b".to_string()]
         );
         assert_eq!(settings.enabled_skill_ids, vec!["skill-1".to_string()]);
+        assert_eq!(settings.reasoning_level, Some(ReasoningLevel::Low));
         assert_eq!(
             settings.working_directory.as_deref(),
             Some("/tmp/chatshell")
@@ -904,6 +915,52 @@ mod tests {
         assert_eq!(settings.context_message_count, None);
         assert_eq!(settings.working_directory, None);
         assert_eq!(settings.custom_user_prompt, None);
+    }
+
+    #[tokio::test]
+    async fn the_reasoning_level_is_set_kept_and_cleared_through_json() {
+        let (db, _dir) = test_db().await;
+        let conversation_id = new_conversation(&db).await;
+        let update = |json: &str| -> UpdateConversationSettingsRequest {
+            serde_json::from_str(json).unwrap()
+        };
+
+        let set = db
+            .update_conversation_settings(&conversation_id, update(r#"{"reasoning_level":"high"}"#))
+            .await
+            .unwrap();
+        assert_eq!(set.reasoning_level, Some(ReasoningLevel::High));
+
+        // Another section's save leaves the level alone.
+        let kept = db
+            .update_conversation_settings(
+                &conversation_id,
+                update(r#"{"context_message_count":5}"#),
+            )
+            .await
+            .unwrap();
+        assert_eq!(kept.reasoning_level, Some(ReasoningLevel::High));
+        db.save_permission_mode_section(&conversation_id, "yolo")
+            .await
+            .unwrap();
+        let row = db.settings_row(&conversation_id).await.unwrap().unwrap();
+        assert_eq!(row.reasoning_level.as_deref(), Some("high"));
+
+        let cleared = db
+            .update_conversation_settings(&conversation_id, update(r#"{"reasoning_level":null}"#))
+            .await
+            .unwrap();
+        assert_eq!(cleared.reasoning_level, None);
+
+        db.save_reasoning_level_section(&conversation_id, Some("off"))
+            .await
+            .unwrap();
+        let settings = db
+            .get_conversation_settings(&conversation_id)
+            .await
+            .unwrap();
+        assert_eq!(settings.reasoning_level, Some(ReasoningLevel::Off));
+        assert_eq!(settings.permission_mode, PermissionMode::Yolo);
     }
 
     #[tokio::test]

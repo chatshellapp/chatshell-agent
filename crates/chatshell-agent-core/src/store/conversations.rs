@@ -585,8 +585,8 @@ impl Database {
                 system_prompt_mode, selected_system_prompt_id, custom_system_prompt,
                 user_prompt_mode, selected_user_prompt_id, custom_user_prompt,
                 enabled_mcp_server_ids, enabled_skill_ids, working_directory,
-                permission_mode, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                permission_mode, reasoning_level, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(conversation_id) DO UPDATE SET
                 use_provider_defaults = excluded.use_provider_defaults,
                 use_custom_parameters = excluded.use_custom_parameters,
@@ -603,6 +603,7 @@ impl Database {
                 enabled_skill_ids = excluded.enabled_skill_ids,
                 working_directory = excluded.working_directory,
                 permission_mode = excluded.permission_mode,
+                reasoning_level = excluded.reasoning_level,
                 updated_at = excluded.updated_at",
         )
         .bind(&new_conv.id)
@@ -621,6 +622,7 @@ impl Database {
         .bind(&skill_json)
         .bind(&settings.working_directory)
         .bind(settings.permission_mode.as_str())
+        .bind(settings.reasoning_level.map(|level| level.as_str()))
         .bind(Utc::now().to_rfc3339())
         .execute(self.pool.as_ref())
         .await?;
@@ -1704,6 +1706,7 @@ mod tests {
                     // Non-default mode: the fork must inherit `ask`, not
                     // fall back to the default.
                     permission_mode: Some(PermissionMode::Ask),
+                    reasoning_level: Some(Some(crate::reasoning_level::ReasoningLevel::High)),
                 },
             )
             .await
@@ -1790,6 +1793,10 @@ mod tests {
         );
         assert_eq!(source_settings.permission_mode, PermissionMode::Ask);
         assert_eq!(forked_settings.permission_mode, PermissionMode::Ask);
+        assert_eq!(
+            forked_settings.reasoning_level,
+            Some(crate::reasoning_level::ReasoningLevel::High)
+        );
     }
 
     #[tokio::test]

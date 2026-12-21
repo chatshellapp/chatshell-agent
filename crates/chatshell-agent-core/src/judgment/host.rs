@@ -76,51 +76,30 @@ pub fn classify_provider_error(message: &str) -> JudgeError {
 /// provider rejects. Wires without a known control get none; the probe's
 /// larger output bound covers them.
 pub fn thinking_candidates(provider_type: &str, api_style: Option<&str>) -> Vec<Value> {
-    use crate::provider_catalog::{self, Backend};
-    use rig::providers::openai::wire::Route;
+    use crate::reasoning_level::{ReasoningWire, reasoning_wire};
     const LEVELS: [&str; 3] = ["none", "minimal", "low"];
-    let chat = || {
-        LEVELS
+    match reasoning_wire(provider_type, api_style) {
+        Some(ReasoningWire::ChatCompletions) => LEVELS
             .iter()
             .map(|level| serde_json::json!({ "reasoning_effort": level }))
-            .collect()
-    };
-    let responses = || {
-        LEVELS
+            .collect(),
+        Some(ReasoningWire::Responses) => LEVELS
             .iter()
             .map(|level| serde_json::json!({ "reasoning": { "effort": level } }))
-            .collect()
-    };
-    let Some(route) = provider_catalog::resolve(provider_type) else {
-        return Vec::new();
-    };
-    match route.backend {
-        // Rows whose user picks the API surface follow the pick.
-        Backend::OpenAi(_) if route.default_api_style.is_some() => {
-            match api_style.or(route.default_api_style) {
-                Some("chat_completions") => chat(),
-                _ => responses(),
-            }
-        }
-        Backend::OpenAi(dialect) => match dialect.quirks.completion_route {
-            Route::Responses => responses(),
-            Route::Chat => chat(),
-        },
-        Backend::Compatible | Backend::Azure => chat(),
-        Backend::ChatGpt => responses(),
+            .collect(),
         // `disabled` for models that allow it; `between_tools` is how
         // Claude Sonnet 5.5 turns thinking off (it rejects `disabled`);
         // models whose thinking can't be turned off (Claude Opus 5.5, the
         // Fable line) keep it with no visible output, so the judge never
         // falls through to the chat defaults that request summaries.
-        Backend::Anthropic(_) => vec![
+        Some(ReasoningWire::Anthropic) => vec![
             serde_json::json!({ "thinking": { "type": "disabled" } }),
             serde_json::json!({ "thinking": { "type": "between_tools" } }),
             serde_json::json!({ "thinking": { "type": "adaptive", "display": "omitted" } }),
         ],
         // Ollama's native API; rig lifts `think` out of the extra fields.
-        Backend::Ollama => vec![serde_json::json!({ "think": false })],
-        _ => Vec::new(),
+        Some(ReasoningWire::Ollama) => vec![serde_json::json!({ "think": false })],
+        None => Vec::new(),
     }
 }
 
@@ -343,6 +322,8 @@ impl GenerationJudge {
                 temperature: call.temperature,
                 max_tokens: Some(u64::from(call.max_tokens)),
                 additional_params_json: call.extra.map(Value::to_string),
+                // The judge picks its own thinking control (the probe's).
+                reasoning_level: None,
             },
             platform_tools: Vec::new(),
             max_turns: 1,

@@ -7,6 +7,7 @@ use anyhow::Result;
 
 use super::Database;
 use super::settings_rows::SettingsRow;
+use crate::reasoning_level::ReasoningLevel;
 use crate::store::models::{
     Assistant, ModelParameterOverrides, ModelParameterPreset, ModelParameters, PromptMode,
 };
@@ -21,6 +22,9 @@ pub struct TurnSettings {
     pub user_prompt: Option<String>,
     /// Empty when the provider's defaults apply.
     pub parameters: ModelParameters,
+    /// The conversation's reasoning level, applied whichever source the
+    /// parameters come from (provider defaults included).
+    pub reasoning_level: Option<ReasoningLevel>,
 }
 
 /// The stored rows a resolution reads, loaded up front.
@@ -47,6 +51,9 @@ impl TurnSettings {
     /// defaults → nothing; custom values → the overrides; otherwise the
     /// selected preset, falling back to the assistant's when it is unset or
     /// deleted.
+    ///
+    /// Reasoning level: the conversation's, independent of the parameter
+    /// source.
     pub fn resolve(inputs: &TurnInputs) -> Self {
         let settings = inputs.settings.as_ref();
         let assistant = inputs.assistant.as_ref();
@@ -88,10 +95,15 @@ impl TurnSettings {
                 .unwrap_or_default(),
         };
 
+        let reasoning_level = settings
+            .and_then(|s| s.reasoning_level.as_deref())
+            .and_then(ReasoningLevel::parse);
+
         Self {
             system_prompt,
             user_prompt,
             parameters,
+            reasoning_level,
         }
     }
 }
@@ -172,6 +184,7 @@ mod tests {
             enabled_skill_ids: None,
             working_directory: None,
             permission_mode: None,
+            reasoning_level: None,
             updated_at: String::new(),
         }
     }
@@ -341,6 +354,32 @@ mod tests {
         });
         assert_eq!(got.parameters.temperature, None);
         assert_eq!(got.parameters.additional_params, None);
+    }
+
+    #[test]
+    fn the_reasoning_level_applies_whatever_the_parameter_source() {
+        for (defaults, custom) in [(true, false), (false, true), (false, false)] {
+            let got = resolve(TurnInputs {
+                settings: Some(SettingsRow {
+                    use_provider_defaults: Some(defaults),
+                    use_custom_parameters: Some(custom),
+                    reasoning_level: Some("high".into()),
+                    ..row()
+                }),
+                selected_preset: Some(preset("s", 0.9)),
+                ..TurnInputs::default()
+            });
+            assert_eq!(got.reasoning_level, Some(ReasoningLevel::High));
+        }
+        let unknown = resolve(TurnInputs {
+            settings: Some(SettingsRow {
+                reasoning_level: Some("extreme".into()),
+                ..row()
+            }),
+            ..TurnInputs::default()
+        });
+        assert_eq!(unknown.reasoning_level, None);
+        assert_eq!(resolve(TurnInputs::default()).reasoning_level, None);
     }
 
     #[test]
