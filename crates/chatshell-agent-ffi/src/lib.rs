@@ -18,6 +18,9 @@ mod link_attachments;
 #[cfg(test)]
 mod live_parity_tests;
 mod mcp;
+mod mcp_icon;
+#[cfg(test)]
+mod mcp_live_tests;
 mod mcp_manager;
 mod mcp_oauth;
 mod mcp_server_config;

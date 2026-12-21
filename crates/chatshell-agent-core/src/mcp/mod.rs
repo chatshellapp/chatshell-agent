@@ -21,6 +21,7 @@ mod call;
 mod connection;
 mod elicitation;
 mod handler;
+mod icon;
 mod listing;
 mod manager;
 pub mod oauth;
@@ -44,6 +45,9 @@ pub use handler::{
     ChatShellClientHandler, LIST_CHANGED_DEBOUNCE, McpNotificationSink, McpProtocolMode,
     McpRootsProvider, chatshell_client_info, prepare_client_peer, roots_result, serve_client,
     start_subscriptions,
+};
+pub use icon::{
+    MAX_ICON_BYTES, McpServerIcon, McpServerIconHook, choose_icon, choose_icon_with, resolve_icon,
 };
 pub use listing::{
     ListTruncation, MAX_CURSOR_BYTES, MAX_LIST_ITEMS, MAX_LIST_PAGES, Paginated,

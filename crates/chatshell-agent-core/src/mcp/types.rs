@@ -64,3 +64,25 @@ pub struct McpResourceTemplateInfo {
     pub description: Option<String>,
     pub mime_type: Option<String>,
 }
+
+impl From<&rmcp::model::Resource> for McpResourceInfo {
+    fn from(r: &rmcp::model::Resource) -> Self {
+        Self {
+            uri: r.uri.clone(),
+            name: r.name.clone(),
+            description: r.description.clone(),
+            mime_type: r.mime_type.clone(),
+        }
+    }
+}
+
+impl From<&rmcp::model::ResourceTemplate> for McpResourceTemplateInfo {
+    fn from(t: &rmcp::model::ResourceTemplate) -> Self {
+        Self {
+            uri_template: t.uri_template.clone(),
+            name: t.name.clone(),
+            description: t.description.clone(),
+            mime_type: t.mime_type.clone(),
+        }
+    }
+}

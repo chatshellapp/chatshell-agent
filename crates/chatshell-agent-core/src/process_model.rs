@@ -87,6 +87,30 @@ pub fn sanitize_server_name(name: &str) -> String {
     s.trim_matches('-').to_string()
 }
 
+/// The server a tool call talks to, as the key servers are matched by
+/// ([`sanitize_server_name`]): a server tool's `mcp__<server>__<tool>`, or
+/// the `server` argument of `mcp_schema`, `mcp_tool_use` and
+/// `mcp_resource_read`. `None` for other tools, or while a meta-tool's
+/// input does not yet name its server.
+pub fn mcp_call_server_key(raw_name: &str, input_json: Option<&str>) -> Option<String> {
+    let parsed = parse_tool_name(raw_name);
+    let server = match parsed.server_name {
+        Some(server) => server,
+        None => {
+            if !matches!(
+                parsed.tool_name.as_str(),
+                "mcp_schema" | "mcp_tool_use" | "mcp_resource_read"
+            ) {
+                return None;
+            }
+            let input: serde_json::Value = serde_json::from_str(input_json?).ok()?;
+            input.get("server")?.as_str()?.to_string()
+        }
+    };
+    let key = sanitize_server_name(&server);
+    (!key.is_empty()).then_some(key)
+}
+
 /// Resolve an incoming tool call into its (actual tool name, display name,
 /// display input), unpacking the `mcp_tool_use` meta-tool envelope.
 /// The actual name is the composite `server/tool` key used for auth lookup.

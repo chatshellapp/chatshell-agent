@@ -781,3 +781,27 @@ fn resolve_tool_display_passes_non_mcp_tools_through() {
     assert_eq!(display, "bash");
     assert_eq!(input, "ls");
 }
+
+#[test]
+fn mcp_call_server_key_reads_names_and_meta_tool_inputs() {
+    assert_eq!(
+        mcp_call_server_key("mcp__My-Server__search", None).as_deref(),
+        Some("My-Server")
+    );
+    for tool in ["mcp_schema", "mcp_tool_use", "mcp_resource_read"] {
+        assert_eq!(
+            mcp_call_server_key(tool, Some(r#"{"server":"My Server","tool":"x"}"#)).as_deref(),
+            Some("My-Server"),
+            "{tool}"
+        );
+    }
+    // Input still streaming, or no server named
+    assert_eq!(
+        mcp_call_server_key("mcp_tool_use", Some(r#"{"server": "My"#)),
+        None
+    );
+    assert_eq!(mcp_call_server_key("mcp_tool_use", Some("{}")), None);
+    assert_eq!(mcp_call_server_key("mcp_tool_use", None), None);
+    // Built-in tools never name a server
+    assert_eq!(mcp_call_server_key("bash", Some(r#"{"server":"x"}"#)), None);
+}
