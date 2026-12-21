@@ -37,6 +37,22 @@ impl SearchEngine {
         }
     }
 
+    /// The engine named `name` ([`Self::display_name`], any case).
+    pub fn from_display_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|e| e.display_name().eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// The engine's home page (where its site icon comes from).
+    pub fn home_url(self) -> &'static str {
+        match self {
+            Self::DuckDuckGo => "https://duckduckgo.com/",
+            Self::Yahoo => "https://search.yahoo.com/",
+            Self::Bing => "https://www.bing.com/",
+        }
+    }
+
     /// The results page for `query`.
     pub fn results_url(self, query: &str) -> String {
         let q = urlencoding::encode(query);
