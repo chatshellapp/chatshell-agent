@@ -13,6 +13,7 @@ pub mod extract;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod obscura;
 pub mod process;
+pub mod site_icon;
 pub mod spa_detect;
 pub mod types;
 

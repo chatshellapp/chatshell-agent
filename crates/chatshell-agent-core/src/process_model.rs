@@ -638,6 +638,9 @@ pub enum LineIcon {
 pub enum LineLabel {
     /// The running tool's running label.
     Running(ToolLabelKind),
+    /// A finished tool's done label: a page fetch that just loaded at the
+    /// live end of a run, named by its title until the next step starts.
+    Done(ToolLabelKind),
     /// "Thinking" while thinking streams.
     Thinking,
     /// "Relevant tools have been used".
@@ -671,7 +674,17 @@ pub struct LineToolView {
 /// unfinished tool call, else streaming thinking) names the line; once
 /// done, the first tool call's icon and "tools used", or "Thought" for a
 /// thinking-only line. `tools` holds each tool entry's kind and status.
-pub fn step_line_state(entries: &[LineEntry], tools: &[LineToolView], live: bool) -> StepLineState {
+///
+/// `trailing` marks the run's last segment, where the model's next step
+/// appears: there, a page fetch that just finished while nothing runs
+/// keeps the line (done label, `active_entry_id` set) so hosts can name
+/// the page by its title, known only once it has loaded.
+pub fn step_line_state(
+    entries: &[LineEntry],
+    tools: &[LineToolView],
+    live: bool,
+    trailing: bool,
+) -> StepLineState {
     let tool_view = |id: &str| tools.iter().find(|t| t.id == id);
     let active_index = if live {
         entries
@@ -697,6 +710,22 @@ pub fn step_line_state(entries: &[LineEntry], tools: &[LineToolView], live: bool
         }
         _ => LineIcon::Thinking,
     };
+    if live && trailing && active_index.is_none() {
+        let loaded_page = match entries.last() {
+            Some(LineEntry::Tool { id }) => tool_view(id)
+                .filter(|t| t.kind == ToolLabelKind::WebFetch && t.status == StepStatus::Completed),
+            _ => None,
+        };
+        if let Some(page) = loaded_page {
+            return StepLineState {
+                icon: LineIcon::Tool(page.kind),
+                label: LineLabel::Done(page.kind),
+                running: false,
+                active_entry_id: Some(page.id.clone()),
+                thought: None,
+            };
+        }
+    }
     match active_index.map(|i| &entries[i]) {
         Some(entry @ LineEntry::Tool { id }) => StepLineState {
             icon: icon_of(Some(entry)),
@@ -995,9 +1024,14 @@ const WELL_KNOWN_ARGUMENTS: &[&str] = &[
     "query", "path", "url", "input", "prompt", "command", "name", "message",
 ];
 
-/// The object of a tool call from its name and JSON input. Labels never
-/// expose tool names; this column does.
-pub fn tool_object(raw_name: &str, input_json: Option<&str>) -> Option<ToolObject> {
+/// The object of a tool call from its name, JSON input and output (a page
+/// fetch names its page by title once loaded, by host until then).
+/// Labels never expose tool names; this column does.
+pub fn tool_object(
+    raw_name: &str,
+    input_json: Option<&str>,
+    output: Option<&str>,
+) -> Option<ToolObject> {
     let parsed = parse_tool_name(raw_name);
     let input = input_json
         .filter(|s| !s.trim().is_empty())
@@ -1038,7 +1072,9 @@ pub fn tool_object(raw_name: &str, input_json: Option<&str>) -> Option<ToolObjec
                 .map(|questions| ToolObject::AskUserQuestions(questions.len() as u32));
         }
         "web_search" => string(&input, "query").map(str::to_string),
-        "web_fetch" => string(&input, "url").map(domain),
+        "web_fetch" => output
+            .and_then(crate::web_fetch::site_icon::fetch_output_title)
+            .or_else(|| string(&input, "url").map(domain)),
         "glob" | "grep" => string(&input, "pattern").map(str::to_string),
         _ => mcp_argument_summary(Some(&input)),
     };
