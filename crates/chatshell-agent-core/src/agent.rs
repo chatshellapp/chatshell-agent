@@ -2,8 +2,8 @@ use rig::agent::{Agent, AgentBuilder};
 use rig::completion::{GenerationOptions, Message, OnUnsupported};
 use rig::http_client::{DynHttpClient, ReqwestClient};
 use rig::message::{
-    DocumentContent, DocumentData, DocumentMediaType, DocumentSourceKind, Image, ImageDetail,
-    ImageMediaType, UserContent,
+    DocumentContent, DocumentData, DocumentMediaType, DocumentSourceKind, Image, ImageMediaType,
+    UserContent,
 };
 
 use crate::types::{
@@ -68,11 +68,7 @@ pub(crate) async fn create_agent(
         &request.parameters,
         !extras.tools.is_empty(),
     )?;
-    let mut builder = AgentBuilder::new(provider.model);
-    if provider.move_tool_images {
-        builder = builder.add_hook(crate::tool_images::ToolResultImagesAsUserContent);
-    }
-    let agent = build_agent(builder, system_prompt, &parameters, extras)?;
+    let agent = build_agent(provider.agent_builder(), system_prompt, &parameters, extras)?;
     Ok(ProviderAgent { agent })
 }
 
@@ -258,10 +254,10 @@ pub fn user_content(
             contents.push(UserContent::Image(Image {
                 data: DocumentSourceKind::Base64(image.base64.clone()),
                 media_type: Some(media_type),
-                // MiniMax rejects `"auto"` (error 2013) and accepts
-                // only `low` / `default` / `high`; `High` satisfies
-                // both OpenAI and MiniMax, so every provider gets it.
-                detail: Some(ImageDetail::High),
+                // The wire's default (`auto` on OpenAI-style wires); a
+                // provider that rejects it gets its level from
+                // `image_detail::ImageDetailHook`.
+                detail: None,
                 native: None,
             }));
         }

@@ -294,6 +294,25 @@ impl Database {
         Ok(())
     }
 
+    /// Mark tool calls left `pending` or `running` as `cancelled`. A reply
+    /// is saved as it streams (ADR 12 decision 4), and only a turn that ends
+    /// settles its calls, so an app that quit or crashed mid-turn leaves
+    /// them unfinished. Hosts call this at launch, before any turn starts.
+    ///
+    /// `updated_at` is left as it is: sync merges last-writer-wins on it, so
+    /// a call another device finishes after this device last pulled it
+    /// still wins over the cancellation. Returns the number of calls.
+    pub async fn settle_interrupted_tool_calls(&self) -> Result<u64> {
+        let result = sqlx::query(
+            "UPDATE tool_calls SET status = 'cancelled', completed_at = COALESCE(completed_at, ?)
+             WHERE status IN ('pending', 'running') AND deleted_at IS NULL",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .execute(self.pool.as_ref())
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     pub async fn delete_tool_call(&self, id: &str) -> Result<()> {
         sqlx::query(&crate::store::soft_delete::tombstone_update(
             "tool_calls",
@@ -936,6 +955,61 @@ mod tests {
         assert_eq!(call.display_order, 5);
         assert_eq!(call.tool_input, None);
         assert_eq!(call.completed_at, None);
+    }
+
+    #[tokio::test]
+    async fn settling_interrupted_calls_cancels_only_unfinished_ones() {
+        let (db, _dir) = test_db().await;
+        let msg = new_message_id(&db).await;
+        let mut ids = Vec::new();
+        for status in ["pending", "running", "success", "error"] {
+            let call = db
+                .create_tool_call(CreateToolCallRequest {
+                    id: None,
+                    call_id: None,
+                    message_id: msg.clone(),
+                    tool_name: "bash".to_string(),
+                    tool_input: None,
+                    tool_output: None,
+                    status: Some(status.to_string()),
+                    error: None,
+                    duration_ms: None,
+                    display_order: None,
+                    completed_at: None,
+                })
+                .await
+                .unwrap();
+            ids.push(call.id);
+        }
+        let updated_at = |id: String| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, String>("SELECT updated_at FROM tool_calls WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(db.pool.as_ref())
+                    .await
+                    .unwrap()
+            }
+        };
+        let before = updated_at(ids[1].clone()).await;
+
+        assert_eq!(db.settle_interrupted_tool_calls().await.unwrap(), 2);
+
+        let mut statuses = Vec::new();
+        for id in &ids {
+            statuses.push(db.get_tool_call(id).await.unwrap().status);
+        }
+        assert_eq!(statuses, ["cancelled", "cancelled", "success", "error"]);
+        assert!(
+            db.get_tool_call(&ids[1])
+                .await
+                .unwrap()
+                .completed_at
+                .is_some()
+        );
+        // Untouched, so a peer's later result still wins the sync merge.
+        assert_eq!(updated_at(ids[1].clone()).await, before);
+        assert_eq!(db.settle_interrupted_tool_calls().await.unwrap(), 0);
     }
 
     #[tokio::test]

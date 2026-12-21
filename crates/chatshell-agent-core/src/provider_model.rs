@@ -241,6 +241,22 @@ pub(crate) fn dialect_base_url(dialect: &Dialect, url: &str) -> String {
 }
 
 impl ProviderModel {
+    /// An agent builder on this model with the request hooks the provider's
+    /// wire needs: images moved out of tool results, then an explicit image
+    /// detail level ([`crate::image_detail`]). Every host builds its agents
+    /// from here.
+    pub fn agent_builder(self) -> rig::agent::AgentBuilder {
+        let detail = crate::image_detail::required_image_detail(self.route.id);
+        let mut builder = rig::agent::AgentBuilder::new(self.model);
+        if self.move_tool_images {
+            builder = builder.add_hook(crate::tool_images::ToolResultImagesAsUserContent);
+        }
+        if let Some(detail) = detail {
+            builder = builder.add_hook(crate::image_detail::ImageDetailHook(detail));
+        }
+        builder
+    }
+
     /// `parameters` with this provider's defaults filled in where the
     /// caller left them unset. `has_tools` says whether the agent carries
     /// tools.

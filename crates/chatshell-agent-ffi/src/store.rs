@@ -336,7 +336,17 @@ impl ChatShellStore {
 /// wrote (Room, GRDB) is adopted with its data. Blocks while the file opens.
 #[uniffi::export]
 pub fn open_chat_shell_store(db_path: String) -> Result<Arc<ChatShellStore>, StoreError> {
-    let db = blocking(async move { Database::new(&db_path).await })?;
+    let db = blocking(async move {
+        let db = Database::new(&db_path).await?;
+        // The app opens its store once at launch, before any turn: calls a
+        // quit or crash left unfinished show as cancelled, not running.
+        match db.settle_interrupted_tool_calls().await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("Settled {n} tool call(s) a previous run left unfinished"),
+            Err(e) => tracing::warn!("Settling unfinished tool calls failed: {e:#}"),
+        }
+        Ok::<_, anyhow::Error>(db)
+    })?;
     Ok(Arc::new(ChatShellStore {
         db,
         hub: Arc::new(Hub {

@@ -15,6 +15,15 @@ use crate::types::{ProviderConfig, SamplingParameters};
 /// Serves one HTTP request with `events` as an SSE stream; returns the
 /// base URL (`http://127.0.0.1:<port>/v1`).
 fn serve_sse(events: Vec<Value>, done_marker: bool) -> String {
+    serve_sse_capturing(events, done_marker).0
+}
+
+/// [`serve_sse`], also handing over the raw request it received.
+fn serve_sse_capturing(
+    events: Vec<Value>,
+    done_marker: bool,
+) -> (String, std::sync::mpsc::Receiver<String>) {
+    let (request_tx, request_rx) = std::sync::mpsc::channel();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -42,6 +51,7 @@ fn serve_sse(events: Vec<Value>, done_marker: bool) -> String {
                 }
             }
         }
+        let _ = request_tx.send(String::from_utf8_lossy(&raw).into_owned());
         let mut body = String::new();
         for event in events {
             let kind = event["type"].as_str().map(str::to_owned);
@@ -61,7 +71,7 @@ fn serve_sse(events: Vec<Value>, done_marker: bool) -> String {
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.flush();
     });
-    format!("http://127.0.0.1:{port}/v1")
+    (format!("http://127.0.0.1:{port}/v1"), request_rx)
 }
 
 async fn turn(base_url: String, api_style: Option<&str>) -> (TurnResult, Vec<TurnEvent>) {
@@ -185,4 +195,65 @@ async fn chat_stream_with_usage_missing_prompt_tokens_completes() {
     assert_eq!(result.interrupted, None);
     assert_eq!(result.usage.output_tokens, 3);
     assert_eq!(result.usage.input_tokens, 0, "an unreported count is zero");
+}
+
+/// The `detail` a user image goes out with on Chat Completions: the wire's
+/// `auto` by default, `high` for MiniMax, which rejects `auto`.
+#[tokio::test]
+async fn user_images_take_the_detail_their_provider_accepts() {
+    for (provider_type, expected) in [("custom_openai", "auto"), ("minimax", "high")] {
+        let reply = json!({
+            "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1797333246,
+            "model": "vision",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "A dot."},
+                         "finish_reason": "stop"}]
+        });
+        let (base_url, request) = serve_sse_capturing(vec![reply], true);
+        let agent = create_agent(
+            &AgentRequest {
+                provider: ProviderConfig {
+                    provider_type: provider_type.into(),
+                    api_key: Some("sk-test".into()),
+                    base_url: Some(base_url),
+                    api_style: Some("chat_completions".into()),
+                },
+                model: "vision".into(),
+                messages: vec![],
+                parameters: SamplingParameters::default(),
+            },
+            None,
+            AgentExtras::default(),
+        )
+        .await
+        .expect("the agent builds")
+        .agent;
+        let image = crate::types::ChatMessageImage {
+            media_type: "image/png".into(),
+            base64: "iVBORw0KGgo=".into(),
+        };
+        let prompt = Message::User {
+            content: user_content("what is this?", &[image], &[]),
+        };
+        let mut sink = |_: TurnEvent| true;
+        run_turn(
+            agent,
+            prompt,
+            Vec::new(),
+            &CancellationToken::new(),
+            &TurnOptions::new(4, "wire-test"),
+            &mut sink,
+        )
+        .await
+        .expect("the turn succeeds");
+
+        let raw = request.recv().unwrap();
+        let body: Value = serde_json::from_str(&raw[raw.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        let detail = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+            .find_map(|part| part["image_url"]["detail"].as_str().map(str::to_owned));
+        assert_eq!(detail.as_deref(), Some(expected), "{provider_type}");
+    }
 }

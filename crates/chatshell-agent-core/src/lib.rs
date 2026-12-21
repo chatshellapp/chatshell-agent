@@ -20,6 +20,7 @@ pub mod fuzzy_match;
 pub mod gate;
 pub mod grant_keys;
 pub mod history;
+pub mod image_detail;
 pub mod image_fit;
 pub mod judgment;
 pub mod language_detect;
