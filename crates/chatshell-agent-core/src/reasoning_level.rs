@@ -110,6 +110,23 @@ pub fn reasoning_wire(provider_type: &str, api_style: Option<&str>) -> Option<Re
     })
 }
 
+/// The levels a conversation's picker offers for `model_id` on
+/// `provider_type` (with the user's `api_style` pick), least reasoning
+/// first: `supports_reasoning` is the model catalog's word (models.dev),
+/// and a model listed as not reasoning gets none; an unlisted one gets its
+/// wire's levels. The one rule every host's picker uses.
+pub fn offered_levels(
+    provider_type: &str,
+    api_style: Option<&str>,
+    model_id: &str,
+    supports_reasoning: Option<bool>,
+) -> Vec<ReasoningLevel> {
+    if supports_reasoning == Some(false) {
+        return Vec::new();
+    }
+    supported_levels(reasoning_wire(provider_type, api_style), model_id)
+}
+
 /// The levels `model_id` takes on `wire`, least reasoning first. Empty
 /// when the model has no known control, so the UI can hide the picker.
 pub fn supported_levels(wire: Option<ReasoningWire>, model_id: &str) -> Vec<ReasoningLevel> {
@@ -565,5 +582,15 @@ mod tests {
         assert!(!note_rejection(&target, error));
         assert_eq!(current_step(&target), 3);
         assert_eq!(current_step(&other), 0);
+    }
+
+    #[test]
+    fn a_model_listed_as_not_reasoning_is_offered_no_level() {
+        assert!(offered_levels("openai", None, "gpt-6", Some(false)).is_empty());
+        assert_eq!(
+            offered_levels("openai", None, "gpt-6", None),
+            supported_levels(reasoning_wire("openai", None), "gpt-6")
+        );
+        assert!(offered_levels("gemini", None, "gemini-3-pro", Some(true)).is_empty());
     }
 }

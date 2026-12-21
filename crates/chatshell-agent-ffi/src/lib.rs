@@ -116,6 +116,42 @@ pub struct SamplingParameters {
     pub temperature: Option<f64>,
     pub max_tokens: Option<u64>,
     pub additional_params_json: Option<String>,
+    /// The conversation's reasoning level (`TurnSettings.reasoning_level`),
+    /// sent in the provider's request field; a rejected value is retried
+    /// with the next one. `None` leaves reasoning to the parameters.
+    #[uniffi(default)]
+    pub reasoning_level: Option<ReasoningLevel>,
+}
+
+/// How much a model reasons, as a conversation picks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ReasoningLevel {
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+/// The levels a conversation's reasoning picker offers for `model_id` on
+/// `provider_type` (with the user's `api_style` pick), least reasoning
+/// first; empty hides the picker. `supports_reasoning` is the capability
+/// catalog's `supports_reasoning` for the model.
+#[uniffi::export]
+pub fn offered_reasoning_levels(
+    provider_type: String,
+    api_style: Option<String>,
+    model_id: String,
+    supports_reasoning: Option<bool>,
+) -> Vec<ReasoningLevel> {
+    chatshell_agent_core::reasoning_level::offered_levels(
+        &provider_type,
+        api_style.as_deref(),
+        &model_id,
+        supports_reasoning,
+    )
+    .into_iter()
+    .map(Into::into)
+    .collect()
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

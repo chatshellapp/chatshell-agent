@@ -253,15 +253,13 @@ impl Session {
                     .await;
                     // Retry only a turn that showed nothing yet: no text,
                     // reasoning or tool call to repeat.
-                    match (&result, &reasoning) {
-                        (Err(error), Some(target))
-                            if !emitted
-                                && !turn.cancellation.is_cancelled()
-                                && crate::reasoning_level::note_rejection(
-                                    target,
-                                    &error.to_string(),
-                                ) => {}
-                        _ => return result,
+                    if !super::request::retry_reasoning(
+                        reasoning.as_ref(),
+                        &result,
+                        emitted,
+                        &turn.cancellation,
+                    ) {
+                        return result;
                     }
                 }
             },

@@ -61,8 +61,30 @@ impl From<SamplingParameters> for core::SamplingParameters {
             temperature: value.temperature,
             max_tokens: value.max_tokens,
             additional_params_json: value.additional_params_json,
-            // The mobile clients don't send a conversation reasoning level yet.
-            reasoning_level: None,
+            reasoning_level: value.reasoning_level.map(Into::into),
+        }
+    }
+}
+
+impl From<ReasoningLevel> for core::reasoning_level::ReasoningLevel {
+    fn from(value: ReasoningLevel) -> Self {
+        match value {
+            ReasoningLevel::Off => Self::Off,
+            ReasoningLevel::Low => Self::Low,
+            ReasoningLevel::Medium => Self::Medium,
+            ReasoningLevel::High => Self::High,
+        }
+    }
+}
+
+impl From<core::reasoning_level::ReasoningLevel> for ReasoningLevel {
+    fn from(value: core::reasoning_level::ReasoningLevel) -> Self {
+        use core::reasoning_level::ReasoningLevel as Core;
+        match value {
+            Core::Off => Self::Off,
+            Core::Low => Self::Low,
+            Core::Medium => Self::Medium,
+            Core::High => Self::High,
         }
     }
 }
