@@ -84,6 +84,7 @@ async fn completed_flag(finish_reason: &'static str, with_tools: bool) -> bool {
             temperature: None,
             max_tokens: Some(4),
             additional_params_json: None,
+            reasoning_level: None,
         },
         platform_tools: tools,
         max_turns: 8,

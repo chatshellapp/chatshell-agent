@@ -91,6 +91,11 @@ pub struct SamplingParameters {
     pub temperature: Option<f64>,
     pub max_tokens: Option<u64>,
     pub additional_params_json: Option<String>,
+    /// The conversation's reasoning level, written into the additional
+    /// parameters in the provider's shape when the request is built
+    /// ([`crate::ProviderModel::parameters`]). `None` leaves them as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_level: Option<crate::reasoning_level::ReasoningLevel>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

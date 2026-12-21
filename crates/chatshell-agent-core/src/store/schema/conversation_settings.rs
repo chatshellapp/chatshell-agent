@@ -20,6 +20,7 @@ pub async fn create_conversation_settings_table(pool: &SqlitePool) -> Result<()>
             enabled_skill_ids TEXT,
             working_directory TEXT,
             permission_mode TEXT,
+            reasoning_level TEXT,
             updated_at TEXT NOT NULL DEFAULT '',
             FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
             FOREIGN KEY (selected_preset_id) REFERENCES model_parameter_presets(id) ON DELETE SET NULL,

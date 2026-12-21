@@ -1,6 +1,7 @@
 //! `conversation_settings` as the mobile chats keep it: the raw row (JSON
 //! columns as text, unset columns NULL), and one save per section (system
-//! prompt, parameter source, MCP and skill selections, permission mode).
+//! prompt, parameter source, MCP and skill selections, permission mode,
+//! reasoning level).
 //! A save creates the row when the conversation has none (unset columns
 //! NULL, system prompt mode `none`), revives a tombstoned one, and leaves
 //! the other sections' columns as they are.
@@ -33,6 +34,8 @@ pub struct SettingsRow {
     pub enabled_skill_ids: Option<String>,
     pub working_directory: Option<String>,
     pub permission_mode: Option<String>,
+    /// `off` | `low` | `medium` | `high`; NULL: no conversation-level choice.
+    pub reasoning_level: Option<String>,
     pub updated_at: String,
 }
 
@@ -51,7 +54,7 @@ impl Database {
                  system_prompt_mode, selected_system_prompt_id, custom_system_prompt, \
                  user_prompt_mode, selected_user_prompt_id, custom_user_prompt, \
                  enabled_mcp_server_ids, enabled_skill_ids, working_directory, \
-                 permission_mode, updated_at \
+                 permission_mode, reasoning_level, updated_at \
              FROM conversation_settings WHERE conversation_id = ? AND deleted_at IS NULL",
         )
         .bind(conversation_id)
@@ -70,8 +73,8 @@ impl Database {
                  selected_preset_id, system_prompt_mode, selected_system_prompt_id, \
                  custom_system_prompt, user_prompt_mode, selected_user_prompt_id, \
                  custom_user_prompt, enabled_mcp_server_ids, enabled_skill_ids, \
-                 working_directory, permission_mode, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 working_directory, permission_mode, reasoning_level, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(conversation_id) DO UPDATE SET \
                  use_provider_defaults = excluded.use_provider_defaults, \
                  use_custom_parameters = excluded.use_custom_parameters, \
@@ -88,6 +91,7 @@ impl Database {
                  enabled_skill_ids = excluded.enabled_skill_ids, \
                  working_directory = excluded.working_directory, \
                  permission_mode = excluded.permission_mode, \
+                 reasoning_level = excluded.reasoning_level, \
                  updated_at = excluded.updated_at, deleted_at = NULL \
              WHERE conversation_settings.deleted_at IS NOT NULL",
         )
@@ -107,6 +111,7 @@ impl Database {
         .bind(&row.enabled_skill_ids)
         .bind(&row.working_directory)
         .bind(&row.permission_mode)
+        .bind(&row.reasoning_level)
         .bind(&now)
         .execute(self.pool.as_ref())
         .await?;
@@ -186,6 +191,17 @@ impl Database {
             &[("permission_mode", Value::Text(Some(mode)))],
         )
         .await
+    }
+
+    /// Save the reasoning level (`off` | `low` | `medium` | `high`; `None`:
+    /// the parameter source and the provider decide).
+    pub async fn save_reasoning_level_section(
+        &self,
+        conversation_id: &str,
+        level: Option<&str>,
+    ) -> Result<()> {
+        self.save_section(conversation_id, &[("reasoning_level", Value::Text(level))])
+            .await
     }
 
     async fn save_section(

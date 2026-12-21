@@ -6,6 +6,7 @@
 //! host only executes its platform tools and observes events.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rig::agent::{Agent, AgentBuilder};
 use rig::completion::Message;
@@ -17,6 +18,7 @@ use super::progress::{ToolProgressEvent, ToolProgressHook};
 use super::{StreamErrors, TurnEvent, TurnOptions, TurnResult, run_turn};
 use crate::agent::{AgentExtras, build_messages, create_agent};
 use crate::gate::PermissionGate;
+use crate::reasoning_level::ReasoningTarget;
 use crate::types::{
     AgentError, AgentRequest, ChatMessage, ClientToolDefinition, ProviderConfig, SamplingParameters,
 };
@@ -162,35 +164,85 @@ pub async fn run_request_gated(
     observer: RequestObserver,
 ) -> Result<TurnResult, AgentError> {
     let (prompt, history, system_prompt) = build_messages(&request.messages)?;
-    let (hook, mut tools) = turn_tooling(request.platform_tools, executor, observer.clone());
-    tools.extend(core_tools);
-    let agent_request = AgentRequest {
-        provider: request.provider,
-        model: request.model,
-        messages: Vec::new(),
-        parameters: request.parameters,
-    };
-    let agent = create_agent(
-        &agent_request,
-        system_prompt.as_deref(),
-        AgentExtras {
-            tools,
-            progress: Some(hook),
-            gate,
-        },
-    )
-    .await?
-    .agent;
-    run_with_agent(
-        agent,
-        prompt,
-        history,
-        request.max_turns,
-        request.stream_errors,
-        cancellation,
-        &observer,
-    )
-    .await
+    // A provider rejecting the conversation's reasoning value before the
+    // turn showed anything retries the turn with the next value.
+    let reasoning = request
+        .parameters
+        .reasoning_level
+        .map(|level| ReasoningTarget::new(&request.provider, &request.model, level));
+    loop {
+        let (hook, mut tools) = turn_tooling(
+            request.platform_tools.clone(),
+            executor.clone(),
+            observer.clone(),
+        );
+        tools.extend(core_tools.iter().cloned());
+        let agent_request = AgentRequest {
+            provider: request.provider.clone(),
+            model: request.model.clone(),
+            messages: Vec::new(),
+            parameters: request.parameters.clone(),
+        };
+        let agent = create_agent(
+            &agent_request,
+            system_prompt.as_deref(),
+            AgentExtras {
+                tools,
+                progress: Some(hook),
+                gate: gate.clone(),
+            },
+        )
+        .await?
+        .agent;
+        let emitted = Arc::new(AtomicBool::new(false));
+        let watched: RequestObserver = {
+            let observer = observer.clone();
+            let emitted = emitted.clone();
+            Arc::new(move |event| {
+                emitted.store(true, Ordering::Relaxed);
+                observer(event)
+            })
+        };
+        let result = run_with_agent(
+            agent,
+            prompt.clone(),
+            history.clone(),
+            request.max_turns,
+            request.stream_errors,
+            cancellation,
+            &watched,
+        )
+        .await;
+        if retry_reasoning(
+            reasoning.as_ref(),
+            &result,
+            emitted.load(Ordering::Relaxed),
+            cancellation,
+        ) {
+            continue;
+        }
+        return result;
+    }
+}
+
+/// Whether a turn that ended with `result` runs again with `target`'s next
+/// reasoning value: the provider rejected the value, the turn showed
+/// nothing yet (`emitted` is false) and was not stopped, and a value is
+/// left to try.
+pub(crate) fn retry_reasoning(
+    target: Option<&ReasoningTarget>,
+    result: &Result<TurnResult, AgentError>,
+    emitted: bool,
+    cancellation: &CancellationToken,
+) -> bool {
+    match (result, target) {
+        (Err(error), Some(target)) => {
+            !emitted
+                && !cancellation.is_cancelled()
+                && crate::reasoning_level::note_rejection(target, &error.to_string())
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

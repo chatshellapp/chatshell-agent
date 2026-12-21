@@ -125,6 +125,38 @@ fn parse_claude_model(model_id: &str) -> Option<ClaudeModel> {
     })
 }
 
+/// How a Claude model takes a conversation's reasoning level (see
+/// [`crate::reasoning_level`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ClaudeReasoning {
+    /// The `thinking` field that turns thinking off; `None` when the model
+    /// can't turn it off (Claude Opus 5.5 and the Fable / Mythos lines
+    /// reject every off switch; their lowest effort is the least they
+    /// think).
+    pub off: Option<Value>,
+}
+
+/// The reasoning controls of `model_id`, or `None` when it takes no
+/// `output_config.effort` (Claude models before Opus 4.5, Sonnet 4.5 and
+/// Haiku 4.5, which still take `budget_tokens`; and non-Claude models on
+/// an Anthropic-format gateway, whose controls are unknown).
+pub(crate) fn claude_reasoning(model_id: &str) -> Option<ClaudeReasoning> {
+    let model = parse_claude_model(model_id)?;
+    let disabled = || Some(json!({ "type": "disabled" }));
+    let off = match model.family {
+        Family::Fable | Family::Mythos => None,
+        Family::Opus if model.at_least(5, 5) => None,
+        // Claude Sonnet 5.5 rejects `disabled`; `between_tools` is its off
+        // switch (accepted at effort `high` or below).
+        Family::Sonnet if model.at_least(5, 5) => Some(json!({ "type": "between_tools" })),
+        _ if model.supports_adaptive_thinking() => disabled(),
+        // Opus 4.5 takes effort (`low` to `high`) and no adaptive thinking.
+        Family::Opus if model.at_least(4, 5) => disabled(),
+        _ => return None,
+    };
+    Some(ClaudeReasoning { off })
+}
+
 /// The `max_tokens` to send when the caller set none.
 pub fn anthropic_default_max_tokens(model_id: &str) -> u64 {
     parse_claude_model(model_id)

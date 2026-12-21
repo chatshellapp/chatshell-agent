@@ -232,6 +232,7 @@ impl Fixture {
                     temperature: Some(0.0),
                     max_tokens: None,
                     additional_params_json: None,
+                    reasoning_level: None,
                 },
                 platform_tools: tools,
                 max_turns: 6,

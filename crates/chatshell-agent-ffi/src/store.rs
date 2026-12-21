@@ -580,6 +580,9 @@ pub struct StoredConversationSettings {
     pub enabled_skill_ids: Option<String>,
     pub working_directory: Option<String>,
     pub permission_mode: Option<String>,
+    /// `off` | `low` | `medium` | `high`; `None`: the parameters decide.
+    #[uniffi(default)]
+    pub reasoning_level: Option<String>,
     pub updated_at: String,
 }
 
@@ -602,6 +605,7 @@ impl From<chatshell_agent_core::store::settings_rows::SettingsRow> for StoredCon
             enabled_skill_ids: r.enabled_skill_ids,
             working_directory: r.working_directory,
             permission_mode: r.permission_mode,
+            reasoning_level: r.reasoning_level,
             updated_at: r.updated_at,
         }
     }
@@ -624,6 +628,9 @@ pub struct TurnSettings {
     pub presence_penalty: Option<f64>,
     /// Provider-specific request fields as a JSON object.
     pub additional_params_json: Option<String>,
+    /// The conversation's reasoning level, whatever the parameter source;
+    /// pass it on as `SamplingParameters.reasoning_level`.
+    pub reasoning_level: Option<crate::ReasoningLevel>,
 }
 
 impl From<chatshell_agent_core::store::turn_settings::TurnSettings> for TurnSettings {
@@ -638,6 +645,7 @@ impl From<chatshell_agent_core::store::turn_settings::TurnSettings> for TurnSett
             frequency_penalty: p.frequency_penalty,
             presence_penalty: p.presence_penalty,
             additional_params_json: p.additional_params.map(|v| v.to_string()),
+            reasoning_level: t.reasoning_level.map(Into::into),
         }
     }
 }
@@ -1680,6 +1688,7 @@ impl ChatShellStore {
                 enabled_skill_ids: settings.enabled_skill_ids,
                 working_directory: settings.working_directory,
                 permission_mode: settings.permission_mode,
+                reasoning_level: settings.reasoning_level,
                 updated_at: settings.updated_at,
             };
             db.insert_settings_row(&row).await
@@ -1745,6 +1754,23 @@ impl ChatShellStore {
                 enabled_skill_ids.as_deref(),
             )
             .await
+        })
+    }
+
+    /// Save the conversation's reasoning level; `None` clears it (the
+    /// parameters decide).
+    pub fn save_reasoning_level_setting(
+        &self,
+        conversation_id: String,
+        level: Option<crate::ReasoningLevel>,
+    ) -> Result<(), StoreError> {
+        let db = self.db.clone();
+        let level = level.map(|level| {
+            chatshell_agent_core::reasoning_level::ReasoningLevel::from(level).as_str()
+        });
+        blocking(async move {
+            db.save_reasoning_level_section(&conversation_id, level)
+                .await
         })
     }
 
@@ -2790,6 +2816,21 @@ mod tests {
         assert_eq!(got.temperature, Some(0.7));
         assert_eq!(got.max_tokens, Some(256));
         assert_eq!(got.additional_params_json, None);
+        assert_eq!(got.reasoning_level, None);
+
+        // The level is kept apart from the parameter source and clears.
+        store
+            .save_reasoning_level_setting(c1.clone(), Some(crate::ReasoningLevel::Low))
+            .unwrap();
+        let got = store.turn_settings(c1.clone(), None).unwrap();
+        assert_eq!(got.reasoning_level, Some(crate::ReasoningLevel::Low));
+        assert_eq!(got.temperature, Some(0.7));
+        let row = store.conversation_settings(c1.clone()).unwrap().unwrap();
+        assert_eq!(row.reasoning_level.as_deref(), Some("low"));
+        store
+            .save_reasoning_level_setting(c1.clone(), None)
+            .unwrap();
+        assert_eq!(store.turn_settings(c1, None).unwrap().reasoning_level, None);
     }
 
     fn user_message(conversation_id: &str, content: &str) -> NewMessage {

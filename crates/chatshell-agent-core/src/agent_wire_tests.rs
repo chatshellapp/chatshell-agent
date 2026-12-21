@@ -257,3 +257,114 @@ async fn user_images_take_the_detail_their_provider_accepts() {
         assert_eq!(detail.as_deref(), Some(expected), "{provider_type}");
     }
 }
+
+/// A provider rejecting Off's first value (`none`) runs the turn again with
+/// the next one (`minimal`), on the phones' request path.
+#[tokio::test]
+async fn a_rejected_reasoning_value_is_retried_with_the_next_one() {
+    use crate::conversation::request::{TurnRequest, run_request};
+    use crate::reasoning_level::ReasoningLevel;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (request_tx, request_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reply = json!({
+            "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1797333246,
+            "model": "e2e-reasoning",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "ok"},
+                         "finish_reason": "stop"}]
+        });
+        let responses = [
+            {
+                let body = r#"{"error":{"message":"Unsupported value: 'none' is not supported with this model. Supported values for reasoning_effort are: 'minimal', 'low'.","type":"invalid_request_error"}}"#;
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            },
+            {
+                let body = format!("data: {reply}\n\ndata: [DONE]\n\n");
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            },
+        ];
+        for response in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if raw.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let _ = request_tx.send(String::from_utf8_lossy(&raw).into_owned());
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let request = TurnRequest {
+        provider: ProviderConfig {
+            provider_type: "custom_openai".into(),
+            api_key: Some("sk-test".into()),
+            base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+            api_style: Some("chat_completions".into()),
+        },
+        model: "e2e-reasoning".into(),
+        messages: vec![crate::types::ChatMessage {
+            role: crate::types::MessageRole::User,
+            content: "hi".into(),
+            reasoning_content: None,
+            images: vec![],
+            tool_calls: vec![],
+            tool_call_id: None,
+            tool_result_call_id: None,
+        }],
+        parameters: SamplingParameters {
+            reasoning_level: Some(ReasoningLevel::Off),
+            ..Default::default()
+        },
+        platform_tools: vec![],
+        max_turns: 4,
+        stream_errors: crate::conversation::StreamErrors::Log,
+        ask_user: false,
+        web: Default::default(),
+        read: None,
+    };
+    let result = run_request(
+        request,
+        None,
+        &CancellationToken::new(),
+        std::sync::Arc::new(|_| {}),
+    )
+    .await
+    .expect("the retried turn succeeds");
+    assert_eq!(result.content, "ok");
+    let first = request_rx.recv().unwrap();
+    let second = request_rx.recv().unwrap();
+    assert!(first.contains(r#""reasoning_effort":"none""#), "{first}");
+    assert!(
+        second.contains(r#""reasoning_effort":"minimal""#),
+        "{second}"
+    );
+}

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::reasoning_level::ReasoningLevel;
+
 /// Prompt mode for system/user prompts
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -192,6 +194,10 @@ pub struct ConversationSettings {
     /// Tool permission mode for the approval gate
     #[serde(default = "PermissionMode::fail_safe")]
     pub permission_mode: PermissionMode,
+
+    /// Reasoning level (null = the parameter source and provider decide)
+    #[serde(default)]
+    pub reasoning_level: Option<ReasoningLevel>,
 }
 
 impl ConversationSettings {
@@ -214,6 +220,7 @@ impl ConversationSettings {
             enabled_skill_ids: Vec::new(),
             working_directory: None,
             permission_mode: PermissionMode::FAIL_SAFE,
+            reasoning_level: None,
         }
     }
 }
@@ -271,6 +278,14 @@ pub struct UpdateConversationSettingsRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub permission_mode: Option<PermissionMode>,
+    /// `null` clears the level; absent keeps it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub reasoning_level: Option<Option<ReasoningLevel>>,
 }
 
 #[cfg(test)]

@@ -64,7 +64,11 @@ pub const SYNC_SCHEMA_SQL: &str = include_str!("sync_schema.sql");
 /// skills ship their files by, as blobs) and redefined `skills.path` as the
 /// directory name relative to the source root. Older peers drop the column
 /// through intersection.
-pub const CANONICAL_SCHEMA_VERSION: i64 = 7;
+///
+/// v8 added `conversation_settings.reasoning_level` (the conversation's
+/// reasoning level, see [`crate::reasoning_level`]). Older peers drop the
+/// column through intersection.
+pub const CANONICAL_SCHEMA_VERSION: i64 = 8;
 
 /// `meta` key holding [`CANONICAL_SCHEMA_VERSION`].
 pub const META_SCHEMA_VERSION: &str = "schema_version";
