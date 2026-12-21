@@ -29,6 +29,7 @@ mod process_model;
 mod providers;
 mod request_history;
 mod session;
+mod site_icon;
 mod skill_document;
 mod skills;
 mod store;

@@ -352,6 +352,11 @@ pub enum StepLineLabel {
     Running {
         kind: ToolKind,
     },
+    /// The done label of a page fetch that just loaded at the live end of
+    /// the run (named by its title until the next step starts).
+    Done {
+        kind: ToolKind,
+    },
     Thinking,
     /// "Relevant tools have been used".
     ToolsUsed,
@@ -547,12 +552,14 @@ pub fn turn_segments(steps: Vec<TurnStep>) -> Vec<TurnSegment> {
         .collect()
 }
 
-/// A step line's icon, label, and running state.
+/// A step line's icon, label, and running state. `trailing` marks the
+/// run's last segment (where a just-loaded page keeps the line).
 #[uniffi::export]
 pub fn step_line_info(
     entries: Vec<StepLineEntry>,
     tools: Vec<StepLineTool>,
     live: bool,
+    trailing: bool,
 ) -> StepLineInfo {
     let entries: Vec<pm::LineEntry> = entries.into_iter().map(Into::into).collect();
     let tools: Vec<pm::LineToolView> = tools
@@ -563,7 +570,7 @@ pub fn step_line_info(
             status: t.state.into(),
         })
         .collect();
-    let state = pm::step_line_state(&entries, &tools, live);
+    let state = pm::step_line_state(&entries, &tools, live, trailing);
     StepLineInfo {
         icon: match state.icon {
             pm::LineIcon::Thinking => StepLineIcon::Thinking,
@@ -571,6 +578,7 @@ pub fn step_line_info(
         },
         label: match state.label {
             pm::LineLabel::Running(kind) => StepLineLabel::Running { kind: kind.into() },
+            pm::LineLabel::Done(kind) => StepLineLabel::Done { kind: kind.into() },
             pm::LineLabel::Thinking => StepLineLabel::Thinking,
             pm::LineLabel::ToolsUsed => StepLineLabel::ToolsUsed,
             pm::LineLabel::Thought => StepLineLabel::Thought,
@@ -696,11 +704,18 @@ pub fn mcp_call_server_key(raw_name: String, input_json: Option<String>) -> Opti
     pm::mcp_call_server_key(&raw_name, input_json.as_deref())
 }
 
-/// The object column of a tool call.
+/// The object column of a tool call (a page fetch names its page by
+/// title once `output` has it).
 #[uniffi::export]
-pub fn tool_call_object(raw_name: String, input_json: Option<String>) -> Option<ToolObjectValue> {
-    pm::tool_object(&raw_name, input_json.as_deref()).map(|object| match object {
-        pm::ToolObject::Text(value) => ToolObjectValue::Text { value },
-        pm::ToolObject::AskUserQuestions(count) => ToolObjectValue::AskUserQuestions { count },
-    })
+pub fn tool_call_object(
+    raw_name: String,
+    input_json: Option<String>,
+    output: Option<String>,
+) -> Option<ToolObjectValue> {
+    pm::tool_object(&raw_name, input_json.as_deref(), output.as_deref()).map(
+        |object| match object {
+            pm::ToolObject::Text(value) => ToolObjectValue::Text { value },
+            pm::ToolObject::AskUserQuestions(count) => ToolObjectValue::AskUserQuestions { count },
+        },
+    )
 }

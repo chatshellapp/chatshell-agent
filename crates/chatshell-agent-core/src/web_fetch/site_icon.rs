@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::{LazyLock, OnceLock, RwLock};
 use std::time::Duration;
 
+use base64::Engine;
 use serde_json::Value;
 use url::Url;
 
@@ -46,23 +47,29 @@ pub fn set_cache_dir(dir: PathBuf) {
 }
 
 /// The site a web tool call shows the icon of: the fetched page for
-/// `web_fetch`, the engine that served the results for `web_search`.
-/// `None` for other tools, and while it is not known yet (input still
-/// streaming, search not finished, or an output from before the engine was
-/// recorded).
+/// `web_fetch`, the engine that served the results for `web_search` (the
+/// `preferred` engine while the search runs; a fallback engine that
+/// answered instead is named by the output). `None` for other tools, and
+/// while it is not known yet (input still streaming, or an output from
+/// before the engine was recorded).
 pub fn web_tool_site_url(
     tool_name: &str,
     input_json: Option<&str>,
     output: Option<&str>,
+    preferred: Option<SearchEngine>,
 ) -> Option<String> {
-    match tool_name {
+    let tool_name = crate::process_model::parse_tool_name(tool_name).tool_name;
+    match tool_name.as_str() {
         "web_fetch" => {
             let input: Value = serde_json::from_str(input_json?).ok()?;
             let url = input.get("url")?.as_str()?.trim();
             origin_of(url).map(|_| url.to_string())
         }
         "web_search" => {
-            let output: Value = serde_json::from_str(&unwrap_output(output?)).ok()?;
+            let Some(output) = output.filter(|o| !o.trim().is_empty()) else {
+                return preferred.map(|engine| engine.home_url().to_string());
+            };
+            let output: Value = serde_json::from_str(&unwrap_output(output)).ok()?;
             let engine = SearchEngine::from_display_name(output.get("engine")?.as_str()?)?;
             Some(engine.home_url().to_string())
         }
@@ -159,7 +166,7 @@ pub async fn resolve(page_url: &str) -> Option<String> {
     if let Some(known) = ICONS.read().unwrap_or_else(|e| e.into_inner()).get(&origin) {
         return known.clone();
     }
-    if let Some(cached) = read_cached(&origin) {
+    if let Some(cached) = read_cached(&origin).map(|icon| normalize_icon(&icon)) {
         ICONS
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -182,6 +189,7 @@ pub async fn resolve(page_url: &str) -> Option<String> {
         let icon = rmcp::model::Icon::new(src.clone());
         match crate::mcp::resolve_icon(super::http_client(), &icon).await {
             Ok(data_url) => {
+                let data_url = normalize_icon(&data_url);
                 remember(&origin, Some(data_url.clone()));
                 return Some(data_url);
             }
@@ -192,9 +200,101 @@ pub async fn resolve(page_url: &str) -> Option<String> {
     None
 }
 
+/// `icon` with an ICO whose largest image is an embedded PNG replaced by
+/// that PNG. Every renderer decodes a plain PNG, but not every one decodes
+/// PNG frames inside an ICO (Android's `BitmapFactory` rejects them, so
+/// e.g. DuckDuckGo's favicon would never show there). Anything else is
+/// returned unchanged.
+fn normalize_icon(icon: &str) -> String {
+    largest_png_in_ico(icon)
+        .map(|png| {
+            format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(png)
+            )
+        })
+        .unwrap_or_else(|| icon.to_string())
+}
+
+/// The largest image of the ICO `data:` URL `icon`, when that image is a PNG.
+fn largest_png_in_ico(icon: &str) -> Option<Vec<u8>> {
+    let (meta, payload) = icon.strip_prefix("data:")?.split_once(',')?;
+    let mime = meta.split(';').next()?.to_ascii_lowercase();
+    if !matches!(mime.as_str(), "image/x-icon" | "image/vnd.microsoft.icon") {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .ok()?;
+    let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    // ICONDIR: reserved 0, type 1 (icon), image count.
+    if u16_at(0)? != 0 || u16_at(2)? != 1 {
+        return None;
+    }
+    let (_, offset, size) = (0..usize::from(u16_at(4)?))
+        .filter_map(|i| {
+            let entry = 6 + 16 * i;
+            // A stored width of 0 means 256.
+            let width = match *bytes.get(entry)? {
+                0 => 256,
+                w => u32::from(w),
+            };
+            Some((
+                width,
+                u32_at(entry + 12)? as usize,
+                u32_at(entry + 8)? as usize,
+            ))
+        })
+        .max_by_key(|(width, _, _)| *width)?;
+    let image = bytes.get(offset..offset.checked_add(size)?)?;
+    image
+        .starts_with(b"\x89PNG\r\n\x1a\n")
+        .then(|| image.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An ICO `data:` URL holding `frames` (width, image bytes).
+    fn ico(frames: &[(u8, &[u8])]) -> String {
+        let mut out = vec![0, 0, 1, 0];
+        out.extend_from_slice(&(frames.len() as u16).to_le_bytes());
+        let mut offset = 6 + 16 * frames.len();
+        for (width, image) in frames {
+            out.extend_from_slice(&[*width, *width, 0, 0, 1, 0, 32, 0]);
+            out.extend_from_slice(&(image.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(offset as u32).to_le_bytes());
+            offset += image.len();
+        }
+        for (_, image) in frames {
+            out.extend_from_slice(image);
+        }
+        format!(
+            "data:image/x-icon;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(out)
+        )
+    }
+
+    #[test]
+    fn an_ico_of_png_frames_becomes_its_largest_png() {
+        let small: &[u8] = b"\x89PNG\r\n\x1a\nsmall";
+        let large: &[u8] = b"\x89PNG\r\n\x1a\nlarge";
+        let icon = normalize_icon(&ico(&[(16, small), (32, large)]));
+        let expected = base64::engine::general_purpose::STANDARD.encode(large);
+        assert_eq!(icon, format!("data:image/png;base64,{expected}"));
+    }
+
+    #[test]
+    fn other_icons_are_kept_as_they_are() {
+        let bmp = ico(&[(16, b"\x28\0\0\0bitmap")]);
+        assert_eq!(normalize_icon(&bmp), bmp);
+        let png = "data:image/png;base64,iVBORw0KGgo=";
+        assert_eq!(normalize_icon(png), png);
+        let broken = "data:image/x-icon;base64,AAAB";
+        assert_eq!(normalize_icon(broken), broken);
+    }
 
     #[test]
     fn origin_keeps_scheme_host_and_port_only() {
@@ -215,15 +315,15 @@ mod tests {
     fn fetch_site_is_the_fetched_page() {
         let input = r#"{"url":"https://docs.rs/serde/latest/serde/"}"#;
         assert_eq!(
-            web_tool_site_url("web_fetch", Some(input), None).as_deref(),
+            web_tool_site_url("web_fetch", Some(input), None, None).as_deref(),
             Some("https://docs.rs/serde/latest/serde/")
         );
         assert_eq!(
-            web_tool_site_url("web_fetch", Some(r#"{"url":"#), None),
+            web_tool_site_url("web_fetch", Some(r#"{"url":"#), None, None),
             None
         );
         assert_eq!(
-            web_tool_site_url("web_fetch", Some(r#"{"url":"file:///x"}"#), None),
+            web_tool_site_url("web_fetch", Some(r#"{"url":"file:///x"}"#), None, None),
             None
         );
     }
@@ -232,21 +332,31 @@ mod tests {
     fn search_site_is_the_engine_that_answered() {
         let output = r#"{"query":"rust","engine":"Bing","results":[]}"#;
         assert_eq!(
-            web_tool_site_url("web_search", None, Some(output)).as_deref(),
+            web_tool_site_url("web_search", None, Some(output), None).as_deref(),
             Some("https://www.bing.com/")
         );
         // Stored JSON-encoded.
         let encoded = serde_json::to_string(output).unwrap();
         assert_eq!(
-            web_tool_site_url("web_search", None, Some(&encoded)).as_deref(),
+            web_tool_site_url("web_search", None, Some(&encoded), None).as_deref(),
             Some("https://www.bing.com/")
         );
         // Older markdown outputs name no engine.
         assert_eq!(
-            web_tool_site_url("web_search", None, Some("### 1. Rust")),
+            web_tool_site_url("web_search", None, Some("### 1. Rust"), None),
             None
         );
-        assert_eq!(web_tool_site_url("bash", Some("{}"), Some("")), None);
+        assert_eq!(web_tool_site_url("bash", Some("{}"), Some(""), None), None);
+        // Still searching: the preferred engine; once done, the one that answered.
+        assert_eq!(
+            web_tool_site_url("web_search", None, None, Some(SearchEngine::Yahoo)).as_deref(),
+            Some("https://search.yahoo.com/")
+        );
+        assert_eq!(
+            web_tool_site_url("web_search", None, Some(output), Some(SearchEngine::Yahoo))
+                .as_deref(),
+            Some("https://www.bing.com/")
+        );
     }
 
     #[test]

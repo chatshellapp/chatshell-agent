@@ -259,7 +259,7 @@ fn a_running_line_names_the_first_unfinished_call() {
         view("b", ToolLabelKind::Bash, StepStatus::Running),
         view("c", ToolLabelKind::WebSearch, StepStatus::Pending),
     ];
-    let state = step_line_state(&entries, &tools, true);
+    let state = step_line_state(&entries, &tools, true, false);
     assert!(state.running);
     assert_eq!(state.label, LineLabel::Running(ToolLabelKind::Bash));
     assert_eq!(state.icon, LineIcon::Tool(ToolLabelKind::Bash));
@@ -277,14 +277,61 @@ fn a_finished_line_reads_tools_used_with_the_first_tool_icon() {
         view("a", ToolLabelKind::WebSearch, StepStatus::Completed),
         view("b", ToolLabelKind::Bash, StepStatus::Completed),
     ];
-    let state = step_line_state(&entries, &tools, false);
+    let state = step_line_state(&entries, &tools, false, false);
     assert!(!state.running);
     assert_eq!(state.label, LineLabel::ToolsUsed);
     assert_eq!(state.icon, LineIcon::Tool(ToolLabelKind::WebSearch));
 
-    let thought = step_line_state(&[line_thinking("t", "x", false)], &[], false);
+    let thought = step_line_state(&[line_thinking("t", "x", false)], &[], false, false);
     assert_eq!(thought.icon, LineIcon::Thinking);
     assert_eq!(thought.label, LineLabel::Thought);
+}
+
+#[test]
+fn a_page_just_loaded_at_the_live_end_keeps_the_line() {
+    let entries = [line_tool("s"), line_tool("f")];
+    let tools = [
+        view("s", ToolLabelKind::WebSearch, StepStatus::Completed),
+        view("f", ToolLabelKind::WebFetch, StepStatus::Completed),
+    ];
+    let state = step_line_state(&entries, &tools, true, true);
+    assert!(!state.running);
+    assert_eq!(state.label, LineLabel::Done(ToolLabelKind::WebFetch));
+    assert_eq!(state.icon, LineIcon::Tool(ToolLabelKind::WebFetch));
+    assert_eq!(state.active_entry_id.as_deref(), Some("f"));
+
+    // Not the run's last segment, or the run is over: tools used.
+    assert_eq!(
+        step_line_state(&entries, &tools, true, false).label,
+        LineLabel::ToolsUsed
+    );
+    assert_eq!(
+        step_line_state(&entries, &tools, false, true).label,
+        LineLabel::ToolsUsed
+    );
+    // Any other finished tool does not linger.
+    let tools = [
+        view("s", ToolLabelKind::WebSearch, StepStatus::Completed),
+        view("f", ToolLabelKind::Bash, StepStatus::Completed),
+    ];
+    assert_eq!(
+        step_line_state(&entries, &tools, true, true).label,
+        LineLabel::ToolsUsed
+    );
+}
+
+#[test]
+fn a_fetch_names_its_page_by_title_once_loaded() {
+    let input = Some(r#"{"url":"https://www.docs.rs/serde"}"#);
+    assert_eq!(
+        tool_object("web_fetch", input, None),
+        Some(ToolObject::Text("docs.rs".into()))
+    );
+    let output = serde_json::to_string("# Serde - Rust\n\n**URL:** x").unwrap();
+    assert_eq!(
+        tool_object("web_fetch", input, Some(&output)),
+        Some(ToolObject::Text("Serde - Rust".into()))
+    );
 }
 
 #[test]
@@ -293,6 +340,7 @@ fn a_thinking_line_types_the_flattened_thought_while_live() {
         &[line_thinking("t", "**Labels** panel\n1", true)],
         &[],
         true,
+        false,
     );
     assert_eq!(state.label, LineLabel::Thinking);
     assert_eq!(state.icon, LineIcon::Thinking);
@@ -625,7 +673,7 @@ fn tool_labels_follow_desktop() {
 
 #[test]
 fn tool_objects_follow_desktop() {
-    let object = |name: &str, input: &str| tool_object(name, Some(input));
+    let object = |name: &str, input: &str| tool_object(name, Some(input), None);
     let text = |s: &str| Some(ToolObject::Text(s.to_string()));
     assert_eq!(object("web_search", r#"{"query":"cats"}"#), text("cats"));
     assert_eq!(
@@ -668,7 +716,7 @@ fn tool_objects_follow_desktop() {
     );
     assert_eq!(object("glob", r#"{"pattern":"**/*.rs"}"#), text("**/*.rs"));
     assert_eq!(object("web_search", "not json"), None);
-    assert_eq!(tool_object("web_search", None), None);
+    assert_eq!(tool_object("web_search", None, None), None);
     let long = "x".repeat(100);
     assert_eq!(
         object("custom", &format!(r#"{{"query":"{long}"}}"#)),
