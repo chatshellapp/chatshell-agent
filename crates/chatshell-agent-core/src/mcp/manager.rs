@@ -18,6 +18,7 @@ use crate::mcp::{
 };
 
 use super::auth_error;
+use super::icon::{IconCache, McpServerIcon, McpServerIconHook, choose_icon, resolve_icon};
 use super::oauth::{self, RefreshError};
 use crate::store::models::{McpAuthType, McpConfig, McpTransportType, OAuthMetadata, Tool};
 
@@ -328,6 +329,10 @@ pub struct McpConnectionManager {
     connect_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// HTTP client for token-endpoint calls.
     http: reqwest::Client,
+    /// Resolved server icons by server id.
+    icons: Arc<IconCache>,
+    /// Called when a server's icon was resolved or changed.
+    icon_hook: std::sync::RwLock<Option<McpServerIconHook>>,
 }
 
 impl McpConnectionManager {
@@ -360,6 +365,66 @@ impl McpConnectionManager {
             .tools_changed_hook
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Install the hook run when a server's icon was resolved or changed.
+    pub fn set_icon_hook(&self, hook: McpServerIconHook) {
+        *self.icon_hook.write().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Keep resolved icons in `dir` (one JSON file per server) and load the
+    /// ones already there, so icons show before their servers reconnect.
+    pub fn set_icon_cache_dir(&self, dir: std::path::PathBuf) {
+        self.icons.set_dir(dir);
+    }
+
+    /// Every server icon resolved so far (or loaded from the cache).
+    pub fn server_icons(&self) -> Vec<McpServerIcon> {
+        self.icons.all()
+    }
+
+    /// Drop a server's icon (the server was deleted).
+    pub fn forget_server_icon(&self, server_id: &str) {
+        self.icons.remove(server_id);
+    }
+
+    /// Resolve, in the background, the icon a freshly connected server
+    /// advertises; unchanged sources are not fetched again.
+    fn refresh_server_icon(&self, server_id: &str, icons: &[rmcp::model::Icon]) {
+        let Some(icon) = choose_icon(icons).cloned() else {
+            return;
+        };
+        if self
+            .icons
+            .get(server_id)
+            .is_some_and(|cached| cached.src == icon.src)
+        {
+            return;
+        }
+        let cache = Arc::clone(&self.icons);
+        let hook = self
+            .icon_hook
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let http = self.http.clone();
+        let server_id = server_id.to_string();
+        tokio::spawn(async move {
+            match resolve_icon(&http, &icon).await {
+                Ok(data_url) => {
+                    let resolved = McpServerIcon {
+                        server_id,
+                        src: icon.src,
+                        data_url,
+                    };
+                    cache.insert(resolved.clone());
+                    if let Some(hook) = hook {
+                        hook(resolved);
+                    }
+                }
+                Err(e) => tracing::warn!("⚠️ MCP server icon for {server_id} not loaded: {e:#}"),
+            }
+        });
     }
 
     /// Record the root a run uses for `server_id` (answers later
@@ -929,6 +994,13 @@ impl McpConnectionManager {
                 server_info.server_info.as_ref().map(|i| i.name.as_str()),
                 server_info.protocol_version
             );
+            if let Some(icons) = server_info
+                .server_info
+                .as_ref()
+                .and_then(|i| i.icons.as_deref())
+            {
+                self.refresh_server_icon(&tool.id, icons);
+            }
         } else {
             tracing::info!("✅ Connected to MCP server (no server info available)");
         }
@@ -1189,6 +1261,12 @@ impl McpConnectionManager {
             .await
             .context("in-process MCP server")?;
         let peer = running.peer().clone();
+        if let Some(icons) = running
+            .peer_info()
+            .and_then(|info| info.server_info.as_ref().and_then(|i| i.icons.clone()))
+        {
+            self.refresh_server_icon(&tool.id, &icons);
+        }
         let mcp_tools = list_all_tools_bounded(&peer, &tool.name).await?;
         let connection = McpServerConnection {
             tool: tool.clone(),
@@ -2154,6 +2232,54 @@ mod tests {
             self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(rmcp::model::ListToolsResult::default())
         }
+    }
+
+    /// An in-memory MCP server that advertises a `data:` icon.
+    #[derive(Clone)]
+    struct IconServer {
+        src: String,
+    }
+
+    impl rmcp::ServerHandler for IconServer {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            let mut implementation = rmcp::model::Implementation::new("icon-server", "1");
+            implementation.icons = Some(vec![
+                rmcp::model::Icon::new("javascript:alert(1)"),
+                rmcp::model::Icon::new(self.src.clone()),
+            ]);
+            rmcp::model::ServerConfig::new(
+                rmcp::model::ServerCapabilities::builder()
+                    .enable_tools()
+                    .build(),
+            )
+            .with_server_info(implementation)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_advertised_server_icon_is_resolved_cached_and_reported() {
+        let manager = McpConnectionManager::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        manager.set_icon_hook(Arc::new(move |icon| {
+            let _ = tx.send(icon);
+        }));
+        let tool = make_tool("t-icon", "Icon", None, None, None);
+        let src = "data:image/png;base64,iVBORw0KGgo=".to_string();
+        manager
+            .connect_in_process(&tool, IconServer { src: src.clone() })
+            .await
+            .unwrap();
+
+        let reported = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("icon reported")
+            .unwrap();
+        assert_eq!(reported.server_id, "t-icon");
+        assert_eq!(reported.data_url, src);
+        assert_eq!(manager.server_icons(), vec![reported]);
+
+        manager.forget_server_icon("t-icon");
+        assert!(manager.server_icons().is_empty());
     }
 
     /// Cache a live in-memory connection for `tool`, last confirmed at
