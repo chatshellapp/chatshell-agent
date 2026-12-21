@@ -506,6 +506,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_http_tier_needs_500_bytes_and_a_reachable_engine() {
+        // Exactly 500 bytes is a page; one byte less is a challenge shell.
+        let exact = serp_server(Some(("200 OK", "x".repeat(500)))).await;
+        assert_eq!(
+            http_results_page(&exact, Duration::from_secs(5)).await,
+            HttpPage::Fetched("x".repeat(500))
+        );
+        let short = serp_server(Some(("200 OK", "x".repeat(499)))).await;
+        assert_eq!(
+            http_results_page(&short, Duration::from_secs(5)).await,
+            HttpPage::Unusable
+        );
+        // A refused connection is not a timeout: the browsers may still get
+        // through, so it is unusable rather than unreachable.
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        assert_eq!(
+            http_results_page(&closed, Duration::from_secs(5)).await,
+            HttpPage::Unusable
+        );
+    }
+
+    #[tokio::test]
     async fn the_http_tier_answers_before_any_browser() {
         let base = serp_server(Some(("200 OK", padded(DDG_PAGE)))).await;
         assert_eq!(

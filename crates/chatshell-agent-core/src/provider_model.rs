@@ -348,6 +348,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unknown_provider_type_is_named_in_the_error() {
+        let error = completion_model(
+            &ProviderConfig::new("does-not-exist", Some("key".into())),
+            "m",
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            error,
+            AgentError::InvalidProvider("Unknown provider: does-not-exist".into())
+        );
+    }
+
+    #[tokio::test]
     async fn local_providers_build_without_a_key() {
         for id in ["ollama", "llamacpp", "lmstudio"] {
             assert!(

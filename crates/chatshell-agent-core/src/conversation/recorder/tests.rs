@@ -101,6 +101,21 @@ async fn run(f: &Fixture, events: &[RequestEvent], result: Option<&TurnResult>) 
 }
 
 #[tokio::test]
+async fn a_whitespace_only_reply_is_discarded_like_an_empty_one() {
+    let f = fixture().await;
+
+    let recorded = run(
+        &f,
+        &[text("  \n"), reasoning("\t "), text(" ")],
+        Some(&result("   \n\t")),
+    )
+    .await;
+
+    assert!(recorded.discarded);
+    assert!(f.db.get_message(&f.reply_id).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn a_text_reply_saves_content_and_tokens_only() {
     let f = fixture().await;
     let before = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
