@@ -476,6 +476,124 @@ mod tests {
         ));
     }
 
+    /// Serve one Chat Completions request with a streamed `reply`; returns
+    /// the base URL and the raw request it received.
+    fn serve_chat_reply(reply: &str) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let chunk = |delta: Value, finish: Value| {
+            json!({
+                "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }]
+            })
+        };
+        let body = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            chunk(
+                json!({ "role": "assistant", "content": reply }),
+                Value::Null
+            ),
+            chunk(json!({}), json!("stop")),
+        );
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if raw.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let _ = request_tx.send(String::from_utf8_lossy(&raw).into_owned());
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        (format!("http://127.0.0.1:{port}/v1"), request_rx)
+    }
+
+    /// The probe's first thinking setting, the temperature and the output
+    /// bound reach the provider in the request body, not just the request
+    /// struct.
+    #[tokio::test]
+    async fn judge_settings_reach_the_request_body() {
+        let (base_url, requests) = serve_chat_reply("ALLOW");
+        let judge = GenerationJudge {
+            provider_type: "minimax_cn".to_string(),
+            provider: ProviderConfig {
+                provider_type: "minimax_cn".into(),
+                api_key: Some("probe-key".to_string()),
+                base_url: Some(base_url),
+                api_style: None,
+            },
+            model: "MiniMax-M3.1-Flash-Preview".to_string(),
+        };
+        let candidates = judge.thinking_candidates();
+        let reply = judge
+            .complete(JudgeCall {
+                system: "rules",
+                user: "action",
+                temperature: Some(0.0),
+                max_tokens: 256,
+                extra: candidates.first(),
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply, "ALLOW");
+
+        let raw = requests.recv().unwrap();
+        let body: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["reasoning_effort"], json!("none"), "{body}");
+        assert_eq!(body["temperature"], json!(0.0), "{body}");
+        assert_eq!(body["max_tokens"], json!(256), "{body}");
+        assert!(body.get("tools").is_none(), "{body}");
+    }
+
+    #[test]
+    fn the_last_successful_thinking_setting_is_tried_first() {
+        let candidates = vec![
+            json!({ "reasoning_effort": "none" }),
+            json!({ "reasoning_effort": "minimal" }),
+            json!({ "reasoning_effort": "low" }),
+        ];
+        let hint = json!({ "reasoning_effort": "minimal" });
+        assert_eq!(
+            candidates_with_hint(candidates.clone(), Some(&hint)),
+            vec![
+                json!({ "reasoning_effort": "minimal" }),
+                json!({ "reasoning_effort": "none" }),
+                json!({ "reasoning_effort": "low" }),
+            ]
+        );
+        // No hint, or one that is not a current candidate: order unchanged.
+        assert_eq!(candidates_with_hint(candidates.clone(), None), candidates);
+        let stale = json!({ "reasoning": { "effort": "minimal" } });
+        assert_eq!(
+            candidates_with_hint(candidates.clone(), Some(&stale)),
+            candidates
+        );
+    }
+
     #[test]
     fn thinking_candidates_follow_the_wire() {
         let efforts = |field: &dyn Fn(&str) -> Value| -> Vec<Value> {

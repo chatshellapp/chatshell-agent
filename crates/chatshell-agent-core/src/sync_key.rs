@@ -155,6 +155,27 @@ mod tests {
         }
     }
 
+    /// Regression (real device, 2026-08-28): the bootstrap device holds its
+    /// own key both in the keychain item and in the cache. Before the first
+    /// artifact the keys-only item must not shadow the cache, or the device
+    /// can never build a header for its first publish ("no wrapped slot").
+    #[test]
+    fn before_the_first_artifact_the_resolved_key_can_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.db.enc");
+        let bootstrapped = crypto();
+        let state = bootstrapped.encode_state();
+        let item = bootstrapped.synchronizable_item_value();
+
+        let KeyResolution::Ready(resolved) =
+            resolve_content_key(ladder(&path, Some(&item), Some(&state)))
+        else {
+            panic!("expected Ready");
+        };
+        assert_eq!(resolved.current_key(), bootstrapped.current_key());
+        assert!(resolved.build_header("1:test-device", 1).is_ok());
+    }
+
     #[test]
     fn empty_ladder_bootstraps_or_asks_for_the_passphrase() {
         let dir = tempfile::tempdir().unwrap();

@@ -790,6 +790,109 @@ mod tests {
         assert_eq!(error.0, "missing required argument 'query'");
     }
 
+    /// A DuckDuckGo page with `count` results.
+    struct ManyResults(usize);
+
+    impl ResultsPageLoader for ManyResults {
+        fn load(&self, url: String, _t: u64) -> BoxFuture<'static, Result<String, String>> {
+            let page = (0..self.0)
+                .map(|i| {
+                    format!(
+                        r#"<div class="result results_links web-result"><div class="links_main">
+                        <h2 class="result__title"><a class="result__a" href="https://example.com/{i}">Result {i}</a></h2>
+                        <a class="result__snippet">Snippet {i}.</a></div></div>"#
+                    )
+                })
+                .collect::<String>();
+            let page = if url.contains("duckduckgo") {
+                Ok(page)
+            } else {
+                Err("blocked".to_string())
+            };
+            Box::pin(async move { page })
+        }
+    }
+
+    #[tokio::test]
+    async fn search_result_count_defaults_to_the_app_and_is_capped() {
+        let tool = WebSearchTool::new(
+            SearchEngine::DuckDuckGo,
+            SearchOptions {
+                max_results: DEFAULT_SEARCH_RESULTS,
+                ..SearchOptions::default()
+            },
+            Arc::new(ManyResults(30)),
+        );
+        let mut context = ToolContext::default();
+        let mut count = async |args: Value| {
+            let output = tool.call(&mut context, args).await.unwrap();
+            serde_json::from_str::<Value>(&output).unwrap()["results"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+
+        assert_eq!(count(serde_json::json!({"query": "q"})).await, 5);
+        assert_eq!(
+            count(serde_json::json!({"query": "q", "max_results": 8})).await,
+            8
+        );
+        // Beyond the cap, and nonsense values that fall back to the default.
+        assert_eq!(
+            count(serde_json::json!({"query": "q", "max_results": 100})).await,
+            MAX_SEARCH_RESULTS
+        );
+        assert_eq!(
+            count(serde_json::json!({"query": "q", "max_results": 0})).await,
+            5
+        );
+        assert_eq!(
+            count(serde_json::json!({"query": "q", "max_results": -3})).await,
+            5
+        );
+        assert_eq!(
+            count(serde_json::json!({"query": "q", "max_results": "7"})).await,
+            5
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_window_defaults_to_50k_characters_and_is_capped_at_100k() {
+        let body = "a".repeat(MAX_FETCH_CHARS + 20_000).into_bytes();
+        let url = serve_one_response("text/plain", body).await;
+        let tool = WebFetchTool::new(FetchOptions::default(), None);
+        let mut context = ToolContext::default();
+        let total = MAX_FETCH_CHARS + 20_000;
+
+        let default = tool
+            .call(&mut context, serde_json::json!({"url": url, "mode": "raw"}))
+            .await
+            .unwrap();
+        assert!(
+            default.contains(&format!(
+                "**Range:** characters 0-{DEFAULT_FETCH_CHARS} of {total}"
+            )),
+            "{}",
+            &default[..300]
+        );
+
+        // The second call reads the cached page.
+        let capped = tool
+            .call(
+                &mut context,
+                serde_json::json!({"url": url, "mode": "raw", "max_chars": 1_000_000}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            capped.contains(&format!(
+                "**Range:** characters 0-{MAX_FETCH_CHARS} of {total}"
+            )),
+            "{}",
+            &capped[..300]
+        );
+    }
+
     #[test]
     fn search_definition_documents_fallback_without_engine_choice() {
         let tool = search_tool(Arc::new(Pages::default()));

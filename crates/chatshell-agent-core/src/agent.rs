@@ -502,6 +502,58 @@ mod tests {
             _ => panic!("expected Assistant message"),
         }
     }
+
+    #[test]
+    fn image_media_types_ignore_case_and_skip_unsupported_formats() {
+        assert_eq!(
+            mime_to_image_media_type("image/jpeg"),
+            Some(ImageMediaType::JPEG)
+        );
+        assert_eq!(
+            mime_to_image_media_type("image/jpg"),
+            Some(ImageMediaType::JPEG)
+        );
+        assert_eq!(
+            mime_to_image_media_type("IMAGE/JPEG"),
+            Some(ImageMediaType::JPEG)
+        );
+        assert_eq!(
+            mime_to_image_media_type("Image/Png"),
+            Some(ImageMediaType::PNG)
+        );
+        assert_eq!(
+            mime_to_image_media_type("image/gif"),
+            Some(ImageMediaType::GIF)
+        );
+        assert_eq!(
+            mime_to_image_media_type("image/webp"),
+            Some(ImageMediaType::WEBP)
+        );
+        assert_eq!(mime_to_image_media_type("image/bmp"), None);
+        assert_eq!(mime_to_image_media_type("application/pdf"), None);
+    }
+
+    #[test]
+    fn document_media_types_map_text_formats_and_default_to_plain_text() {
+        for (mime, expected) in [
+            ("text/markdown", DocumentMediaType::MARKDOWN),
+            ("TEXT/HTML", DocumentMediaType::HTML),
+            ("text/css", DocumentMediaType::CSS),
+            ("text/csv", DocumentMediaType::CSV),
+            ("application/xml", DocumentMediaType::XML),
+            ("text/xml", DocumentMediaType::XML),
+            ("text/javascript", DocumentMediaType::Javascript),
+            ("application/javascript", DocumentMediaType::Javascript),
+            ("text/x-python", DocumentMediaType::Python),
+            ("text/plain", DocumentMediaType::TXT),
+            // A PDF's extracted text goes as plain text (rig rejects a
+            // string source declared as PDF), as do unknown types.
+            ("application/pdf", DocumentMediaType::TXT),
+            ("application/x-unknown", DocumentMediaType::TXT),
+        ] {
+            assert_eq!(document_media_type(mime), expected, "{mime}");
+        }
+    }
 }
 
 #[cfg(test)]
