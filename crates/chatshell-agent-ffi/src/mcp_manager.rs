@@ -9,9 +9,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use chatshell_agent_core::mcp::{
-    McpConnectionManager, McpTokenCipher, McpToolsChanged, StoreTokenStore,
+    McpConnectionManager, McpServerIcon, McpTokenCipher, McpToolsChanged, StoreTokenStore,
     list_all_prompts_bounded,
 };
+use chatshell_agent_core::process_model::sanitize_server_name;
 use chatshell_agent_core::store::Database;
 use chatshell_agent_core::store::models::{McpTransportType, Tool};
 
@@ -19,7 +20,7 @@ use crate::RUNTIME;
 use crate::store::ChatShellStore;
 use crate::{
     AgentError, McpElicitationHandler, McpPromptArgumentInfo, McpPromptInfo, McpResourceCatalog,
-    McpResourceInfo, McpResourceTemplateInfo,
+    McpResourceInfo, McpResourceTemplateInfo, McpToolInfo,
 };
 
 /// Why a token could not be sealed or opened.
@@ -68,6 +69,44 @@ pub trait McpToolsChangedListener: Send + Sync {
     fn tools_changed(&self, server_id: String, server_name: String, tool_count: u32);
 }
 
+/// Told when a server's icon was resolved or changed; read the icons again
+/// with `McpManager::server_icons`.
+#[uniffi::export(with_foreign)]
+pub trait McpServerIconListener: Send + Sync {
+    fn icon_changed(&self, server_id: String);
+}
+
+/// A server's icon, ready for the platform image decoder.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct McpServerIconInfo {
+    pub server_id: String,
+    /// The key tool calls name the server by (`mcp_call_server_key`).
+    pub server_key: String,
+    /// `data:image/...;base64,...` (SVG icons arrive rasterized as PNG).
+    pub data_url: String,
+}
+
+/// Whether a server could be reached for the settings list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum McpServerState {
+    Connected,
+    /// The server rejected the credentials: sign in again.
+    NeedsAuth,
+    Failed,
+}
+
+/// What a server offers, for the settings list; `state` says whether it
+/// could be reached (the lists are empty otherwise).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct McpServerOverview {
+    pub state: McpServerState,
+    pub error: Option<String>,
+    pub tools: Vec<McpToolInfo>,
+    pub resources: Vec<McpResourceInfo>,
+    pub templates: Vec<McpResourceTemplateInfo>,
+    pub prompts: Vec<McpPromptInfo>,
+}
+
 /// The app's MCP connections, shared by every conversation.
 #[derive(uniffi::Object)]
 pub struct McpManager {
@@ -93,6 +132,9 @@ impl McpManager {
         let inner = Arc::new(McpConnectionManager::new());
         inner.set_token_cipher(Arc::new(ForeignSealer(sealer)));
         inner.set_token_store(Arc::new(StoreTokenStore::new(db.clone())));
+        // UIImage and BitmapFactory decode rasters; a server's SVG icon is
+        // rasterized here only when it offers no raster one.
+        inner.set_prefer_raster_icons(true);
         if let Some(handler) = elicitation {
             inner.set_elicitation_prompter(crate::mcp::elicitation_prompter(handler));
         }
@@ -113,6 +155,103 @@ impl McpManager {
                     change.tools.len() as u32,
                 );
             }));
+    }
+
+    /// Cache resolved server icons in `dir` (and load the ones there), so
+    /// icons show before their servers reconnect.
+    pub fn set_icon_cache_dir(&self, dir: String) {
+        self.inner.set_icon_cache_dir(PathBuf::from(dir));
+    }
+
+    /// Report resolved or changed server icons to `listener`.
+    pub fn set_icon_listener(&self, listener: Arc<dyn McpServerIconListener>) {
+        self.inner
+            .set_icon_hook(Arc::new(move |icon: McpServerIcon| {
+                listener.icon_changed(icon.server_id);
+            }));
+    }
+
+    /// Every server icon resolved so far, keyed for matching tool calls.
+    /// Icons of servers no longer stored are left out.
+    pub async fn server_icons(&self) -> Vec<McpServerIconInfo> {
+        let icons = self.inner.server_icons();
+        if icons.is_empty() {
+            return Vec::new();
+        }
+        let db = self.db.clone();
+        let ids: Vec<String> = icons.iter().map(|i| i.server_id.clone()).collect();
+        let servers = run(async move { db.get_tools_by_ids(&ids).await })
+            .await
+            .unwrap_or_default();
+        icons
+            .into_iter()
+            .filter_map(|icon| {
+                let server = servers.iter().find(|s| s.id == icon.server_id)?;
+                Some(McpServerIconInfo {
+                    server_key: sanitize_server_name(&server.name),
+                    data_url: crate::mcp_icon::platform_data_url(&icon.data_url)?,
+                    server_id: icon.server_id,
+                })
+            })
+            .collect()
+    }
+
+    /// Drop a deleted server's icon.
+    pub fn forget_icon(&self, server_id: String) {
+        self.inner.forget_server_icon(&server_id);
+    }
+
+    /// Connect to a server (or reuse its connection) and list what it
+    /// offers. Never fails: an unreachable server reads as `Failed` or
+    /// `NeedsAuth` with the error.
+    pub async fn inspect(&self, server_id: String) -> McpServerOverview {
+        let manager = self.inner.clone();
+        let db = self.db.clone();
+        let result = run(async move {
+            let server = load_server(&db, &server_id).await?;
+            let connection = match manager.get_or_connect(&server).await {
+                Ok(connection) => connection,
+                Err(e) => {
+                    let state = if chatshell_agent_core::mcp::auth_error::is_auth_error(&e) {
+                        McpServerState::NeedsAuth
+                    } else {
+                        McpServerState::Failed
+                    };
+                    return Ok(failed_overview(state, format!("{e:#}")));
+                }
+            };
+            let prompts = list_all_prompts_bounded(&connection.client, &server.name)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(
+                        "⚠️ [mcp] Listing prompts of '{}' failed: {e:#}",
+                        server.name
+                    );
+                    Vec::new()
+                });
+            Ok(McpServerOverview {
+                state: McpServerState::Connected,
+                error: None,
+                tools: connection
+                    .mcp_tools
+                    .iter()
+                    .map(|t| chatshell_agent_core::mcp::McpToolInfo::from_tool(t).into())
+                    .collect(),
+                resources: connection
+                    .resources
+                    .iter()
+                    .map(|r| resource_info(r.into()))
+                    .collect(),
+                templates: connection
+                    .resource_templates
+                    .iter()
+                    .map(|t| template_info(t.into()))
+                    .collect(),
+                prompts: prompts.into_iter().map(prompt_info).collect(),
+            })
+        })
+        .await;
+        result.unwrap_or_else(|e| failed_overview(McpServerState::Failed, e.to_string()))
     }
 
     /// Check or open these servers' connections in the background, so the
@@ -149,26 +288,7 @@ impl McpManager {
             list_all_prompts_bounded(&connection.client, &server.name).await
         })
         .await
-        .map(|prompts| {
-            prompts
-                .into_iter()
-                .map(|p| McpPromptInfo {
-                    name: p.name,
-                    title: p.title,
-                    description: p.description,
-                    arguments: p
-                        .arguments
-                        .into_iter()
-                        .map(|a| McpPromptArgumentInfo {
-                            name: a.name,
-                            title: a.title,
-                            description: a.description,
-                            required: a.required,
-                        })
-                        .collect(),
-                })
-                .collect()
-        })
+        .map(|prompts| prompts.into_iter().map(prompt_info).collect())
     }
 
     /// One prompt rendered for the composer (the user reviews it before
@@ -207,22 +327,12 @@ impl McpManager {
                 resources: connection
                     .resources
                     .iter()
-                    .map(|r| McpResourceInfo {
-                        uri: r.uri.clone(),
-                        name: r.name.clone(),
-                        description: r.description.clone(),
-                        mime_type: r.mime_type.clone(),
-                    })
+                    .map(|r| resource_info(r.into()))
                     .collect(),
                 templates: connection
                     .resource_templates
                     .iter()
-                    .map(|t| McpResourceTemplateInfo {
-                        uri_template: t.uri_template.clone(),
-                        name: t.name.clone(),
-                        description: t.description.clone(),
-                        mime_type: t.mime_type.clone(),
-                    })
+                    .map(|t| template_info(t.into()))
                     .collect(),
             })
         })
@@ -264,6 +374,55 @@ impl McpManager {
             definitions_dir: self.definitions_dir.clone(),
             resource_spill: None,
         }
+    }
+}
+
+fn failed_overview(state: McpServerState, error: String) -> McpServerOverview {
+    McpServerOverview {
+        state,
+        error: Some(error),
+        tools: Vec::new(),
+        resources: Vec::new(),
+        templates: Vec::new(),
+        prompts: Vec::new(),
+    }
+}
+
+fn resource_info(info: chatshell_agent_core::mcp::McpResourceInfo) -> McpResourceInfo {
+    McpResourceInfo {
+        uri: info.uri,
+        name: info.name,
+        description: info.description,
+        mime_type: info.mime_type,
+    }
+}
+
+fn template_info(
+    info: chatshell_agent_core::mcp::McpResourceTemplateInfo,
+) -> McpResourceTemplateInfo {
+    McpResourceTemplateInfo {
+        uri_template: info.uri_template,
+        name: info.name,
+        description: info.description,
+        mime_type: info.mime_type,
+    }
+}
+
+fn prompt_info(p: chatshell_agent_core::mcp::McpPromptInfo) -> McpPromptInfo {
+    McpPromptInfo {
+        name: p.name,
+        title: p.title,
+        description: p.description,
+        arguments: p
+            .arguments
+            .into_iter()
+            .map(|a| McpPromptArgumentInfo {
+                name: a.name,
+                title: a.title,
+                description: a.description,
+                required: a.required,
+            })
+            .collect(),
     }
 }
 

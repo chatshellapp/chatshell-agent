@@ -46,7 +46,9 @@ pub use handler::{
     McpRootsProvider, chatshell_client_info, prepare_client_peer, roots_result, serve_client,
     start_subscriptions,
 };
-pub use icon::{MAX_ICON_BYTES, McpServerIcon, McpServerIconHook, choose_icon, resolve_icon};
+pub use icon::{
+    MAX_ICON_BYTES, McpServerIcon, McpServerIconHook, choose_icon, choose_icon_with, resolve_icon,
+};
 pub use listing::{
     ListTruncation, MAX_CURSOR_BYTES, MAX_LIST_ITEMS, MAX_LIST_PAGES, Paginated,
     list_all_resource_templates_bounded, list_all_resources_bounded, list_all_tools_bounded,

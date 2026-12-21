@@ -56,13 +56,20 @@ pub type McpServerIconHook = Arc<dyn Fn(McpServerIcon) + Send + Sync>;
 /// dark), SVG before raster, and among rasters the smallest one at least
 /// 32 px wide (else the largest). Unsafe schemes are skipped.
 pub fn choose_icon(icons: &[Icon]) -> Option<&Icon> {
+    choose_icon_with(icons, false)
+}
+
+/// [`choose_icon`], with rasters before SVG when `prefer_raster` (apps
+/// that must rasterize SVG themselves, and render it less faithfully than
+/// a browser).
+pub fn choose_icon_with(icons: &[Icon], prefer_raster: bool) -> Option<&Icon> {
     icons
         .iter()
         .filter(|icon| source_allowed(&icon.src))
-        .max_by_key(|icon| icon_rank(icon))
+        .max_by_key(|icon| icon_rank(icon, prefer_raster))
 }
 
-fn icon_rank(icon: &Icon) -> (u8, u8, i64) {
+fn icon_rank(icon: &Icon, prefer_raster: bool) -> (u8, u8, i64) {
     let theme = match icon.theme {
         None => 2,
         Some(IconTheme::Light) => 1,
@@ -85,7 +92,7 @@ fn icon_rank(icon: &Icon) -> (u8, u8, i64) {
         .unwrap_or(0);
     // At least 32 px: smaller is better; below that: larger is better.
     let size_score = if size >= 32 { i64::MAX - size } else { size };
-    (theme, u8::from(scalable), size_score)
+    (theme, u8::from(scalable != prefer_raster), size_score)
 }
 
 fn parse_width(size: &str) -> Option<i64> {
@@ -394,6 +401,24 @@ mod tests {
             icon("https://a/plain.svg", None, &[], None),
         ];
         assert_eq!(choose_icon(&icons).unwrap().src, "https://a/plain.svg");
+    }
+
+    #[test]
+    fn choose_icon_with_prefer_raster_takes_the_png() {
+        let icons = vec![
+            icon("https://a/i.svg", Some("image/svg+xml"), &["any"], None),
+            icon("https://a/i.png", Some("image/png"), &["512x512"], None),
+        ];
+        assert_eq!(choose_icon(&icons).unwrap().src, "https://a/i.svg");
+        assert_eq!(
+            choose_icon_with(&icons, true).unwrap().src,
+            "https://a/i.png"
+        );
+        // An SVG is still taken when it is all there is.
+        assert_eq!(
+            choose_icon_with(&icons[..1], true).unwrap().src,
+            "https://a/i.svg"
+        );
     }
 
     #[test]

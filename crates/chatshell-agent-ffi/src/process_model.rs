@@ -689,6 +689,13 @@ pub fn flatten_thought(text: String) -> Option<String> {
     pm::flatten_thought(&text)
 }
 
+/// The server a tool call talks to, as `McpServerIconInfo::server_key`
+/// names it; `None` for other tools or while the input lacks the server.
+#[uniffi::export]
+pub fn mcp_call_server_key(raw_name: String, input_json: Option<String>) -> Option<String> {
+    pm::mcp_call_server_key(&raw_name, input_json.as_deref())
+}
+
 /// The object column of a tool call.
 #[uniffi::export]
 pub fn tool_call_object(raw_name: String, input_json: Option<String>) -> Option<ToolObjectValue> {

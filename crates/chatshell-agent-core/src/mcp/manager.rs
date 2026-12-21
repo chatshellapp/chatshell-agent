@@ -18,7 +18,7 @@ use crate::mcp::{
 };
 
 use super::auth_error;
-use super::icon::{IconCache, McpServerIcon, McpServerIconHook, choose_icon, resolve_icon};
+use super::icon::{IconCache, McpServerIcon, McpServerIconHook, choose_icon_with, resolve_icon};
 use super::oauth::{self, RefreshError};
 use crate::store::models::{McpAuthType, McpConfig, McpTransportType, OAuthMetadata, Tool};
 
@@ -333,6 +333,9 @@ pub struct McpConnectionManager {
     icons: Arc<IconCache>,
     /// Called when a server's icon was resolved or changed.
     icon_hook: std::sync::RwLock<Option<McpServerIconHook>>,
+    /// Pick raster icons over SVG (apps without a browser-grade SVG
+    /// renderer).
+    prefer_raster_icons: std::sync::atomic::AtomicBool,
 }
 
 impl McpConnectionManager {
@@ -378,6 +381,12 @@ impl McpConnectionManager {
         self.icons.set_dir(dir);
     }
 
+    /// Pick a server's raster icon over its SVG one when it lists both.
+    pub fn set_prefer_raster_icons(&self, prefer: bool) {
+        self.prefer_raster_icons
+            .store(prefer, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Every server icon resolved so far (or loaded from the cache).
     pub fn server_icons(&self) -> Vec<McpServerIcon> {
         self.icons.all()
@@ -391,7 +400,10 @@ impl McpConnectionManager {
     /// Resolve, in the background, the icon a freshly connected server
     /// advertises; unchanged sources are not fetched again.
     fn refresh_server_icon(&self, server_id: &str, icons: &[rmcp::model::Icon]) {
-        let Some(icon) = choose_icon(icons).cloned() else {
+        let prefer_raster = self
+            .prefer_raster_icons
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let Some(icon) = choose_icon_with(icons, prefer_raster).cloned() else {
             return;
         };
         if self
