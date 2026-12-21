@@ -445,9 +445,87 @@ pub fn strip_reasoning(text: &str, streaming: bool) -> String {
     }
 }
 
+/// Request fields that reduce a translation model's reasoning, most
+/// reducing first, for the wire `provider_type` and `api_style` select.
+/// The same list the auto-review probe tries ([`thinking_candidates`]):
+/// which value a model accepts varies by model and endpoint (some reject
+/// `none` but take `minimal`), so a translation tries them in order,
+/// moves on when one is rejected ([`rejects_reasoning_control`]), and
+/// finally sends none. Empty for wires without a known control.
+///
+/// [`thinking_candidates`]: crate::judgment::host::thinking_candidates
+pub fn reasoning_controls(provider_type: &str, api_style: Option<&str>) -> Vec<serde_json::Value> {
+    crate::judgment::host::thinking_candidates(provider_type, api_style)
+}
+
+/// Whether a request that failed with `error` before any output was
+/// refused for its content (a request field the model does not accept),
+/// so the next reasoning control is worth trying. Transient failures,
+/// exhausted output budgets, and authentication or permission errors
+/// are not: another control would fail the same way.
+pub fn rejects_reasoning_control(error: &str) -> bool {
+    use crate::judgment::engine::JudgeError;
+    if !matches!(
+        crate::judgment::host::classify_provider_error(error),
+        JudgeError::Permanent(_)
+    ) {
+        return false;
+    }
+    let lower = error.to_ascii_lowercase();
+    let auth_codes = ["401", "403"];
+    if lower
+        .split(|c: char| !c.is_ascii_digit())
+        .any(|token| auth_codes.contains(&token))
+    {
+        return false;
+    }
+    let auth_markers = [
+        "unauthorized",
+        "forbidden",
+        "authentication",
+        "api key",
+        "api_key",
+        "permission denied",
+    ];
+    !auth_markers.iter().any(|marker| lower.contains(marker))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_controls_follow_the_wire() {
+        let chat = reasoning_controls("custom_openai", Some("chat_completions"));
+        assert_eq!(chat[0], serde_json::json!({ "reasoning_effort": "none" }));
+        let responses = reasoning_controls("custom_openai", Some("responses"));
+        assert_eq!(
+            responses[0],
+            serde_json::json!({ "reasoning": { "effort": "none" } })
+        );
+        assert!(!reasoning_controls("custom_anthropic", None).is_empty());
+        assert!(reasoning_controls("no_such_provider", None).is_empty());
+    }
+
+    #[test]
+    fn rejected_controls_are_bad_requests_only() {
+        // Seen from MiniMax-M3.1-Flash, which cannot turn thinking off.
+        assert!(rejects_reasoning_control(
+            "HTTP 400: invalid params, model requires adaptive thinking; \
+             reasoning effort none is not supported"
+        ));
+        assert!(rejects_reasoning_control(
+            "unknown parameter: reasoning_effort"
+        ));
+        assert!(!rejects_reasoning_control("HTTP 429: rate limit exceeded"));
+        assert!(!rejects_reasoning_control("HTTP 503 service unavailable"));
+        assert!(!rejects_reasoning_control("connection refused"));
+        assert!(!rejects_reasoning_control("HTTP 401: invalid x-api-key"));
+        assert!(!rejects_reasoning_control("403 Forbidden"));
+        assert!(!rejects_reasoning_control(
+            "no answer: finish_reason=length"
+        ));
+    }
 
     fn strings(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
