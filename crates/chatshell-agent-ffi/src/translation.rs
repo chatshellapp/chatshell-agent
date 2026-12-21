@@ -303,3 +303,27 @@ pub fn translation_continuation_title(source: String, target: String, input: Str
 pub fn translation_strip_reasoning(text: String, streaming: bool) -> String {
     tr::strip_reasoning(&text, streaming)
 }
+
+/// Request fields that reduce a translation model's reasoning on the
+/// provider's wire, most reducing first, each as a JSON object to send as
+/// the request's additional parameters. Try them in order, moving on when
+/// one is rejected ([`translation_rejects_reasoning_control`]); after the
+/// last, send none. Empty for wires without a known control.
+#[uniffi::export]
+pub fn translation_reasoning_controls(
+    provider_type: String,
+    api_style: Option<String>,
+) -> Vec<String> {
+    tr::reasoning_controls(&provider_type, api_style.as_deref())
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect()
+}
+
+/// Whether a translation that failed with `error` before any output was
+/// refused for a request field, so the next reasoning control is worth
+/// trying.
+#[uniffi::export]
+pub fn translation_rejects_reasoning_control(error: String) -> bool {
+    tr::rejects_reasoning_control(&error)
+}
