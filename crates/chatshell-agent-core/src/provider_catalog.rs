@@ -227,9 +227,10 @@ pub static PROVIDERS: &[ProviderRoute] = &[
         "https://api.together.xyz",
         Backend::OpenAi(&openai_wire::TOGETHER),
     ),
+    // xAI became SpaceX Super Intelligence; the id stays for stored rows.
     row(
         "xai",
-        "xAI",
+        "SpaceXSI (Grok)",
         "https://api.x.ai",
         Backend::OpenAi(&rig::providers::xai::DIALECT),
     ),
@@ -245,11 +246,6 @@ pub static PROVIDERS: &[ProviderRoute] = &[
         "Hyperbolic",
         "https://api.hyperbolic.xyz",
         Backend::OpenAi(&openai_wire::HYPERBOLIC),
-    ),
-    compatible(
-        "galadriel",
-        "Galadriel",
-        "https://api.galadriel.com/v1/verified",
     ),
     row(
         "minimax",
@@ -413,6 +409,16 @@ pub static PROVIDERS: &[ProviderRoute] = &[
             "tencent_cloud_ti",
             "Tencent Cloud TI",
             "https://api.lkeap.cloud.tencent.com/v1",
+        )
+    },
+    // Retired 2026-12-20: Galadriel turned into a game engine and its API
+    // host no longer completes a TLS handshake.
+    ProviderRoute {
+        builtin: false,
+        ..compatible(
+            "galadriel",
+            "Galadriel",
+            "https://api.galadriel.com/v1/verified",
         )
     },
     // Custom endpoints, created through the "custom" sentinel.

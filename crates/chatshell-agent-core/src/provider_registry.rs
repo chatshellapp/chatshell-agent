@@ -114,6 +114,22 @@ mod tests {
     }
 
     #[test]
+    fn retired_providers_resolve_but_are_not_offered() {
+        let providers = builtin_providers();
+        for id in ["galadriel", "hunyuan", "tencent_cloud_ti"] {
+            assert!(
+                !providers.iter().any(|p| p.id == id),
+                "{id} is still offered"
+            );
+            assert!(!is_builtin_provider_type(id), "{id}");
+            assert!(
+                crate::provider_catalog::resolve(id).is_some(),
+                "{id} no longer resolves"
+            );
+        }
+    }
+
+    #[test]
     fn local_and_signed_in_providers_dont_require_api_key() {
         for p in builtin_providers() {
             let keyless = matches!(
