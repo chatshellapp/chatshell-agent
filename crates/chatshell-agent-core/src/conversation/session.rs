@@ -200,7 +200,11 @@ impl Session {
     /// one terminal event after [`SessionEvent::Recorded`].
     ///
     /// `build` receives the turn's progress hook (attach it to the agent)
-    /// and returns the agent; a build error fails the turn.
+    /// and returns the agent; a build error fails the turn. With a
+    /// [`AgentTurn::reasoning`] target, a provider rejecting the reasoning
+    /// value before the turn produced anything moves the target to its
+    /// next value ([`crate::reasoning_level::note_rejection`]) and the turn
+    /// runs again on a freshly built agent.
     pub fn start_agent_turn(
         &self,
         turn: AgentTurn,
@@ -215,6 +219,7 @@ impl Session {
             cancellation,
             options,
             map_event,
+            reasoning,
         } = turn;
         if let Some(conversation_id) = &conversation_id {
             self.gate.begin(conversation_id);
@@ -226,22 +231,39 @@ impl Session {
             map_event,
             observer,
             move |turn| async move {
-                let (hook, _) = super::request::turn_tooling(Vec::new(), None, turn.events.clone());
-                let agent = build(hook).await?;
-                let events = turn.events.clone();
-                let mut sink = move |event: super::TurnEvent| {
-                    events(RequestEvent::Turn(event));
-                    true
-                };
-                super::run_turn(
-                    agent,
-                    prompt,
-                    history,
-                    &turn.cancellation,
-                    &options,
-                    &mut sink,
-                )
-                .await
+                loop {
+                    let (hook, _) =
+                        super::request::turn_tooling(Vec::new(), None, turn.events.clone());
+                    let agent = build(hook).await?;
+                    let events = turn.events.clone();
+                    let mut emitted = false;
+                    let mut sink = |event: super::TurnEvent| {
+                        emitted = true;
+                        events(RequestEvent::Turn(event));
+                        true
+                    };
+                    let result = super::run_turn(
+                        agent,
+                        prompt.clone(),
+                        history.clone(),
+                        &turn.cancellation,
+                        &options,
+                        &mut sink,
+                    )
+                    .await;
+                    // Retry only a turn that showed nothing yet: no text,
+                    // reasoning or tool call to repeat.
+                    match (&result, &reasoning) {
+                        (Err(error), Some(target))
+                            if !emitted
+                                && !turn.cancellation.is_cancelled()
+                                && crate::reasoning_level::note_rejection(
+                                    target,
+                                    &error.to_string(),
+                                ) => {}
+                        _ => return result,
+                    }
+                }
             },
         )
     }
@@ -366,11 +388,12 @@ impl Session {
 pub type EventMap = Arc<dyn Fn(RequestEvent) -> RequestEvent + Send + Sync>;
 
 /// Builds a host turn's agent around the turn's progress hook.
+/// Called again when the turn is retried (see
+/// [`Session::start_agent_turn`]).
 pub type AgentBuild = Box<
-    dyn FnOnce(
+    dyn Fn(
             super::progress::ToolProgressHook,
-        )
-            -> futures::future::BoxFuture<'static, Result<rig::agent::Agent, AgentError>>
+        ) -> futures::future::BoxFuture<'static, Result<rig::agent::Agent, AgentError>>
         + Send,
 >;
 
@@ -387,6 +410,9 @@ pub struct AgentTurn {
     pub cancellation: CancellationToken,
     pub options: super::TurnOptions,
     pub map_event: Option<EventMap>,
+    /// Where the conversation's reasoning level goes, when the agent sends
+    /// one: a rejection of its value retries the turn with the next value.
+    pub reasoning: Option<crate::reasoning_level::ReasoningTarget>,
 }
 
 /// What a spawned turn's body runs with.
@@ -471,6 +497,7 @@ mod tests {
                 cancellation: CancellationToken::new(),
                 options: super::super::TurnOptions::new(8, "host"),
                 map_event: Some(map),
+                reasoning: None,
             },
             Box::new(|hook| {
                 Box::pin(async move {
@@ -532,6 +559,7 @@ mod tests {
                 cancellation: CancellationToken::new(),
                 options: super::super::TurnOptions::new(8, "host"),
                 map_event: None,
+                reasoning: None,
             },
             Box::new(|_hook| Box::pin(async { Err(AgentError::InvalidProvider("no key".into())) })),
             Arc::new(move |event| {
@@ -544,6 +572,67 @@ mod tests {
             rx.await.unwrap(),
             SessionEvent::Failed(AgentError::InvalidProvider(_))
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rejected_reasoning_value_retries_the_turn_on_a_fresh_agent() {
+        use super::super::test_support::*;
+        use crate::reasoning_level::{ReasoningLevel, ReasoningTarget, current_step};
+        let session = Session::new(tokio::runtime::Handle::current());
+        let target = ReasoningTarget::new(
+            &ProviderConfig {
+                provider_type: "openai".into(),
+                api_key: None,
+                base_url: Some("https://session-retry.test/v1".into()),
+                api_style: None,
+            },
+            "retry-model",
+            ReasoningLevel::Off,
+        );
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = Mutex::new(Some(tx));
+        session.start_agent_turn(
+            AgentTurn {
+                prompt: rig::completion::Message::user("hi"),
+                history: Vec::new(),
+                recorder: None,
+                conversation_id: None,
+                cancellation: CancellationToken::new(),
+                options: super::super::TurnOptions::new(8, "host"),
+                map_event: None,
+                reasoning: Some(target.clone()),
+            },
+            Box::new({
+                let builds = builds.clone();
+                move |_hook| {
+                    let first = builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                    Box::pin(async move {
+                        let call = if first {
+                            vec![error_event(
+                                "400 Bad Request: Unsupported value: 'none' for reasoning_effort",
+                            )]
+                        } else {
+                            vec![text_event("done"), final_event()]
+                        };
+                        Ok(rig::agent::AgentBuilder::new(scripted_model(vec![call])).build())
+                    })
+                }
+            }),
+            Arc::new(move |event| {
+                if matches!(event, SessionEvent::Finished(_) | SessionEvent::Failed(_))
+                    && let Some(tx) = tx.lock().unwrap().take()
+                {
+                    let _ = tx.send(event);
+                }
+            }),
+        );
+        assert!(matches!(
+            rx.await.unwrap(),
+            SessionEvent::Finished(result) if result.content == "done"
+        ));
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(current_step(&target), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -34,6 +34,9 @@ pub struct ProviderModel {
     pub responses_api: bool,
     /// The shape reasoning controls take on this provider and API pick.
     pub reasoning_wire: Option<ReasoningWire>,
+    /// The provider, its key left out: where a reasoning level is sent
+    /// ([`reasoning_level::ReasoningTarget`]).
+    pub endpoint: ProviderConfig,
 }
 
 /// Build the completion model `model_id` of `provider`. Async because a
@@ -48,6 +51,10 @@ pub async fn completion_model(
     let key = api_key(provider, route)?;
     let base_url = base_url(provider, route)?;
     let reasoning_wire = reasoning_wire(&provider.provider_type, provider.api_style.as_deref());
+    let endpoint = ProviderConfig {
+        api_key: None,
+        ..provider.clone()
+    };
     let built = |model: DynModel<Completion>, move_tool_images: bool, responses_api: bool| {
         Ok(ProviderModel {
             model,
@@ -55,6 +62,7 @@ pub async fn completion_model(
             move_tool_images,
             responses_api,
             reasoning_wire,
+            endpoint: endpoint.clone(),
         })
     };
     match route.backend {
@@ -71,7 +79,7 @@ pub async fn completion_model(
                     Route::Responses
                 });
             }
-            openai_family(config, dialect, model_id, route)
+            openai_family(config, dialect, model_id, route, endpoint.clone())
         }
         Backend::Compatible => {
             let dialect = gateway_dialect(route);
@@ -134,7 +142,7 @@ pub async fn completion_model(
             if let Some(api_base) = &context.api_base {
                 config = config.with_base_url(api_base);
             }
-            openai_family(config, &chatgpt::DIALECT, model_id, route)
+            openai_family(config, &chatgpt::DIALECT, model_id, route, endpoint.clone())
         }
         Backend::Copilot => {
             let context = crate::provider_auth::auth_context(route.backend, route.name).await?;
@@ -147,7 +155,13 @@ pub async fn completion_model(
                     .api_base
                     .unwrap_or_else(|| copilot::wire::DIALECT.base_url.to_string()),
             );
-            openai_family(config, &copilot::wire::DIALECT, model_id, route)
+            openai_family(
+                config,
+                &copilot::wire::DIALECT,
+                model_id,
+                route,
+                endpoint.clone(),
+            )
         }
     }
 }
@@ -158,6 +172,7 @@ fn openai_family(
     dialect: &Dialect,
     model_id: &str,
     route: &'static ProviderRoute,
+    endpoint: ProviderConfig,
 ) -> Result<ProviderModel, AgentError> {
     let responses = config.completion_route() == Route::Responses;
     // A dialect that picks the route per model (Copilot, OpenCode) may send
@@ -177,6 +192,7 @@ fn openai_family(
         } else {
             ReasoningWire::ChatCompletions
         }),
+        endpoint,
     })
 }
 
@@ -331,11 +347,13 @@ impl ProviderModel {
         let Some(level) = parameters.reasoning_level else {
             return Ok(parameters.clone());
         };
+        let target = reasoning_level::ReasoningTarget::new(&self.endpoint, model_id, level);
         let additional = reasoning_level::apply(
             parse_additional(parameters)?,
             self.reasoning_wire,
             model_id,
             level,
+            reasoning_level::current_step(&target),
         );
         Ok(SamplingParameters {
             additional_params_json: additional.map(|value| value.to_string()),
