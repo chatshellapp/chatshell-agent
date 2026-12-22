@@ -1026,6 +1026,18 @@ impl From<StoredAssistant> for chatshell_agent_core::store::assistant_rows::Assi
     }
 }
 
+/// What a requested conversation title is made from (desktop's
+/// `generate_conversation_title_manually`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TitleSource {
+    /// The user message to title, chosen by core `conversation_title::source_message`.
+    pub user_message: String,
+    /// The `models` row the conversation runs on: its latest model or
+    /// assistant participant (an assistant's bound model), else the sender of
+    /// its latest reply. `None` when it has neither.
+    pub model_row_id: Option<String>,
+}
+
 /// A `conversation_participants` row, column for column.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct StoredParticipant {
@@ -2390,11 +2402,65 @@ impl ChatShellStore {
             .collect())
     }
 
+    /// What "Auto title" works from for `conversation_id`, or `None` when
+    /// it has no user message to title.
+    pub fn title_source(&self, conversation_id: String) -> Result<Option<TitleSource>, StoreError> {
+        let messages = self.messages(conversation_id.clone())?;
+        let Some(user_message) = chatshell_agent_core::conversation_title::source_message(
+            messages
+                .iter()
+                .filter(|m| m.sender_type == "user")
+                .map(|m| m.content.as_str()),
+        ) else {
+            return Ok(None);
+        };
+        let user_message = user_message.to_string();
+        let agent = |kind: &str, id: Option<String>| -> Result<Option<String>, StoreError> {
+            let Some(id) = id else { return Ok(None) };
+            match kind {
+                "model" => Ok(Some(id)),
+                "assistant" => Ok(self.assistant(id)?.map(|a| a.model_id)),
+                _ => Ok(None),
+            }
+        };
+        let mut model_row_id = None;
+        if let Some(p) = self.agent_participants(conversation_id)?.pop() {
+            model_row_id = agent(&p.participant_type, p.participant_id)?;
+        }
+        if model_row_id.is_none()
+            && let Some(m) = messages.iter().rev().find(|m| m.sender_type != "user")
+        {
+            model_row_id = agent(&m.sender_type, m.sender_id.clone())?;
+        }
+        Ok(Some(TitleSource {
+            user_message,
+            model_row_id,
+        }))
+    }
+
     pub fn rename_conversation(&self, id: String, title: String) -> Result<(), StoreError> {
         let db = self.db.clone();
         blocking(async move { db.update_conversation(&id, &title).await.map(|_| ()) })?;
         self.changed(Change::Conversations);
         Ok(())
+    }
+
+    /// Fork a conversation at `message_id`: a new conversation holding the
+    /// path from the root to that message (with its tool calls, steps,
+    /// attachments, participants and settings), the copied message as its
+    /// active leaf. Desktop's `fork_conversation`.
+    pub fn fork_conversation(
+        &self,
+        conversation_id: String,
+        message_id: String,
+    ) -> Result<StoredConversation, StoreError> {
+        let db = self.db.clone();
+        let forked =
+            blocking(async move { db.fork_conversation(&conversation_id, &message_id).await })?;
+        // The new conversation's rows; its copied participants are avatars.
+        self.changed(Change::Messages(forked.id.clone()));
+        self.changed(Change::Agents);
+        Ok(forked.into())
     }
 
     /// Move a conversation to the top of the list.
@@ -3095,6 +3161,115 @@ mod tests {
 
         store.delete_conversation(conversation.id.clone()).unwrap();
         assert!(store.conversations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_title_source_is_the_first_topical_message_and_the_conversation_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let conversation = store.create_conversation(None, "t".into()).unwrap();
+        assert_eq!(store.title_source(conversation.id.clone()).unwrap(), None);
+
+        store
+            .create_message(user_message(&conversation.id, "hi"))
+            .unwrap();
+        store
+            .create_message(NewMessage {
+                sender_type: "model".into(),
+                sender_id: Some("m1".into()),
+                ..user_message(&conversation.id, "Hello!")
+            })
+            .unwrap();
+        store
+            .create_message(user_message(&conversation.id, "Fix the parser"))
+            .unwrap();
+        // No participant: the sender of the latest reply.
+        assert_eq!(
+            store.title_source(conversation.id.clone()).unwrap(),
+            Some(TitleSource {
+                user_message: "Fix the parser".into(),
+                model_row_id: Some("m1".into()),
+            })
+        );
+
+        // The latest model participant wins.
+        store
+            .ensure_participant(
+                conversation.id.clone(),
+                "model".into(),
+                "m2".into(),
+                "M2".into(),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .title_source(conversation.id.clone())
+                .unwrap()
+                .and_then(|source| source.model_row_id),
+            Some("m2".into())
+        );
+    }
+
+    #[test]
+    fn a_fork_copies_the_path_to_the_message_and_leaves_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let seen = Arc::new(Seen::default());
+        let _list = store.observe_conversations(seen.clone());
+        let conversation = store.create_conversation(None, "t".into()).unwrap();
+        let first = store
+            .create_message(user_message(&conversation.id, "q"))
+            .unwrap();
+        let reply = store
+            .create_message(NewMessage {
+                sender_type: "assistant".into(),
+                ..user_message(&conversation.id, "a1")
+            })
+            .unwrap();
+        store
+            .create_message(NewMessage {
+                parent_id: Some(first.id.clone()),
+                sender_type: "assistant".into(),
+                ..user_message(&conversation.id, "a2")
+            })
+            .unwrap();
+
+        // Fork at the first variant, which is off the active path.
+        let forked = store
+            .fork_conversation(conversation.id.clone(), reply.id.clone())
+            .unwrap();
+        assert_ne!(forked.id, conversation.id);
+        assert_eq!(forked.title, "t");
+        let path = store.messages(forked.id.clone()).unwrap();
+        assert_eq!(
+            path.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            vec!["q", "a1"]
+        );
+        assert!(path.iter().all(|m| m.id != first.id && m.id != reply.id));
+        assert!(store.sibling_groups(forked.id.clone()).unwrap().is_empty());
+
+        let source = store.messages(conversation.id.clone()).unwrap();
+        assert_eq!(
+            source
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["q", "a2"]
+        );
+        wait_for("the list with the fork", || {
+            seen.conversations
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|list| list.iter().any(|c| c.id == forked.id))
+        });
+
+        let other = store.create_conversation(None, "o".into()).unwrap();
+        assert!(
+            store
+                .fork_conversation(other.id.clone(), reply.id.clone())
+                .is_err()
+        );
     }
 
     #[test]
