@@ -2397,6 +2397,24 @@ impl ChatShellStore {
         Ok(())
     }
 
+    /// Fork a conversation at `message_id`: a new conversation holding the
+    /// path from the root to that message (with its tool calls, steps,
+    /// attachments, participants and settings), the copied message as its
+    /// active leaf. Desktop's `fork_conversation`.
+    pub fn fork_conversation(
+        &self,
+        conversation_id: String,
+        message_id: String,
+    ) -> Result<StoredConversation, StoreError> {
+        let db = self.db.clone();
+        let forked =
+            blocking(async move { db.fork_conversation(&conversation_id, &message_id).await })?;
+        // The new conversation's rows; its copied participants are avatars.
+        self.changed(Change::Messages(forked.id.clone()));
+        self.changed(Change::Agents);
+        Ok(forked.into())
+    }
+
     /// Move a conversation to the top of the list.
     pub fn touch_conversation(&self, id: String) -> Result<(), StoreError> {
         let db = self.db.clone();
@@ -3095,6 +3113,68 @@ mod tests {
 
         store.delete_conversation(conversation.id.clone()).unwrap();
         assert!(store.conversations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_fork_copies_the_path_to_the_message_and_leaves_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let seen = Arc::new(Seen::default());
+        let _list = store.observe_conversations(seen.clone());
+        let conversation = store.create_conversation(None, "t".into()).unwrap();
+        let first = store
+            .create_message(user_message(&conversation.id, "q"))
+            .unwrap();
+        let reply = store
+            .create_message(NewMessage {
+                sender_type: "assistant".into(),
+                ..user_message(&conversation.id, "a1")
+            })
+            .unwrap();
+        store
+            .create_message(NewMessage {
+                parent_id: Some(first.id.clone()),
+                sender_type: "assistant".into(),
+                ..user_message(&conversation.id, "a2")
+            })
+            .unwrap();
+
+        // Fork at the first variant, which is off the active path.
+        let forked = store
+            .fork_conversation(conversation.id.clone(), reply.id.clone())
+            .unwrap();
+        assert_ne!(forked.id, conversation.id);
+        assert_eq!(forked.title, "t");
+        let path = store.messages(forked.id.clone()).unwrap();
+        assert_eq!(
+            path.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            vec!["q", "a1"]
+        );
+        assert!(path.iter().all(|m| m.id != first.id && m.id != reply.id));
+        assert!(store.sibling_groups(forked.id.clone()).unwrap().is_empty());
+
+        let source = store.messages(conversation.id.clone()).unwrap();
+        assert_eq!(
+            source
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["q", "a2"]
+        );
+        wait_for("the list with the fork", || {
+            seen.conversations
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|list| list.iter().any(|c| c.id == forked.id))
+        });
+
+        let other = store.create_conversation(None, "o".into()).unwrap();
+        assert!(
+            store
+                .fork_conversation(other.id.clone(), reply.id.clone())
+                .is_err()
+        );
     }
 
     #[test]
