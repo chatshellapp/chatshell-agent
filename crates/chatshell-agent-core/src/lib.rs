@@ -27,6 +27,7 @@ pub mod language_detect;
 pub mod link_attachments;
 pub mod markdown_math;
 pub mod mcp;
+pub mod mermaid_theme;
 pub mod model_capabilities;
 pub mod model_logo;
 pub mod mxc_launch;

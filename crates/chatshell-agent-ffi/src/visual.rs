@@ -87,6 +87,14 @@ impl From<core::svg_figure::SvgFigureError> for SvgFigureError {
     }
 }
 
+/// The `mermaid.initialize` configuration (JSON) for diagrams drawn over
+/// `background` (`#rrggbb`) in the colors of `palette`, labels in
+/// `font_family`: the desktop theme, shared by the mobile apps.
+#[uniffi::export]
+pub fn mermaid_config(palette: SvgPalette, background: String, font_family: String) -> String {
+    core::mermaid_theme::config(&palette.into(), &background, &font_family).to_string()
+}
+
 /// Repair (when streaming), theme, sanitize and size a ```svg fence body.
 #[uniffi::export]
 pub fn prepare_svg_figure(
