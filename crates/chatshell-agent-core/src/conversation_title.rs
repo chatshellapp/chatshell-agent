@@ -144,6 +144,25 @@ pub fn is_low_signal_input(message: &str) -> bool {
         .all(|word| LOW_SIGNAL_TOKENS.contains(word) || word.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// The user message a requested title ("Auto title") works from: the
+/// first one with a topic, else the first non-empty one. Desktop's manual
+/// title takes the first user message; skipping greetings gives the model
+/// something to title when the conversation opened with "hi".
+pub fn source_message<'a>(user_messages: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let mut first = None;
+    for message in user_messages {
+        let message = message.trim();
+        if message.is_empty() {
+            continue;
+        }
+        if !is_low_signal_input(message) {
+            return Some(message);
+        }
+        first.get_or_insert(message);
+    }
+    first
+}
+
 /// Maximum accepted title length in characters.
 const MAX_TITLE_CHARS: usize = 80;
 /// Maximum accepted title word count.
@@ -185,6 +204,17 @@ mod tests {
             "Generate a title for this conversation:\n\nHello world"
         );
         assert!(SYSTEM_PROMPT.starts_with("You are a title generator."));
+    }
+
+    #[test]
+    fn source_message_skips_greetings() {
+        assert_eq!(
+            source_message(["hi", "  ", "Fix the login bug", "Also the logout"]),
+            Some("Fix the login bug")
+        );
+        assert_eq!(source_message(["hello", "ok"]), Some("hello"));
+        assert_eq!(source_message([" ", ""]), None);
+        assert_eq!(source_message([]), None);
     }
 
     #[test]
