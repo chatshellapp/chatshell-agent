@@ -1,14 +1,62 @@
 //! First-launch data: the self user, the local Ollama provider (with any
-//! models it reports), the system prompt set and the default permission
-//! mode. Every seeded row carries a deterministic system id so devices that
-//! seed independently converge on the same rows when they sync.
+//! models it reports), any other local model server found running (LM
+//! Studio, llama.cpp) until onboarding completes, the system prompt set and
+//! the default permission mode. Every seeded row carries a deterministic
+//! system id so devices that seed independently converge on the same rows
+//! when they sync.
+
+use std::time::Duration;
 
 use anyhow::Result;
 
 use super::Database;
+use crate::provider_catalog::{self, ProviderRoute};
+use crate::provider_models::RemoteModel;
 use crate::store::models::{
-    CreateModelRequest, CreatePromptRequest, CreateProviderRequest, CreateUserRequest,
+    CreateModelRequest, CreatePromptRequest, CreateProviderRequest, CreateUserRequest, Provider,
 };
+
+/// Local model servers besides Ollama that the seed looks for while
+/// onboarding is open. Only servers on their own well-known port are probed:
+/// GPUStack (80) and OVMS (8000) share theirs with too many other services.
+const DETECTED_LOCAL_PROVIDERS: [&str; 2] = ["lmstudio", "llamacpp"];
+
+/// The setting the desktop onboarding dialog writes once it is done.
+const ONBOARDING_COMPLETE_KEY: &str = "onboarding_complete";
+
+/// Startup waits on the seed, so a local server that accepts the connection
+/// but never answers must not hold the app. A closed port fails at once.
+const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// At most this many of a local server's models are added for the user.
+const MAX_SEEDED_LOCAL_MODELS: usize = 10;
+
+/// The chat models a local server at its default address reports; empty
+/// when it is not running, times out or lists nothing.
+async fn probe_local_models(route: &'static ProviderRoute) -> Vec<RemoteModel> {
+    probe_local_models_at(route, route.default_base_url).await
+}
+
+/// [`probe_local_models`] against `base_url`.
+async fn probe_local_models_at(route: &ProviderRoute, base_url: &str) -> Vec<RemoteModel> {
+    let config = crate::ProviderConfig {
+        provider_type: route.id.to_string(),
+        api_key: None,
+        base_url: Some(base_url.to_string()),
+        api_style: None,
+    };
+    match tokio::time::timeout(LOCAL_PROBE_TIMEOUT, crate::list_models(&config)).await {
+        Ok(Ok(models)) => models,
+        Ok(Err(e)) => {
+            tracing::debug!("[db] No local {} detected: {}", route.name, e);
+            vec![]
+        }
+        Err(_) => {
+            tracing::warn!("⚠️  [db] Local {} did not answer in time", route.name);
+            vec![]
+        }
+    }
+}
 
 impl Database {
     /// Fresh installs start conversations in `auto` (resolved through the
@@ -76,6 +124,8 @@ impl Database {
             }
         };
 
+        self.seed_detected_local_providers().await?;
+
         // Check if default ollama provider already exists
         let providers = self.list_providers().await?;
         let has_ollama = providers.iter().any(|p| p.provider_type == "ollama");
@@ -89,32 +139,16 @@ impl Database {
                 })?
         } else {
             tracing::info!("🌱 [db] Seeding default Ollama provider...");
-            let mut provider = self
-                .create_provider(CreateProviderRequest {
-                    name: "Ollama".to_string(),
-                    provider_type: "ollama".to_string(),
-                    api_key: None,
-                    base_url: Some("http://localhost:11434".to_string()),
-                    api_style: None,
-                    description: Some("Local Ollama instance".to_string()),
-                    is_enabled: Some(true),
-                })
-                .await?;
-            // Deterministic id for the auto-seeded local Ollama provider:
-            // every machine that auto-seeds it produces the SAME row, so
-            // cross-device merges converge on one provider instead of
-            // duplicating "Ollama" per machine (system-seed rule; the row
-            // is brand new, nothing references the old id yet).
-            let deterministic_id = super::system_ids::system_uuid("chatshell.provider.ollama");
-            if provider.id != deterministic_id {
-                sqlx::query("UPDATE providers SET id = ?1 WHERE id = ?2")
-                    .bind(&deterministic_id)
-                    .bind(&provider.id)
-                    .execute(self.pool.as_ref())
-                    .await?;
-                provider.id = deterministic_id;
-            }
-            provider
+            self.create_system_provider(CreateProviderRequest {
+                name: "Ollama".to_string(),
+                provider_type: "ollama".to_string(),
+                api_key: None,
+                base_url: Some("http://localhost:11434".to_string()),
+                api_style: None,
+                description: Some("Local Ollama instance".to_string()),
+                is_enabled: Some(true),
+            })
+            .await?
         };
 
         // Check if models already exist for this provider
@@ -134,50 +168,7 @@ impl Database {
             return Ok(());
         }
 
-        tracing::info!("🌱 [db] Checking for local Ollama models...");
-
-        let base_url = ollama_provider
-            .base_url
-            .clone()
-            .unwrap_or_else(|| "http://localhost:11434".to_string());
-
-        let ollama = crate::ProviderConfig {
-            provider_type: "ollama".to_string(),
-            api_key: None,
-            base_url: Some(base_url),
-            api_style: None,
-        };
-        let ollama_models = match crate::list_models(&ollama).await {
-            Ok(models) if !models.is_empty() => {
-                tracing::info!("✅ [db] Found {} local Ollama models", models.len());
-                models
-            }
-            Ok(_) => {
-                tracing::warn!("⚠️  [db] No models found in local Ollama");
-                vec![]
-            }
-            Err(e) => {
-                tracing::warn!("⚠️  [db] Could not connect to local Ollama: {}", e);
-                vec![]
-            }
-        };
-
-        if !ollama_models.is_empty() {
-            tracing::info!("🌱 [db] Creating models from local Ollama...");
-
-            for ollama_model in ollama_models.iter().take(10) {
-                let model = self
-                    .create_model(CreateModelRequest {
-                        name: ollama_model.name.clone(),
-                        provider_id: ollama_provider.id.clone(),
-                        model_id: ollama_model.id.clone(),
-                        description: ollama_model.description.clone(),
-                        is_starred: Some(false),
-                    })
-                    .await?;
-                tracing::info!("✅ [db] Created model: {}", model.name);
-            }
-        } else {
+        if !self.import_ollama_models(&ollama_provider).await? {
             // Don't create placeholder models - onboarding flow will guide user to configure providers
             tracing::warn!(
                 "⚠️  [db] Ollama not available, no models seeded. User will configure via onboarding."
@@ -347,6 +338,163 @@ impl Database {
         tracing::info!("🎉 [db] Seeding complete!");
         Ok(())
     }
+
+    /// Create a seeded provider under its deterministic system id
+    /// (`chatshell.provider.<type>`): every machine that seeds it produces
+    /// the SAME row, so cross-device merges converge on one provider
+    /// instead of duplicating it per machine (system-seed rule; the row is
+    /// brand new, nothing references the old id yet).
+    async fn create_system_provider(&self, request: CreateProviderRequest) -> Result<Provider> {
+        let deterministic_id = super::system_ids::system_uuid(&format!(
+            "chatshell.provider.{}",
+            request.provider_type
+        ));
+        let mut provider = self.create_provider(request).await?;
+        if provider.id != deterministic_id {
+            sqlx::query("UPDATE providers SET id = ?1 WHERE id = ?2")
+                .bind(&deterministic_id)
+                .bind(&provider.id)
+                .execute(self.pool.as_ref())
+                .await?;
+            provider.id = deterministic_id;
+        }
+        Ok(provider)
+    }
+
+    /// Add the first [`MAX_SEEDED_LOCAL_MODELS`] models a local server
+    /// reported under `provider_id`.
+    async fn seed_local_models(&self, provider_id: &str, models: &[RemoteModel]) -> Result<()> {
+        for remote in models.iter().take(MAX_SEEDED_LOCAL_MODELS) {
+            let model = self
+                .create_model(CreateModelRequest {
+                    name: remote.name.clone(),
+                    provider_id: provider_id.to_string(),
+                    model_id: remote.id.clone(),
+                    description: remote.description.clone(),
+                    is_starred: Some(false),
+                })
+                .await?;
+            tracing::info!("✅ [db] Created model: {}", model.name);
+        }
+        Ok(())
+    }
+
+    /// Look for local model servers again, as the seed does at startup:
+    /// adds a running LM Studio or llama.cpp with its models (until
+    /// onboarding completes), and imports the models of the seeded Ollama
+    /// provider when it has none yet. For onboarding's "Check again", after
+    /// the user starts a server while the app is open.
+    pub async fn detect_local_model_servers(&self) -> Result<()> {
+        self.seed_detected_local_providers().await?;
+        let providers = self.list_providers().await?;
+        let Some(ollama) = providers.iter().find(|p| p.provider_type == "ollama") else {
+            return Ok(());
+        };
+        let has_models = self
+            .list_models()
+            .await?
+            .iter()
+            .any(|m| m.provider_id == ollama.id);
+        if !has_models {
+            self.import_ollama_models(ollama).await?;
+        }
+        Ok(())
+    }
+
+    /// Add the models a running Ollama at `provider`'s address reports.
+    /// Returns whether any were found.
+    async fn import_ollama_models(&self, provider: &Provider) -> Result<bool> {
+        tracing::info!("🌱 [db] Checking for local Ollama models...");
+        let Some(route) = provider_catalog::resolve("ollama") else {
+            return Ok(false);
+        };
+        let base_url = provider
+            .base_url
+            .as_deref()
+            .unwrap_or("http://localhost:11434");
+        let models = probe_local_models_at(route, base_url).await;
+        if models.is_empty() {
+            return Ok(false);
+        }
+        tracing::info!(
+            "🌱 [db] Creating {} model(s) from local Ollama...",
+            models.len()
+        );
+        self.seed_local_models(&provider.id, &models).await?;
+        Ok(true)
+    }
+
+    /// Until onboarding completes, add each of [`DETECTED_LOCAL_PROVIDERS`]
+    /// that is running with at least one model, together with its models,
+    /// so onboarding can offer them the way it offers Ollama. Unlike
+    /// Ollama, no row is created for a server that is not running, and one
+    /// the user already added or deleted is left alone.
+    async fn seed_detected_local_providers(&self) -> Result<()> {
+        self.seed_detected_local_providers_with(probe_local_models)
+            .await
+    }
+
+    /// [`Self::seed_detected_local_providers`] with the server probe given,
+    /// so tests stand in for running servers.
+    async fn seed_detected_local_providers_with<F, Fut>(&self, probe: F) -> Result<()>
+    where
+        F: Fn(&'static ProviderRoute) -> Fut,
+        Fut: std::future::Future<Output = Vec<RemoteModel>>,
+    {
+        if self.get_setting(ONBOARDING_COMPLETE_KEY).await?.as_deref() == Some("true") {
+            return Ok(());
+        }
+        let providers = self.list_providers().await?;
+        let mut candidates = Vec::new();
+        for route in DETECTED_LOCAL_PROVIDERS
+            .iter()
+            .filter_map(|id| provider_catalog::resolve(id))
+        {
+            if providers.iter().any(|p| p.provider_type == route.id) {
+                continue;
+            }
+            // A deleted seed keeps its tombstone under the system id: the
+            // user removed it, and re-creating it would collide.
+            let system_id =
+                super::system_ids::system_uuid(&format!("chatshell.provider.{}", route.id));
+            let tombstoned = sqlx::query("SELECT 1 FROM providers WHERE id = ?")
+                .bind(&system_id)
+                .fetch_optional(self.pool.as_ref())
+                .await?
+                .is_some();
+            if !tombstoned {
+                candidates.push(route);
+            }
+        }
+
+        let probes = candidates.into_iter().map(|route| {
+            let probe = probe(route);
+            async move { (route, probe.await) }
+        });
+        for (route, models) in futures::future::join_all(probes).await {
+            if models.is_empty() {
+                continue;
+            }
+            tracing::info!(
+                "🌱 [db] Found local {} with {} model(s), adding it",
+                route.name,
+                models.len()
+            );
+            let provider = self
+                .create_system_provider(CreateProviderRequest {
+                    name: route.name.to_string(),
+                    provider_type: route.id.to_string(),
+                    api_key: None,
+                    base_url: Some(route.default_base_url.to_string()),
+                    api_style: None,
+                    description: Some(format!("Local {} server", route.name)),
+                    is_enabled: Some(true),
+                })
+                .await?;
+            self.seed_local_models(&provider.id, &models).await?;
+        }
+        Ok(())
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -415,6 +563,108 @@ mod tests {
         assert_eq!(
             reopened.default_permission_mode().await,
             crate::store::models::PermissionMode::Ask
+        );
+    }
+
+    fn remote(id: &str) -> RemoteModel {
+        RemoteModel {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: None,
+            context_length: None,
+            prompt_price: None,
+            completion_price: None,
+        }
+    }
+
+    /// LM Studio answers with two models; llama.cpp is not running.
+    async fn lmstudio_only(route: &'static ProviderRoute) -> Vec<RemoteModel> {
+        match route.id {
+            "lmstudio" => vec![remote("qwen3-8b"), remote("gemma-3-4b")],
+            _ => vec![],
+        }
+    }
+
+    fn providers_of(providers: &[Provider], provider_type: &str) -> usize {
+        providers
+            .iter()
+            .filter(|p| p.provider_type == provider_type)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_running_local_server_is_added_with_its_models() {
+        let (db, _dir) = test_db().await;
+        db.seed_detected_local_providers_with(lmstudio_only)
+            .await
+            .unwrap();
+
+        let providers = db.list_providers().await.unwrap();
+        let lmstudio = providers
+            .iter()
+            .find(|p| p.provider_type == "lmstudio")
+            .unwrap();
+        assert_eq!(lmstudio.id, system_uuid("chatshell.provider.lmstudio"));
+        assert_eq!(lmstudio.name, "LM Studio");
+        assert_eq!(
+            lmstudio.base_url.as_deref(),
+            Some("http://127.0.0.1:1234/v1")
+        );
+        // A server that is not running gets no row.
+        assert_eq!(providers_of(&providers, "llamacpp"), 0);
+
+        let mut model_ids: Vec<_> = db
+            .list_models()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.provider_id == lmstudio.id)
+            .map(|m| m.model_id)
+            .collect();
+        model_ids.sort();
+        assert_eq!(model_ids, ["gemma-3-4b", "qwen3-8b"]);
+
+        // A later launch adds nothing twice.
+        db.seed_detected_local_providers_with(lmstudio_only)
+            .await
+            .unwrap();
+        assert_eq!(
+            providers_of(&db.list_providers().await.unwrap(), "lmstudio"),
+            1
+        );
+        assert_eq!(db.list_models().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn local_detection_stops_once_onboarding_is_complete() {
+        let (db, _dir) = test_db().await;
+        db.set_setting(ONBOARDING_COMPLETE_KEY, "true")
+            .await
+            .unwrap();
+        db.seed_detected_local_providers_with(lmstudio_only)
+            .await
+            .unwrap();
+        assert_eq!(
+            providers_of(&db.list_providers().await.unwrap(), "lmstudio"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deleted_local_provider_is_not_brought_back() {
+        let (db, _dir) = test_db().await;
+        db.seed_detected_local_providers_with(lmstudio_only)
+            .await
+            .unwrap();
+        db.delete_provider(&system_uuid("chatshell.provider.lmstudio"))
+            .await
+            .unwrap();
+        db.seed_detected_local_providers_with(lmstudio_only)
+            .await
+            .unwrap();
+        assert_eq!(
+            providers_of(&db.list_providers().await.unwrap(), "lmstudio"),
+            0
         );
     }
 
