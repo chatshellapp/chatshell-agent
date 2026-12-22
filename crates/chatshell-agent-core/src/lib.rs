@@ -82,7 +82,8 @@ pub mod web_search;
 pub mod web_search_chain;
 
 pub use agent::{
-    AgentExtras, build_agent, create_http_client, generation_options, http_transport, user_content,
+    AgentExtras, Attribution, build_agent, create_http_client, create_http_client_for,
+    generation_options, http_transport, http_transport_for, user_content,
 };
 pub use history::{HistoryRole, HistoryRow, ToolCallRow, pair_history};
 pub use mcp::{McpHttpConfig, McpToolInfo};

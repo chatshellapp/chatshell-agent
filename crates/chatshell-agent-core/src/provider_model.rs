@@ -14,7 +14,7 @@ use rig::providers::openai::OpenAIConfig;
 use rig::providers::openai::wire::{self as openai_wire, Auth, Dialect, Route};
 use rig::providers::{chatgpt, copilot};
 
-use crate::agent::http_transport;
+use crate::agent::{Attribution, http_transport_for};
 use crate::provider_catalog::{self, Backend, Credential, ProviderRoute};
 use crate::reasoning_level::{self, ReasoningWire, reasoning_wire};
 use crate::types::{AgentError, ProviderConfig, SamplingParameters};
@@ -88,7 +88,7 @@ pub async fn completion_model(
                 config = config.with_auth(Auth::OptionalBearer);
             }
             built(
-                Model::new(config.chat(model_id), http_transport()).into(),
+                Model::new(config.chat(model_id), transport(route)).into(),
                 true,
                 false,
             )
@@ -98,12 +98,12 @@ pub async fn completion_model(
                 .with_base_url(&base_url)
                 .completion(model_id)
                 .with_prompt_caching();
-            built(Model::new(wire, http_transport()).into(), false, false)
+            built(Model::new(wire, transport(route)).into(), false, false)
         }
         Backend::Gemini => {
             let client = GeminiConfig::new(key)
                 .with_base_url(base_url)
-                .connect(http_transport());
+                .connect(transport(route));
             built(client.completion(model_id).into(), false, false)
         }
         Backend::Ollama => {
@@ -112,12 +112,12 @@ pub async fn completion_model(
                 config = config.with_api_key(key);
             }
             let wire = rig::providers::ollama::Chat::new(config, model_id);
-            built(Model::new(wire, http_transport()).into(), true, false)
+            built(Model::new(wire, transport(route)).into(), true, false)
         }
         Backend::Cohere => {
             let config = CohereConfig::new(key).with_base_url(&base_url);
             built(
-                Model::new(config.native_completion(model_id), http_transport()).into(),
+                Model::new(config.native_completion(model_id), transport(route)).into(),
                 true,
                 false,
             )
@@ -127,7 +127,7 @@ pub async fn completion_model(
                 .with_base_url(base_url)
                 .with_api_version(openai_wire::AZURE_DEFAULT_API_VERSION);
             built(
-                Model::new(config.chat(model_id), http_transport()).into(),
+                Model::new(config.chat(model_id), transport(route)).into(),
                 true,
                 false,
             )
@@ -166,6 +166,12 @@ pub async fn completion_model(
     }
 }
 
+/// The transport a provider's requests go through, with its attribution
+/// headers.
+fn transport(route: &ProviderRoute) -> rig::http_client::DynHttpClient {
+    http_transport_for(Attribution::for_provider_type(route.id))
+}
+
 /// An OpenAI-dialect model on the configuration's completion route.
 fn openai_family(
     config: OpenAIConfig,
@@ -180,7 +186,7 @@ fn openai_family(
     let fixed_route = !dialect.quirks.routes_by_catalog && dialect.quirks.hooks.is_none();
     let move_tool_images =
         !(responses && fixed_route) && !dialect.quirks.supports_image_tool_results;
-    let client = config.connect(http_transport());
+    let client = config.connect(transport(route));
     Ok(ProviderModel {
         model: client.completion(model_id).into(),
         route,
