@@ -492,6 +492,48 @@ mod yahoo {
         assert_eq!(results[2].snippet, "Rust는 시스템 프로그래밍 언어입니다.");
     }
 
+    /// Current Yahoo layout (captured December 2026): the link wraps a
+    /// `div.p-abs` overlay (favicon, site name, breadcrumb) and the `h3`
+    /// title, so the link text alone glues the site name and breadcrumb onto
+    /// the title.
+    #[test]
+    fn test_parse_yahoo_title_excludes_site_overlay() {
+        let html = r#"<html><body><div id="web"><ol><li>
+<div class="dd algo algo-sr relsrch Sr"><div class="compTitle options-toggle"><a class="d-ib va-top mt-38 mb-4 mxw-100p" data-matarget="algo" href="https://rd.search.yahoo.com/_ylt=A2RQ;_ylu=Y29s/RV=2/RE=1799121928/RO=10/RU=https%3a%2f%2fen.wikipedia.org%2fwiki%2fRust_%28programming_language%29/RK=0/RS=RjpE-"><div  class="d-ib p-abs t-0 l-0 fz-13 lh-16 fc-dustygray wr-bw ls-n fw-m"><div class="thmb algo-favicon w-16 h-16"><img class="s-img" width="16" height="16" alt="" src="https://s.yimg.com/pv/static/search_favicon/images/40x40.png"/></div><span class="d-ib va-mid"><span class="fc-141414 d-b">Wikipedia</span>en.wikipedia.org › wiki › Rust_(programming_language)</span></div><h3 style="display:block" class="title fc-2015C2-imp pt-6 ivmt-6 mxw-100p"><span class="d-b fz-20 lh-24 tc ls-024 fw-500">Rust (programming language) - Wikipedia</span></h3></a></div><div class="compText aAbs"><p class="fc-dustygray fz-14 lh-22"> Rust is a<b> general-purpose programming language</b> that emphasizes performance. </p></div></div>
+</li></ol></div></body></html>"#;
+
+        let results = core_search::parse_yahoo_results(html, 10);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Rust (programming language) - Wikipedia");
+        assert_eq!(
+            results[0].url,
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+        assert_eq!(
+            results[0].snippet,
+            "Rust is a general-purpose programming language that emphasizes performance."
+        );
+    }
+
+    /// Older Yahoo layout: the link sits inside the `h3` and carries the
+    /// display-URL overlay as a leading `span.p-abs`.
+    #[test]
+    fn test_parse_yahoo_title_excludes_inline_url_overlay() {
+        let html = r#"<html><body><div id="web"><ol><li>
+<div class="dd algo algo-sr Sr"><div class="compTitle options-toggle">
+    <h3 class="title"><a class=" d-ib fz-20 lh-26 td-hu tc va-bot mxw-100p"
+        href="https://r.search.yahoo.com/_ylt=x/RU=https%3A%2F%2Fwww.rust-lang.org%2F/RK=2/RS=y-"><span class=" d-ib p-abs t-0 l-0 fz-14 lh-20 fc-obsidian wr-bw ls-n pb-4">www.rust-lang.org</span>
+        Rust Programming
+        Language</a></h3>
+</div><div class="compText"><p>A language empowering everyone.</p></div></div>
+</li></ol></div></body></html>"#;
+
+        let results = core_search::parse_yahoo_results(html, 10);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Rust Programming Language");
+        assert_eq!(results[0].url, "https://www.rust-lang.org/");
+    }
+
     #[test]
     fn test_parse_yahoo_skips_results_with_missing_fields() {
         let html = r#"<html><body><div id="web">

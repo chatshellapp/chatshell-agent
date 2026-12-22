@@ -45,6 +45,9 @@ pub fn parse_yahoo_results(html: &str, max: usize) -> Vec<SearchResult> {
 
     let title_selector = "h3 a, a.ac-algo, h3.title a, a[href]";
     let snippet_selector = "p, div.compText, span.fc-falcon";
+    let Ok(heading_sel) = Selector::parse("h3") else {
+        return Vec::new();
+    };
 
     for container_str in &container_selectors {
         let Ok(container_sel) = Selector::parse(container_str) else {
@@ -72,7 +75,7 @@ pub fn parse_yahoo_results(html: &str, max: usize) -> Vec<SearchResult> {
 
             let Some(title_el) = title_el else { continue };
 
-            let title = title_el.text().collect::<String>().trim().to_string();
+            let title = yahoo_link_title(title_el, &heading_sel);
             let href = title_el.value().attr("href").unwrap_or("").to_string();
             let resolved = resolve_yahoo_redirect_url(&href);
 
@@ -105,6 +108,23 @@ pub fn parse_yahoo_results(html: &str, max: usize) -> Vec<SearchResult> {
     }
 
     Vec::new()
+}
+
+/// Yahoo's class for the absolutely positioned overlay that shows the site
+/// name and breadcrumb (`rust-lang.org › book`) above a result title.
+const YAHOO_OVERLAY_CLASS: &str = "p-abs";
+
+/// The title text of a Yahoo result link. Current layouts wrap the whole
+/// header in the link (`a > div.p-abs` site overlay + `h3` title), so the
+/// `h3` holds the title; older layouts nest the link inside the `h3` and put
+/// the overlay `span.p-abs` inside the link. Either way the overlay text is
+/// not part of the title.
+fn yahoo_link_title(link: scraper::ElementRef, heading_sel: &Selector) -> String {
+    let text = match link.select(heading_sel).next() {
+        Some(heading) => text_excluding(heading, |el| has_class(el, YAHOO_OVERLAY_CLASS)),
+        None => text_excluding(link, |el| has_class(el, YAHOO_OVERLAY_CLASS)),
+    };
+    collapse_whitespace(&text)
 }
 
 /// Decode Yahoo's redirect wrapper:
@@ -152,7 +172,7 @@ pub fn parse_duckduckgo_results(html: &str, max: usize) -> Vec<SearchResult> {
             continue;
         };
 
-        let title = title_el.text().collect::<String>().trim().to_string();
+        let title = collapse_whitespace(&title_el.text().collect::<String>());
         let href = title_el.value().attr("href").unwrap_or_default();
         let url = resolve_duckduckgo_redirect_url(href);
 
@@ -226,6 +246,10 @@ pub fn resolve_duckduckgo_redirect_url(href: &str) -> String {
 /// next to captions); its text is not part of the source's summary.
 const BING_SLUG_ICON_CLASS: &str = "algoSlug_icon";
 
+/// Bing's inline "Read more" link (`a.b_algoReadMore`) appended to
+/// truncated captions; its text is not part of the source's summary.
+const BING_READ_MORE_CLASS: &str = "b_algoReadMore";
+
 /// Parse Bing HTML search results. Pure function - the caller fetches the
 /// HTML (system WebView or headless Chrome on desktop, WKWebView on iOS).
 ///
@@ -249,9 +273,6 @@ pub fn parse_bing_results(html: &str, max: usize) -> Vec<SearchResult> {
     let Ok(slug_sel) = Selector::parse(".b_algoSlug") else {
         return Vec::new();
     };
-    let Ok(icon_sel) = Selector::parse(&format!("span.{BING_SLUG_ICON_CLASS}")) else {
-        return Vec::new();
-    };
 
     let mut seen_urls = std::collections::HashSet::new();
     let mut results = Vec::new();
@@ -260,7 +281,7 @@ pub fn parse_bing_results(html: &str, max: usize) -> Vec<SearchResult> {
             continue;
         };
 
-        let title = title_el.text().collect::<String>().trim().to_string();
+        let title = collapse_whitespace(&title_el.text().collect::<String>());
         let href = title_el.value().attr("href").unwrap_or_default();
         let url = resolve_bing_redirect_url(href);
 
@@ -270,25 +291,20 @@ pub fn parse_bing_results(html: &str, max: usize) -> Vec<SearchResult> {
         }
 
         // Bing can split a caption across several paragraphs; slug-icon
-        // labels ("Web") are decorative and excluded from the summary text.
+        // labels ("Web") and the inline "Read more" link are decorative and
+        // excluded from the summary text.
         let mut snippet_parts: Vec<String> = container
             .select(&paragraph_sel)
-            .map(|p| {
-                if p.select(&icon_sel).next().is_none() {
-                    p.text().collect::<String>()
-                } else {
-                    bing_text_excluding_slug_icons(p)
-                }
-            })
-            .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .map(bing_caption_text)
+            .map(|text| collapse_whitespace(&text))
             .filter(|text| !text.is_empty())
             .collect();
         if snippet_parts.is_empty() {
             snippet_parts = container
                 .select(&slug_sel)
                 .next()
-                .map(|el| bing_text_excluding_slug_icons(el))
-                .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+                .map(bing_caption_text)
+                .map(|text| collapse_whitespace(&text))
                 .into_iter()
                 .collect();
         }
@@ -359,22 +375,35 @@ fn decode_base64url_utf8(input: &str) -> Option<String> {
         .and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
-/// Collect an element's text, skipping Bing slug-icon subtrees: drop
-/// `span.algoSlug_icon` subtrees before reading captions.
-fn bing_text_excluding_slug_icons(element: scraper::ElementRef) -> String {
-    fn collect(element: scraper::ElementRef, out: &mut String) {
+/// Collect a Bing caption's text without its decorative parts: slug-icon
+/// labels (`span.algoSlug_icon`) and the "Read more" link
+/// (`a.b_algoReadMore`).
+fn bing_caption_text(element: scraper::ElementRef) -> String {
+    text_excluding(element, |el| {
+        (el.name() == "span" && has_class(el, BING_SLUG_ICON_CLASS))
+            || (el.name() == "a" && has_class(el, BING_READ_MORE_CLASS))
+    })
+}
+
+/// Collect an element's text, skipping every descendant subtree for which
+/// `skip` returns true.
+fn text_excluding(
+    element: scraper::ElementRef,
+    skip: impl Fn(&scraper::node::Element) -> bool,
+) -> String {
+    fn collect(
+        element: scraper::ElementRef,
+        skip: &dyn Fn(&scraper::node::Element) -> bool,
+        out: &mut String,
+    ) {
         for child in element.children() {
             match child.value() {
                 scraper::Node::Text(text) => out.push_str(text),
                 scraper::Node::Element(el) => {
-                    let is_icon = el.name() == "span"
-                        && el.attr("class").is_some_and(|classes| {
-                            classes
-                                .split_whitespace()
-                                .any(|c| c == BING_SLUG_ICON_CLASS)
-                        });
-                    if !is_icon && let Some(child_el) = scraper::ElementRef::wrap(child) {
-                        collect(child_el, out);
+                    if !skip(el)
+                        && let Some(child_el) = scraper::ElementRef::wrap(child)
+                    {
+                        collect(child_el, skip, out);
                     }
                 }
                 _ => {}
@@ -383,8 +412,20 @@ fn bing_text_excluding_slug_icons(element: scraper::ElementRef) -> String {
     }
 
     let mut out = String::new();
-    collect(element, &mut out);
+    collect(element, &skip, &mut out);
     out
+}
+
+fn has_class(element: &scraper::node::Element, class: &str) -> bool {
+    element
+        .attr("class")
+        .is_some_and(|classes| classes.split_whitespace().any(|c| c == class))
+}
+
+/// Trim and collapse runs of whitespace (including newlines from indented
+/// markup) into single spaces.
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Manual percent decoding for URL strings.
@@ -520,6 +561,27 @@ mod tests {
         assert_eq!(results[1].title, "Direct Link");
         assert_eq!(results[1].url, "https://www.rust-lang.org/learn");
         assert_eq!(results[1].snippet, "Learn Rust with example projects.");
+    }
+
+    /// Truncated captions end with an inline `a.b_algoReadMore` link
+    /// (captured December 2026); its "Read more" text must not leak in.
+    #[test]
+    fn parse_bing_drops_read_more_link_from_snippet() {
+        let html = r#"
+        <ol id="b_results">
+            <li class="b_algo">
+                <h2><a href="https://rust-lang.org/">Rust Programming Language</a></h2>
+                <div class="b_caption"><p class="b_lineclamp2" data-rslinkclamp-iid="">Rust is blazingly fast and memory-efficient …<a class="b_algoReadMore" target="_blank" href="https://rust-lang.org/">Read more</a></p></div>
+            </li>
+        </ol>
+        "#;
+        let results = parse_bing_results(html, 5);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Rust Programming Language");
+        assert_eq!(
+            results[0].snippet,
+            "Rust is blazingly fast and memory-efficient …"
+        );
     }
 
     #[test]
