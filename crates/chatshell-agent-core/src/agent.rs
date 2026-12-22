@@ -73,23 +73,65 @@ pub(crate) async fn create_agent(
     Ok(ProviderAgent { agent })
 }
 
-/// Create the shared HTTP client for provider requests.
+/// The URL OpenRouter files ChatShell's usage under. Changing it starts a
+/// new, empty listing on openrouter.ai/apps.
+const APP_URL: &str = "https://chatshell.app";
+/// The app name shown on OpenRouter and other gateways.
+const APP_TITLE: &str = "ChatShell";
+/// OpenRouter app categories, comma-separated.
+const OPENROUTER_CATEGORIES: &str = "personal-agent,general-chat";
+
+/// Which app attribution headers a provider's requests carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attribution {
+    /// OpenRouter: `HTTP-Referer`, `X-OpenRouter-Title` and
+    /// `X-OpenRouter-Categories`.
+    OpenRouter,
+    /// Every other provider: `HTTP-Referer` and `X-Title`.
+    Default,
+}
+
+impl Attribution {
+    /// The attribution for a `providers.provider_type`.
+    pub fn for_provider_type(provider_type: &str) -> Self {
+        if provider_type == "openrouter" {
+            Self::OpenRouter
+        } else {
+            Self::Default
+        }
+    }
+
+    /// The attribution headers, as name and value.
+    pub fn headers(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::OpenRouter => &[
+                ("HTTP-Referer", APP_URL),
+                ("X-OpenRouter-Title", APP_TITLE),
+                ("X-OpenRouter-Categories", OPENROUTER_CATEGORIES),
+            ],
+            Self::Default => &[("HTTP-Referer", APP_URL), ("X-Title", APP_TITLE)],
+        }
+    }
+}
+
+/// Create the shared HTTP client for provider requests, with the default
+/// attribution headers. See [`create_http_client_for`].
+pub fn create_http_client() -> reqwest::Client {
+    create_http_client_for(Attribution::Default)
+}
+
+/// Create an HTTP client for provider requests.
 ///
-/// Carries app attribution headers (OpenRouter attribution) and an explicit
+/// Carries the app attribution headers of `attribution` and an explicit
 /// `Content-Type` - rig's streaming path does not set one on its own, and
 /// without it providers like Anthropic reject the request with "unsupported
 /// content type". Re-exported for desktop so both clients send identical
 /// header sets.
-pub fn create_http_client() -> reqwest::Client {
+pub fn create_http_client_for(attribution: Attribution) -> reqwest::Client {
     let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        "HTTP-Referer",
-        reqwest::header::HeaderValue::from_static("https://chatshell.app"),
-    );
-    headers.insert(
-        "X-Title",
-        reqwest::header::HeaderValue::from_static("ChatShell"),
-    );
+    for &(name, value) in attribution.headers() {
+        headers.insert(name, reqwest::header::HeaderValue::from_static(value));
+    }
     headers.insert(
         reqwest::header::CONTENT_TYPE,
         reqwest::header::HeaderValue::from_static("application/json"),
@@ -101,10 +143,15 @@ pub fn create_http_client() -> reqwest::Client {
         .unwrap_or_default()
 }
 
-/// The transport every provider model sends through: the shared HTTP
-/// client below.
+/// The transport provider requests send through, with the default
+/// attribution headers.
 pub fn http_transport() -> DynHttpClient {
-    DynHttpClient::new(ReqwestClient::from(create_http_client()))
+    http_transport_for(Attribution::Default)
+}
+
+/// The transport a provider's model sends through, carrying `attribution`.
+pub fn http_transport_for(attribution: Attribution) -> DynHttpClient {
+    DynHttpClient::new(ReqwestClient::from(create_http_client_for(attribution)))
 }
 
 /// The typed generation options for a request whose raw provider
@@ -301,6 +348,62 @@ mod tests {
     use super::*;
     use crate::types::ProviderConfig;
     use rig::message::AssistantContent;
+
+    /// The header lines of one request `client` sends, lowercased.
+    async fn sent_headers(client: reqwest::Client) -> Vec<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/models", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while !received.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buffer[..read]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&received).to_lowercase()
+        });
+        client.get(url).send().await.unwrap();
+        let request = server.await.unwrap();
+        request.lines().skip(1).map(str::to_owned).collect()
+    }
+
+    #[tokio::test]
+    async fn openrouter_requests_carry_openrouter_attribution() {
+        let attribution = Attribution::for_provider_type("openrouter");
+        assert_eq!(attribution, Attribution::OpenRouter);
+        let headers = sent_headers(create_http_client_for(attribution)).await;
+        assert!(headers.contains(&"http-referer: https://chatshell.app".to_owned()));
+        assert!(headers.contains(&"x-openrouter-title: chatshell".to_owned()));
+        assert!(
+            headers.contains(&"x-openrouter-categories: personal-agent,general-chat".to_owned())
+        );
+        assert!(headers.contains(&"content-type: application/json".to_owned()));
+        assert!(!headers.iter().any(|line| line.starts_with("x-title:")));
+    }
+
+    #[tokio::test]
+    async fn other_providers_keep_referer_and_title() {
+        for provider_type in ["openai", "anthropic", "ollama", "custom_openai"] {
+            assert_eq!(
+                Attribution::for_provider_type(provider_type),
+                Attribution::Default
+            );
+        }
+        let headers = sent_headers(create_http_client()).await;
+        assert!(headers.contains(&"http-referer: https://chatshell.app".to_owned()));
+        assert!(headers.contains(&"x-title: chatshell".to_owned()));
+        assert!(headers.contains(&"content-type: application/json".to_owned()));
+        assert!(!headers.iter().any(|line| line.starts_with("x-openrouter-")));
+    }
 
     /// One message as the replayed prompt.
     fn convert(message: &ChatMessage) -> Message {

@@ -179,7 +179,8 @@ async fn openrouter_models(
     let failed = |error: String| {
         AgentError::Provider(format!("Failed to fetch {} models: {error}", route.name))
     };
-    let response = crate::agent::create_http_client()
+    let attribution = crate::agent::Attribution::for_provider_type(route.id);
+    let response = crate::agent::create_http_client_for(attribution)
         .get(format!("{base_url}/models"))
         .bearer_auth(key)
         .send()
