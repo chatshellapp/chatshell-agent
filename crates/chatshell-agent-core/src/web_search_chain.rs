@@ -182,28 +182,59 @@ enum HttpPage {
 }
 
 async fn http_results_page(url: &str, timeout: Duration) -> HttpPage {
-    let response = match crate::web_fetch::http_client()
-        .get(url)
-        .header("User-Agent", SERP_USER_AGENT)
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .timeout(timeout)
-        .send()
-        .await
+    let started = std::time::Instant::now();
+    let send = |budget: Duration| {
+        crate::web_fetch::http_client()
+            .get(url)
+            .header("User-Agent", SERP_USER_AGENT)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .timeout(budget)
+            .send()
+    };
+    let mut attempt = send(timeout).await;
+    // A pooled connection the engine already closed fails the request
+    // before any response (Yahoo drops idle HTTP/2 connections: "broken
+    // pipe"); one retry on a fresh connection is far cheaper than a browser.
+    if let Err(error) = &attempt
+        && error.is_request()
+        && !error.is_timeout()
     {
+        tracing::info!("web search: HTTP request failed ({error}), retrying once: {url}");
+        attempt = match timeout.checked_sub(started.elapsed()) {
+            Some(remaining) if !remaining.is_zero() => send(remaining).await,
+            _ => attempt,
+        };
+    }
+    let response = match attempt {
         Ok(response) => response,
         Err(error) if error.is_timeout() => {
             tracing::info!("web search: no response within {timeout:?}: {url}");
             return HttpPage::Unreachable;
         }
-        Err(_) => return HttpPage::Unusable,
+        Err(error) => {
+            tracing::info!("web search: HTTP request failed ({error}): {url}");
+            return HttpPage::Unusable;
+        }
     };
-    if !response.status().is_success() {
+    let status = response.status();
+    if !status.is_success() {
+        tracing::info!("web search: HTTP {status}, trying the browser tiers: {url}");
         return HttpPage::Unusable;
     }
     match response.text().await {
         // Challenge interstitials and empty shells are tiny.
         Ok(body) if body.len() >= 500 => HttpPage::Fetched(body),
-        _ => HttpPage::Unusable,
+        Ok(body) => {
+            tracing::info!(
+                "web search: {}-byte HTTP body (challenge shell?), trying the browser tiers: {url}",
+                body.len()
+            );
+            HttpPage::Unusable
+        }
+        Err(error) => {
+            tracing::info!("web search: HTTP body failed ({error}): {url}");
+            HttpPage::Unusable
+        }
     }
 }
 
