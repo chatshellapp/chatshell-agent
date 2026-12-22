@@ -1,4 +1,4 @@
-//! Visual output: SVG figures, visual-output prompt, OpenUI blocks.
+//! Visual output: SVG figures, visual-output prompt, OpenUI blocks, math.
 
 use chatshell_agent_core as core;
 
@@ -255,4 +255,23 @@ impl From<core::openui::OpenUiBlock> for OpenUiBlock {
 #[uniffi::export]
 pub fn parse_openui_block(source: String) -> Option<OpenUiBlock> {
     core::openui::parse_openui_block(&source).map(Into::into)
+}
+
+// ---------------------------------------------------------------------------
+// Math (core `markdown_math`)
+// ---------------------------------------------------------------------------
+
+/// A reply's Markdown with its LaTeX math in forms the app's renderer can
+/// hook: `$$` blocks become ```chatshell-math fences and inline `$…$` becomes
+/// an image with a `chatshell-math:` URL. Prices and code stay as written.
+#[uniffi::export]
+pub fn rewrite_markdown_math(markdown: String) -> String {
+    core::markdown_math::rewrite_math(&markdown)
+}
+
+/// The LaTeX a `chatshell-math:` image URL stands for; `None` for any other
+/// URL.
+#[uniffi::export]
+pub fn markdown_math_from_url(url: String) -> Option<String> {
+    core::markdown_math::math_from_url(&url)
 }
