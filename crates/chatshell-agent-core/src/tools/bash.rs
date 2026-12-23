@@ -410,10 +410,11 @@ pub struct BashTool<S: ShellSpawner = TokioSpawner> {
     project_root: Option<PathBuf>,
     #[serde(skip, default = "default_fs")]
     fs: std::sync::Arc<dyn Fs>,
-    /// `Some`: bash gets only the allowlist plus these app variables.
-    /// `None`: bash inherits the host environment.
+    /// `Some`: the session environment follows this policy over
+    /// [`crate::login_env::source_env`]. `None`: the host environment is
+    /// inherited unchanged (tests, embedders without a policy).
     #[serde(skip)]
-    env_passthrough: Option<Vec<String>>,
+    env_policy: Option<shell_env::EnvPolicy>,
     /// OS sandbox for the session; `None` runs unconfined.
     #[serde(skip)]
     sandbox: Option<BashSandbox>,
@@ -449,7 +450,7 @@ impl<S: ShellSpawner + Default> BashTool<S> {
             abort_notify: None,
             project_root: None,
             fs: std::sync::Arc::new(StdFs),
-            env_passthrough: None,
+            env_policy: None,
             sandbox: None,
             spill: SpillTarget::temp(),
             shell: ShellProfile::Bash,
@@ -477,10 +478,47 @@ impl<S: ShellSpawner + Default> BashTool<S> {
         self
     }
 
-    /// Minimize the session environment: the allowlist plus `passthrough`.
-    pub fn with_env_passthrough(mut self, passthrough: Vec<String>) -> Self {
-        self.env_passthrough = Some(passthrough);
+    /// Minimize the session environment: the allowlist plus `passthrough`
+    /// ([`shell_env::EnvMode::Strict`]).
+    pub fn with_env_passthrough(self, passthrough: Vec<String>) -> Self {
+        self.with_env_policy(shell_env::EnvPolicy::strict(passthrough))
+    }
+
+    /// Build the session environment with `policy`.
+    pub fn with_env_policy(mut self, policy: shell_env::EnvPolicy) -> Self {
+        self.env_policy = Some(policy);
         self
+    }
+
+    /// Passthrough names for the withheld-variable hint (Strict mode only:
+    /// the inherited environment withholds nothing a hint could fix).
+    fn strict_passthrough(&self) -> Option<&Vec<String>> {
+        self.env_policy
+            .as_ref()
+            .filter(|policy| policy.mode == shell_env::EnvMode::Strict)
+            .map(|policy| &policy.passthrough)
+    }
+
+    /// Secret values to mask in this tool's output: secret variables of the
+    /// environment commands receive, plus values from the project's dotenv
+    /// files and `~/.npmrc` (INV-CX-4).
+    fn mask_set(&self) -> crate::secret_mask::MaskSet {
+        let source = crate::login_env::source_env();
+        let env = match &self.env_policy {
+            Some(policy) => policy.build(&source),
+            None => source,
+        };
+        let mut set = crate::secret_mask::MaskSet::from_env(&env);
+        let root = self
+            .project_root
+            .clone()
+            .or_else(|| self.default_cwd.as_ref().map(PathBuf::from));
+        let home = dirs::home_dir();
+        set.extend(&crate::secret_mask::config_file_values(
+            root.as_deref(),
+            home.as_deref(),
+        ));
+        set
     }
 
     /// Stream output past the inline cap to `target` (default: the temp
@@ -955,7 +993,7 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
         // --- withheld-variable hint (env minimization) ---
         if !cmd.timed_out
             && cmd.exit_code != 0
-            && let Some(passthrough) = &self.env_passthrough
+            && let Some(passthrough) = self.strict_passthrough()
             && let Some(hint) =
                 shell_env::missing_variable_hint(&cmd.captured.scan_text, passthrough, |name| {
                     std::env::var(name).ok()
@@ -1004,10 +1042,8 @@ impl<S: ShellSpawner + Default> BashTool<S> {
         let cwd = self.resolve_cwd();
         let mut spec = SpawnSpec::new(program, &cwd);
         spec.args = args;
-        if let Some(passthrough) = &self.env_passthrough {
-            spec.env = Some(shell_env::minimized_env(passthrough, |name| {
-                std::env::var(name).ok()
-            }));
+        if let Some(policy) = &self.env_policy {
+            spec.env = Some(policy.build(&crate::login_env::source_env()));
         }
         let Some(sandbox) = sandbox else {
             return Ok(Launch {
@@ -1223,7 +1259,7 @@ impl<S: ShellSpawner + Default> BashTool<S> {
         // --- withheld-variable hint (env minimization) ---
         if !run.timed_out
             && run.exit_code != 0
-            && let Some(passthrough) = &self.env_passthrough
+            && let Some(passthrough) = self.strict_passthrough()
             && let Some(hint) =
                 shell_env::missing_variable_hint(&run.captured.scan_text, passthrough, |name| {
                     std::env::var(name).ok()
@@ -1336,7 +1372,12 @@ impl<S: ShellSpawner + Default> BashTool<S> {
             files.push(spill.path.clone());
         }
         let file_notice = spill_notice(&cmd.captured);
-        let text = cmd.captured.inline.as_str();
+        let mask = self.mask_set();
+        if let Some(spill) = &cmd.captured.spill {
+            mask_file(&spill.path, &mask);
+        }
+        let masked = mask.apply(cmd.captured.inline.as_str());
+        let text: &str = &masked;
         let notes_prefix: String = notes.iter().map(|note| format!("{note}\n")).collect();
         let warn_prefix = format!("{warn_prefix}{notes_prefix}");
 
@@ -1371,6 +1412,17 @@ impl<S: ShellSpawner + Default> BashTool<S> {
                 cmd.exit_code
             )
         }
+    }
+}
+
+/// Mask secret values in a spill file in place, so a later read of it
+/// meets the same masking as the inline output.
+fn mask_file(path: &std::path::Path, mask: &crate::secret_mask::MaskSet) {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return;
+    };
+    if let std::borrow::Cow::Owned(masked) = mask.apply(&content) {
+        let _ = std::fs::write(path, masked);
     }
 }
 
