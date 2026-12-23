@@ -115,14 +115,17 @@ pub trait ShellSpawner: Send + Sync + Clone + 'static {
 }
 
 /// The current directory of process `pid`, read from the OS, when the
-/// process is a `bash` (unconfined bash, or Seatbelt's `sandbox-exec`,
-/// which execs bash in place). `None` for any other executable — a
+/// process is a `bash` or `zsh` (unconfined, or under Seatbelt's
+/// `sandbox-exec`, which execs the shell in place). `None` for any other executable — a
 /// launcher that forks the shell (bubblewrap) has a directory of its own
 /// — and on platforms without a reader.
 pub fn shell_cwd(pid: u32) -> Option<PathBuf> {
     let (exe, cwd) = process_exe_and_cwd(pid)?;
     let name = exe.file_name()?.to_str()?;
-    (name == "bash" || name.starts_with("bash-")).then_some(cwd)
+    ["bash", "zsh"]
+        .iter()
+        .any(|shell| name == *shell || name.strip_prefix(shell).is_some_and(|v| v.starts_with('-')))
+        .then_some(cwd)
 }
 
 #[cfg(target_os = "linux")]

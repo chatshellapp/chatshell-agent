@@ -859,8 +859,14 @@ mod os_sandbox_integration {
         let network = Arc::new(AtomicBool::new(false));
         let deltas = ExecutionDeltas::default();
         let drifted = Arc::new(AtomicBool::new(false));
+        // `CHATSHELL_TEST_SHELL=zsh` runs the whole suite in zsh (CX-25).
+        let shell = match std::env::var("CHATSHELL_TEST_SHELL").as_deref() {
+            Ok("zsh") => crate::shell_resolver::ShellProfile::Zsh,
+            _ => crate::shell_resolver::ShellProfile::Bash,
+        };
         let tool = BashTool::with_working_directory(root.display().to_string())
             .with_env_passthrough(Vec::new())
+            .with_shell(shell)
             .with_sandbox(BashSandbox {
                 backend: Some(backend),
                 scratch_dir: base.join("scratch"),
@@ -880,6 +886,34 @@ mod os_sandbox_integration {
             network,
             deltas,
         })
+    }
+
+    /// zsh runs jailed like bash: confined writes, kept state, blocked
+    /// network (the suite runs fully in zsh with `CHATSHELL_TEST_SHELL=zsh`).
+    #[tokio::test]
+    async fn zsh_sessions_run_in_the_jail() {
+        if !std::path::Path::new("/bin/zsh").exists()
+            && !std::path::Path::new("/usr/bin/zsh").exists()
+        {
+            eprintln!("skipping: zsh not installed");
+            return;
+        }
+        let Some(mut f) = fixture(EscalationDecision::Deny).await else {
+            return;
+        };
+        f.tool = std::mem::take(&mut f.tool).with_shell(crate::shell_resolver::ShellProfile::Zsh);
+        let out = run(&f.tool, "echo \"zsh:$ZSH_VERSION\"").await;
+        assert!(out.contains("zsh:5"), "{out}");
+        run(&f.tool, "cd /tmp && export KEEP=1").await;
+        let out = run(&f.tool, "echo \"$PWD $KEEP\"").await;
+        assert!(
+            out.contains("/tmp 1") || out.contains("/private/tmp 1"),
+            "{out}"
+        );
+        let out = run(&f.tool, &format!("echo x > {}", f.outside.display())).await;
+        assert!(!f.outside.exists(), "{out}");
+        let out = run(&f.tool, "exit_code() { return 7; }; exit_code").await;
+        assert!(out.contains('7'), "{out}");
     }
 
     async fn run(tool: &BashTool, command: &str) -> String {

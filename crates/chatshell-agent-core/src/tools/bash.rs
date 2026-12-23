@@ -776,12 +776,23 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
                 powershell_description(&self.shell.display_name(), *edition, jailed, &cwd_note);
             return self.with_sandbox_guidance(base);
         }
+        let shell = match &self.shell {
+            ShellProfile::Zsh => "zsh",
+            _ => "bash",
+        };
+        let zsh_note = if matches!(self.shell, ShellProfile::Zsh) {
+            " Commands run in zsh (started with -f, so no startup files), not bash: \
+             write zsh syntax, and prefer plain POSIX constructs; zsh glob qualifiers, \
+             =command expansion, parameter flags and setopt always need approval."
+        } else {
+            ""
+        };
         self.with_sandbox_guidance(format!(
-            "Execute a bash command in a persistent session. \
+            "Execute a {shell} command in a persistent session. \
                  Environment variables and working directory persist between calls. \
                  Use `cd` to change directories. \
                  Returns combined stdout and stderr. \
-                 Always prefer non-interactive commands (avoid commands that require user input).{cwd_note}"
+                 Always prefer non-interactive commands (avoid commands that require user input).{zsh_note}{cwd_note}"
         ))
     }
 
@@ -791,10 +802,12 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": if self.shell.dialect().is_powershell() {
-                        "The PowerShell command to execute"
-                    } else {
-                        "The bash command to execute"
+                    "description": match self.shell.dialect() {
+                        crate::shell_dialect::ShellDialect::PowerShell(_) => {
+                            "The PowerShell command to execute"
+                        }
+                        crate::shell_dialect::ShellDialect::Zsh => "The zsh command to execute",
+                        crate::shell_dialect::ShellDialect::Bash => "The bash command to execute",
                     }
                 },
                 "timeout": {
@@ -1153,7 +1166,14 @@ impl<S: ShellSpawner + Default> BashTool<S> {
         sandbox: Option<&BashSandbox>,
         delta: Option<&ExecutionDelta>,
     ) -> Result<Launch, BashError> {
-        self.launch_spec_for("bash", Vec::new(), sandbox, delta)
+        // zsh starts with `-f`: no startup files (the captured environment
+        // already holds what they export), so rc output and options never
+        // reach the session.
+        let (program, args) = match self.shell {
+            ShellProfile::Zsh => ("zsh", vec!["-f".to_string()]),
+            _ => ("bash", Vec::new()),
+        };
+        self.launch_spec_for(program, args, sandbox, delta)
     }
 
     /// [`Self::launch_spec`] for any program and arguments (the one-shot

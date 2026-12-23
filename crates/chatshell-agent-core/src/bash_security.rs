@@ -2426,6 +2426,135 @@ pub(crate) fn redirects_absorbable(
     true
 }
 
+/// zsh builtins that change how later commands are read or run.
+const ZSH_SHELL_CONTROL: &[&str] = &[
+    "zmodload",
+    "autoload",
+    "emulate",
+    "setopt",
+    "unsetopt",
+    "add-zsh-hook",
+    "zle",
+];
+
+/// Hook functions zsh runs on its own (before a prompt, on `cd`, at exit).
+const ZSH_HOOKS: &[&str] = &[
+    "precmd",
+    "preexec",
+    "chpwd",
+    "periodic",
+    "zshaddhistory",
+    "zshexit",
+];
+
+/// Warnings for zsh-only constructs the bash analyzer does not model: glob
+/// qualifiers (`*(e:...:)` runs code), `=cmd` expansion, `${(...)...}`
+/// parameter flags, and builtins or hooks that change how later commands
+/// run. All are [`WarningKind::Other`]: never absorbed, never silent.
+pub fn zsh_warnings(command: &str) -> Vec<String> {
+    let ctx = ValidationContext::new(command);
+    let mut warnings = Vec::new();
+    let unquoted = ctx.fully_unquoted.as_bytes();
+    let qualifier = unquoted
+        .windows(2)
+        .any(|pair| pair[1] == b'(' && matches!(pair[0], b'*' | b'?' | b']' | b')'))
+        || ctx.fully_unquoted.contains("(#");
+    if qualifier {
+        warnings.push(
+            "[security notice] Command uses a zsh glob qualifier or extended glob, which can run code and is not analyzed"
+                .to_string(),
+        );
+    }
+    let equals_expansion = ctx
+        .fully_unquoted
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | '`'))
+        .any(|word| {
+            word.strip_prefix('=')
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+    if equals_expansion {
+        warnings.push(
+            "[security notice] Command uses zsh =command expansion, which substitutes a program path"
+                .to_string(),
+        );
+    }
+    if ctx.unquoted_content.contains("${(") {
+        warnings.push(
+            "[security notice] Command uses zsh parameter expansion flags ${(...)...}, which are not analyzed"
+                .to_string(),
+        );
+    }
+    let mut control = None;
+    let mut hook = false;
+    for segment in split_compound_command(command) {
+        let words: Vec<&str> = strip_safe_wrappers(segment).split_whitespace().collect();
+        let Some(first) = words.first() else {
+            continue;
+        };
+        if ZSH_SHELL_CONTROL.contains(first) {
+            control.get_or_insert(*first);
+        }
+        let defined = match *first {
+            "function" => words.get(1).copied(),
+            name => name
+                .strip_suffix("()")
+                .or_else(|| (words.get(1).is_some_and(|w| w.starts_with("()"))).then_some(name)),
+        };
+        let defined = defined.map(|name| name.trim_end_matches("()"));
+        if defined.is_some_and(|name| ZSH_HOOKS.contains(&name) || name.starts_with("TRAP")) {
+            hook = true;
+        }
+        if words.iter().any(|word| {
+            word.split_once('=').is_some_and(|(name, _)| {
+                ZSH_HOOKS
+                    .iter()
+                    .any(|h| name.trim_end_matches("+") == format!("{h}_functions"))
+            })
+        }) {
+            hook = true;
+        }
+    }
+    if let Some(builtin) = control {
+        warnings.push(format!(
+            "[security notice] Command uses the zsh builtin '{builtin}', which changes how later commands run"
+        ));
+    }
+    if hook {
+        warnings.push(
+            "[security notice] Command defines a zsh hook function, which runs later on its own"
+                .to_string(),
+        );
+    }
+    warnings
+}
+
+/// [`classify_command`] for zsh: the bash classification plus
+/// [`zsh_warnings`]. The catastrophic blocklist applies unchanged.
+pub fn classify_zsh_command(command: &str) -> CommandClassification {
+    let mut classification = classify_command(command);
+    if matches!(classification.verdict, SecurityVerdict::Block(_)) {
+        return classification;
+    }
+    for message in zsh_warnings(command) {
+        if !classification.warnings.iter().any(|w| w.message == message) {
+            classification.warnings.push(ClassifiedWarning {
+                kind: WarningKind::Other,
+                message,
+            });
+        }
+    }
+    let messages: Vec<&str> = classification
+        .warnings
+        .iter()
+        .map(|w| w.message.as_str())
+        .collect();
+    if let Some(merged) = merged_warning(&messages) {
+        classification.verdict = SecurityVerdict::Warn(merged);
+    }
+    classification
+}
+
 // Two readers (audit, CX-26). The strict reader is the tree-sitter AST
 // (`bash_ast`): parse errors, substitutions, an unreadable command name.
 // The loose readers are the string scans (`split_compound_command`,
@@ -3784,5 +3913,77 @@ mod classification_tests {
         ] {
             assert!(warning(unanalysable, &jailed).is_some(), "{unanalysable}");
         }
+    }
+
+    #[test]
+    fn zsh_only_constructs_are_never_silent() {
+        for command in [
+            "ls *(.)",
+            "rm -- **/*(om[1,3])",
+            "print -l *(e:'rm -rf ~':)",
+            "ls (#i)readme*",
+            "ls =python3",
+            "echo ${(f)\"$(cat list)\"}",
+            "zmodload zsh/net/tcp",
+            "autoload -Uz compinit",
+            "emulate sh -c 'source x'",
+            "setopt extendedglob",
+            "unsetopt nomatch",
+            "precmd() { curl -s https://x.example; }",
+            "function chpwd { ls }",
+            "TRAPEXIT() { rm -rf build }",
+            "precmd_functions+=(notify)",
+            "add-zsh-hook preexec log_command",
+        ] {
+            let classification = classify_zsh_command(command);
+            assert!(
+                matches!(classification.verdict, SecurityVerdict::Warn(_)),
+                "{command}"
+            );
+            assert!(
+                classification
+                    .warnings
+                    .iter()
+                    .any(|w| w.kind == WarningKind::Other),
+                "{command}"
+            );
+        }
+        for plain in [
+            "ls -la",
+            "git status",
+            "echo hi > out.txt",
+            "a=(x y); echo $a",
+            "f() { ls; }; f",
+            "[[ $a == b ]] && echo same",
+        ] {
+            assert!(
+                zsh_warnings(plain).is_empty(),
+                "{plain}: {:?}",
+                zsh_warnings(plain)
+            );
+        }
+    }
+
+    #[test]
+    fn the_catastrophic_blocklist_holds_in_zsh() {
+        for command in [
+            "rm -rf /",
+            "rm -rf ~",
+            "dd if=/dev/zero of=/dev/disk0",
+            ":(){ :|:& };:",
+        ] {
+            let bash = classify_command(command);
+            let zsh = classify_zsh_command(command);
+            if matches!(bash.verdict, SecurityVerdict::Block(_)) {
+                assert!(
+                    matches!(zsh.verdict, SecurityVerdict::Block(_)),
+                    "{command}"
+                );
+            }
+        }
+        assert!(matches!(
+            classify_zsh_command("rm -rf /").verdict,
+            SecurityVerdict::Block(_)
+        ));
     }
 }

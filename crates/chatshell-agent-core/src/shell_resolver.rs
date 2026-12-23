@@ -22,6 +22,9 @@ pub enum ShellProfile {
     /// `bash` from `PATH` (macOS, Linux).
     #[default]
     Bash,
+    /// `zsh` from `PATH` (macOS, Linux), started with `-f` (no startup
+    /// files; the captured environment already holds what they set).
+    Zsh,
     /// A PowerShell executable (Windows).
     PowerShell {
         program: PathBuf,
@@ -35,6 +38,7 @@ impl ShellProfile {
     pub fn dialect(&self) -> ShellDialect {
         match self {
             ShellProfile::Bash => ShellDialect::Bash,
+            ShellProfile::Zsh => ShellDialect::Zsh,
             ShellProfile::PowerShell { edition, .. } => ShellDialect::PowerShell(*edition),
         }
     }
@@ -43,6 +47,7 @@ impl ShellProfile {
     pub fn display_name(&self) -> String {
         match self {
             ShellProfile::Bash => "bash".to_string(),
+            ShellProfile::Zsh => "zsh".to_string(),
             ShellProfile::PowerShell {
                 edition, version, ..
             } => {
@@ -216,6 +221,10 @@ pub enum ShellChoice {
     /// PowerShell, on Windows.
     #[default]
     Auto,
+    /// macOS, Linux: bash.
+    Bash,
+    /// macOS, Linux: zsh (`zsh -f`).
+    Zsh,
     /// Windows: PowerShell 7 (`pwsh.exe`).
     #[serde(rename = "powershell7")]
     PowerShell7,
@@ -244,6 +253,10 @@ impl ShellChoice {
     pub fn validate(&self) -> Result<(), ShellChoiceError> {
         match self {
             ShellChoice::Auto => Ok(()),
+            ShellChoice::Bash | ShellChoice::Zsh if cfg!(windows) => {
+                Err(ShellChoiceError::WrongPlatform)
+            }
+            ShellChoice::Bash | ShellChoice::Zsh => Ok(()),
             _ if !cfg!(windows) => Err(ShellChoiceError::WrongPlatform),
             ShellChoice::PowerShell7 | ShellChoice::WindowsPowerShell => Ok(()),
             ShellChoice::Custom { path } => validate_custom(path, true),
@@ -341,7 +354,7 @@ pub fn resolve_windows_choice(
         swapped
     };
     let chosen = match choice {
-        ShellChoice::Auto => {
+        ShellChoice::Auto | ShellChoice::Bash | ShellChoice::Zsh => {
             return Resolution {
                 program: auto(&mut notes),
                 notes,
@@ -388,6 +401,8 @@ pub fn resolve_windows_choice(
 fn choice_label(choice: &ShellChoice) -> String {
     match choice {
         ShellChoice::Auto => "Automatic".into(),
+        ShellChoice::Bash => "bash".into(),
+        ShellChoice::Zsh => "zsh".into(),
         ShellChoice::PowerShell7 => "PowerShell 7".into(),
         ShellChoice::WindowsPowerShell => "Windows PowerShell 5.1".into(),
         ShellChoice::Custom { path } => path.clone(),
@@ -416,7 +431,7 @@ fn windows_candidates() -> Candidates {
 /// profile when Windows has no usable PowerShell.
 pub fn resolve_shell(choice: &ShellChoice, sandboxed: bool) -> (Option<ShellProfile>, Vec<String>) {
     if !cfg!(windows) {
-        return (Some(ShellProfile::Bash), Vec::new());
+        return resolve_posix(choice, &|name| path_lookup(name).into_iter().next());
     }
     let resolution = resolve_windows_choice(
         choice,
@@ -429,6 +444,22 @@ pub fn resolve_shell(choice: &ShellChoice, sandboxed: bool) -> (Option<ShellProf
         resolution.program.map(ShellProfile::powershell),
         resolution.notes,
     )
+}
+
+/// macOS and Linux: bash, or zsh when chosen and installed (a missing zsh
+/// falls back to bash with a note). `find` locates an executable.
+pub fn resolve_posix(
+    choice: &ShellChoice,
+    find: &dyn Fn(&str) -> Option<PathBuf>,
+) -> (Option<ShellProfile>, Vec<String>) {
+    match choice {
+        ShellChoice::Zsh if find("zsh").is_some() => (Some(ShellProfile::Zsh), Vec::new()),
+        ShellChoice::Zsh => (
+            Some(ShellProfile::Bash),
+            vec!["zsh was not found on PATH; new sessions use bash instead.".to_string()],
+        ),
+        _ => (Some(ShellProfile::Bash), Vec::new()),
+    }
 }
 
 /// What Settings and the model are told about the shell.
@@ -476,15 +507,16 @@ pub fn shell_info(
     notes: Vec<String>,
 ) -> ShellInfo {
     match profile {
-        ShellProfile::Bash => {
+        ShellProfile::Bash | ShellProfile::Zsh => {
+            let name = profile.display_name();
             let program = path_var.and_then(|path| {
                 std::env::split_paths(path)
-                    .map(|dir| dir.join("bash"))
+                    .map(|dir| dir.join(&name))
                     .find(|candidate| candidate.is_file())
             });
-            let version = program.as_deref().and_then(probe_bash_version);
+            let version = program.as_deref().and_then(probe_posix_version);
             ShellInfo {
-                name: "bash".into(),
+                name,
                 version,
                 path: program.map(|p| p.display().to_string()),
                 sandboxed,
@@ -508,8 +540,9 @@ pub fn shell_info(
     }
 }
 
-/// `5.2.37` from `bash --version`, probed once per path.
-fn probe_bash_version(program: &Path) -> Option<String> {
+/// The version from `bash --version` / `zsh --version`, probed once per
+/// path.
+fn probe_posix_version(program: &Path) -> Option<String> {
     static CACHE: LazyLock<Mutex<HashMap<PathBuf, Option<String>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     if let Some(hit) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(program) {
@@ -521,7 +554,7 @@ fn probe_bash_version(program: &Path) -> Option<String> {
         .stderr(std::process::Stdio::null())
         .output()
         .ok()
-        .and_then(|output| parse_bash_version(&String::from_utf8_lossy(&output.stdout)));
+        .and_then(|output| parse_posix_version(&String::from_utf8_lossy(&output.stdout)));
     CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -530,9 +563,13 @@ fn probe_bash_version(program: &Path) -> Option<String> {
 }
 
 /// `GNU bash, version 5.2.37(1)-release (aarch64-apple-darwin24.0)` ->
-/// `5.2.37`.
-fn parse_bash_version(text: &str) -> Option<String> {
-    let rest = text.lines().next()?.split("version ").nth(1)?;
+/// `5.2.37`; `zsh 5.9 (arm64-apple-darwin24.0)` -> `5.9`.
+fn parse_posix_version(text: &str) -> Option<String> {
+    let line = text.lines().next()?;
+    let rest = match line.split_once("version ") {
+        Some((_, rest)) => rest,
+        None => line.strip_prefix("zsh ")?,
+    };
     let version: String = rest
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')
@@ -758,10 +795,10 @@ mod tests {
     #[test]
     fn bash_versions_and_summaries_read_plainly() {
         assert_eq!(
-            parse_bash_version("GNU bash, version 5.2.37(1)-release (aarch64-apple-darwin24.0)\n"),
+            parse_posix_version("GNU bash, version 5.2.37(1)-release (aarch64-apple-darwin24.0)\n"),
             Some("5.2.37".into())
         );
-        assert_eq!(parse_bash_version("garbage"), None);
+        assert_eq!(parse_posix_version("garbage"), None);
         let info = ShellInfo {
             name: "bash".into(),
             version: Some("5.2.37".into()),
@@ -802,6 +839,28 @@ mod tests {
             serde_json::from_value::<ShellChoice>(serde_json::json!({ "kind": "powershell7" }))
                 .unwrap(),
             ShellChoice::PowerShell7
+        );
+    }
+
+    #[test]
+    fn zsh_is_chosen_only_when_installed() {
+        let found = |name: &str| (name == "zsh").then(|| PathBuf::from("/bin/zsh"));
+        let missing = |_: &str| None;
+        assert_eq!(
+            resolve_posix(&ShellChoice::Zsh, &found),
+            (Some(ShellProfile::Zsh), Vec::new())
+        );
+        let (profile, notes) = resolve_posix(&ShellChoice::Zsh, &missing);
+        assert_eq!(profile, Some(ShellProfile::Bash));
+        assert!(notes[0].contains("zsh was not found"));
+        assert_eq!(
+            resolve_posix(&ShellChoice::Auto, &found).0,
+            Some(ShellProfile::Bash)
+        );
+        assert_eq!(ShellProfile::Zsh.dialect(), ShellDialect::Zsh);
+        assert_eq!(
+            parse_posix_version("zsh 5.9 (arm64-apple-darwin24.0)\n"),
+            Some("5.9".into())
         );
     }
 }
