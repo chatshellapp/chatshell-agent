@@ -150,10 +150,15 @@ pub fn sandbox_guidance(network_allowed: bool) -> String {
         "Network access is off unless a command is approved for it; connections to localhost \
          work."
     };
+    let keychain = if cfg!(target_os = "macos") {
+        " Commands with network can also use the login keychain (credential helpers, `gh`)."
+    } else {
+        ""
+    };
     format!(
         "Sandbox: commands run in an OS sandbox. They can read most files, write only inside the \
          workspace and the scratch directory, and a short list of private locations (SSH and GPG \
-         keys, password stores, browser data, shell history) stays closed. {network}\n\
+         keys, password stores, browser data, shell history) stays closed. {network}{keychain}\n\
          Signs that the sandbox blocked a command: \"Operation not permitted\", \"Permission \
          denied\" or \"Read-only file system\" on paths outside the workspace; DNS or connection \
          failures such as \"Could not resolve host\", \"no such host\", \"getaddrinfo \

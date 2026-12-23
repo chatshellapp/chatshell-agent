@@ -268,7 +268,7 @@ pub fn detect_denial(output: &str, network_allowed: bool) -> Option<(EscalationK
     }) {
         return Some((EscalationKind::Filesystem, detail(line)));
     }
-    let policy = ReadClassifier::new();
+    let policy = ReadClassifier::jail();
     if let Some(line) = output.lines().find(|line| {
         line.to_ascii_lowercase().contains(MASK_MARKER) && names_blocked_path(line, &policy)
     }) {
@@ -466,8 +466,12 @@ pub fn note_reported(kind: EscalationKind) -> String {
 /// declared-request parameters, [`crate::shell_request`]).
 fn rerun_hint(kind: EscalationKind) -> &'static str {
     match kind {
-        EscalationKind::Network => "rerun it with `network: true` and a one-sentence justification",
-        EscalationKind::Filesystem | EscalationKind::Credentials | EscalationKind::Startup => {
+        // The keychain opens with network (macOS); credential helpers
+        // that need it also talk to their service.
+        EscalationKind::Network | EscalationKind::Credentials => {
+            "rerun it with `network: true` and a one-sentence justification"
+        }
+        EscalationKind::Filesystem | EscalationKind::Startup => {
             "rerun it with `sandbox: \"outside\"` and a one-sentence justification"
         }
     }
@@ -665,7 +669,10 @@ mod tests {
     #[test]
     fn permission_denied_counts_only_on_blocked_paths() {
         let home = dirs::home_dir().unwrap();
-        let masked = format!("cat: {}: Permission denied", home.join(".zshrc").display());
+        let masked = format!(
+            "cat: {}: Permission denied",
+            home.join(".bash_history").display()
+        );
         assert_eq!(
             detect_denial(&masked, false).map(|(k, _)| k),
             Some(EscalationKind::Filesystem)
@@ -678,10 +685,14 @@ mod tests {
             detect_denial(&dir, false).map(|(k, _)| k),
             Some(EscalationKind::Filesystem)
         );
+        // Only the jail's protected list counts: programs may read `.env`
+        // and shell startup files, so a refusal there is the host's own.
         assert_eq!(
-            detect_denial("cat: app/.env: Permission denied", false).map(|(k, _)| k),
-            Some(EscalationKind::Filesystem)
+            detect_denial("cat: app/.env: Permission denied", false),
+            None
         );
+        let zshrc = format!("cat: {}: Permission denied", home.join(".zshrc").display());
+        assert_eq!(detect_denial(&zshrc, false), None);
         assert_eq!(
             detect_denial("cat: /var/log/system.log: Permission denied", false),
             None
@@ -1052,13 +1063,21 @@ mod os_sandbox_integration {
     }
 
     #[tokio::test]
-    async fn blocked_file_names_are_unreadable() {
+    async fn project_env_files_are_readable_in_the_jail() {
         let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
-        std::fs::write(f.root.join(".env"), "SECRET=1").unwrap();
+        // Dev servers load the project `.env`; its secret values are
+        // masked in the result instead.
+        std::fs::write(
+            f.root.join(".env"),
+            "PORT=1\nAPI_KEY=sk-live-0123456789abcdef\n",
+        )
+        .unwrap();
         let out = run(&f.tool, "cat .env").await;
-        assert!(!out.contains("SECRET=1"), "{out}");
+        assert!(out.contains("PORT=1"), "{out}");
+        assert!(!out.contains("sk-live-0123456789abcdef"), "{out}");
+        assert!(requests(&f).is_empty(), "{out}");
     }
 
     #[tokio::test]
@@ -1067,20 +1086,12 @@ mod os_sandbox_integration {
             return;
         };
         // A registered private directory (as the desktop registers its
-        // data directory) and project secrets by name pattern.
+        // data directory).
         let private = f.outside.with_file_name("app-data");
         std::fs::create_dir_all(&private).unwrap();
         std::fs::write(private.join("data.db"), "OTHER-CONVERSATION").unwrap();
         // Registered before the first command, which spawns the session.
         crate::path_policy::register_private_dir(&private);
-        std::fs::write(f.root.join(".env.test"), "SECRET=env-test").unwrap();
-        std::fs::write(f.root.join(".env.example"), "SECRET=template").unwrap();
-        let out = run(&f.tool, "cat .env.example; cat .env.test").await;
-        assert!(out.contains("SECRET=template"), "{out}");
-        assert!(!out.contains("env-test"), "{out}");
-        let reqs = requests(&f);
-        assert_eq!(reqs.len(), 1, "{out}");
-        assert_eq!(reqs[0].kind, EscalationKind::Filesystem, "{out}");
         let out = run(
             &f.tool,
             &format!(
@@ -1092,7 +1103,9 @@ mod os_sandbox_integration {
         .await;
         assert!(!out.contains("OTHER-CONVERSATION"), "{out}");
         assert!(!out.contains("data.db\n"), "{out}");
-        assert_eq!(requests(&f).len(), 2, "{out}");
+        let reqs = requests(&f);
+        assert_eq!(reqs.len(), 1, "{out}");
+        assert_eq!(reqs[0].kind, EscalationKind::Filesystem, "{out}");
     }
 
     #[tokio::test]
@@ -1279,6 +1292,29 @@ else:
         assert!(out.contains("curl-ok"), "{out}");
         assert!(out.contains("git-ok"), "{out}");
         assert!(requests(&f).is_empty(), "{out}");
+    }
+
+    /// The keychain answers only a run with network (macOS). A lookup of a
+    /// missing item behaves as on the host with network; without it the
+    /// search cannot be set up ("parameters ... were not valid").
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_keychain_is_reachable_only_with_network() {
+        const LOOKUP: &str = "security find-generic-password -s chatshell-sandbox-probe-item 2>&1; \
+                              echo exit=$?";
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
+            return;
+        };
+        let out = run(&f.tool, LOOKUP).await;
+        assert!(out.contains("were not valid"), "{out}");
+        drop(f);
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
+            return;
+        };
+        f.network.store(true, Ordering::SeqCst);
+        let out = run(&f.tool, LOOKUP).await;
+        assert!(!out.contains("were not valid"), "{out}");
+        assert!(out.contains("could not be found"), "{out}");
     }
 
     #[tokio::test]

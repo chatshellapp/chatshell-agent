@@ -7,12 +7,18 @@
 //!   directory and a per-conversation scratch directory), with the
 //!   `path_policy` home write-blocklist and each root's `.git/hooks` and
 //!   `.git/config` denied on top (code-execution vectors);
-//! - reads open except the `path_policy` read deny groups (credentials,
-//!   keychains, shell configuration and history, browser and personal
-//!   data, project secrets by file name) and the host's registered private
-//!   directories. Ask-tier groups are denied too: the jail cannot ask, so
-//!   a denial escalates instead;
-//! - network limited to loopback unless `allow_network` is set.
+//! - reads open except the protected list
+//!   ([`path_policy::jail_protected_groups`]: SSH and GnuPG private keys,
+//!   password stores and keychain files, browser and personal data, shell
+//!   history, AI tool logins, system secrets) and the host's registered
+//!   private directories. Programs read the rest of the home folder and the
+//!   project (`~/.aws`, `~/.kube`, `~/.npmrc`, `~/.ssh/config`, `.env`), so
+//!   CLI tools find their own configuration and credentials; secret values
+//!   are masked in tool output instead. The file tools keep the full
+//!   `path_policy` deny groups;
+//! - network limited to loopback unless `allow_network` is set; with
+//!   network, the keychain (files and `com.apple.SecurityServer`) is
+//!   reachable on macOS, so `gh`, Docker and Git credential helpers work.
 //!
 //! macOS: `/usr/bin/sandbox-exec` is invoked by absolute path (a `PATH`
 //! entry can never substitute it) and every path travels as a `-D`
@@ -38,13 +44,12 @@
 //! neither limit (it matches paths and name patterns at access time), so
 //! these gaps are Linux-only:
 //!
-//! - **Read blocklist by name.** Blocked file names (`.env`,
-//!   `credentials.json`, ...) are found by a scan of the writable roots at
-//!   spawn time, bounded by depth (`MASK_SCAN_MAX_DEPTH`), an entry
-//!   budget (`MASK_SCAN_LIMIT`), and the skipped directories
-//!   (`MASK_SCAN_SKIP`). Such a file beyond those bounds, or created
-//!   during the session, is readable by bash. Home entries (`~/.ssh/id_*`,
-//!   ...) are likewise masked only if they exist at spawn time.
+//! - **Snapshot masks.** Protected paths are masked only if they exist at
+//!   spawn time; a private key created in `~/.ssh` during the session is
+//!   readable by bash. Name rules (none on the protected list today) are
+//!   found by a scan of the writable roots at spawn time, bounded by depth
+//!   (`MASK_SCAN_MAX_DEPTH`), an entry budget (`MASK_SCAN_LIMIT`), and the
+//!   skipped directories (`MASK_SCAN_SKIP`).
 //! - **`.git` anchoring.** A symlinked `.git` cannot be anchored
 //!   (bubblewrap refuses symlink mount destinations), and a `.git` absent
 //!   at spawn time cannot be either (mounting would create one on the
@@ -299,9 +304,14 @@ fn canonical_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>, SandboxError> {
     Ok(out)
 }
 
-/// The jail's read denies: every `path_policy` deny group (both tiers:
-/// the jail cannot ask, it denies and the escalation prompt takes over)
-/// plus the policy's private directories.
+/// The jail's read denies: the protected list
+/// ([`path_policy::jail_protected_groups`]) plus the policy's private
+/// directories. Programs read everything else, so CLI tools find their own
+/// configuration and credentials; the file tools keep the full deny groups.
+///
+/// The keychain files are closed unless the run has network (macOS): the
+/// Security framework reads them in the client process, and without
+/// network a token read from the keychain cannot leave the machine.
 #[derive(Debug, Default)]
 struct ReadDenies {
     /// Whole paths (files or directory subtrees), kernel spelling.
@@ -331,12 +341,36 @@ pub(crate) fn simplify_verbatim(path: PathBuf) -> PathBuf {
 
 fn read_denies(policy: &SandboxPolicy, roots: &[PathBuf]) -> ReadDenies {
     let mut denies = ReadDenies::default();
-    for group in path_policy::active_read_groups() {
+    let keychain_open = |entry: &path_policy::DenyEntry| {
+        policy.allow_network
+            && cfg!(target_os = "macos")
+            && matches!(
+                entry,
+                path_policy::DenyEntry::Home(KEYCHAIN_DIR)
+                    | path_policy::DenyEntry::Absolute(SYSTEM_KEYCHAIN_DIR)
+            )
+    };
+    for group in path_policy::jail_protected_groups() {
         for entry in group.entries {
+            if keychain_open(entry) {
+                continue;
+            }
             match *entry {
                 path_policy::DenyEntry::Home(rel) => {
                     if let Some(home) = &policy.home {
                         denies.paths.push(resolved(&home.join(rel)));
+                    }
+                }
+                path_policy::DenyEntry::HomeExcept {
+                    dir,
+                    open,
+                    open_suffixes,
+                } => {
+                    if let Some(home) = &policy.home {
+                        let dir = resolved(&home.join(dir));
+                        denies
+                            .carved
+                            .push((dir.clone(), open_entries(&dir, open, open_suffixes)));
                     }
                 }
                 path_policy::DenyEntry::Absolute(abs) => {
@@ -379,6 +413,31 @@ fn read_denies(policy: &SandboxPolicy, roots: &[PathBuf]) -> ReadDenies {
     denies.paths.sort();
     denies.paths.dedup();
     denies
+}
+
+/// The keychain directories (macOS), open to runs with network.
+const KEYCHAIN_DIR: &str = "Library/Keychains";
+const SYSTEM_KEYCHAIN_DIR: &str = "/Library/Keychains";
+
+/// The open subtrees of a [`path_policy::DenyEntry::HomeExcept`] directory
+/// `dir`: the named entries, and the existing files directly in it whose
+/// name ends with one of `suffixes` (a launch-time snapshot).
+fn open_entries(dir: &Path, names: &[&str], suffixes: &[&str]) -> Vec<PathBuf> {
+    let mut open: Vec<PathBuf> = names.iter().map(|name| dir.join(name)).collect();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy().to_ascii_lowercase();
+            if entry.file_type().is_ok_and(|t| t.is_file())
+                && suffixes.iter().any(|suffix| name.ends_with(suffix))
+            {
+                open.push(entry.path());
+            }
+        }
+    }
+    open.sort();
+    open.dedup();
+    open
 }
 
 /// Whether a file name is denied by name or name prefix.
@@ -424,8 +483,10 @@ fn home_write_denied_paths(home: Option<&Path>) -> Vec<PathBuf> {
 /// and pidinfo is re-allowed only inside the sandbox, so environments of
 /// processes outside it (which carry API keys) stay unreadable.
 ///
-/// The keychain's `com.apple.SecurityServer` service is not reachable:
-/// file denies do not stop keychain IPC. The trust services stay open:
+/// The keychain's `com.apple.SecurityServer` service is reachable only
+/// with network ([`SEATBELT_NETWORK_ON`]): file denies do not stop
+/// keychain IPC, and without network a secret read from the keychain
+/// cannot leave. The trust services stay open:
 /// some chains are evaluated through `com.apple.TrustEvaluationAgent`, and
 /// a denied lookup fails `curl` with "unable to get local issuer certificate".
 const SEATBELT_BASE: &str = r#"(version 1)
@@ -467,10 +528,14 @@ const SEATBELT_BASE: &str = r#"(version 1)
   (global-name "com.apple.ocspd"))
 "#;
 
-/// Network rules when non-loopback access is allowed.
+/// Network rules when non-loopback access is allowed, with the keychain
+/// service (`gh`, Docker and Git credential helpers read their tokens
+/// from it; Codex's pattern).
 const SEATBELT_NETWORK_ON: &str = r#"(allow network*)
 (allow system-socket)
 (allow mach-lookup
+  (global-name "com.apple.SecurityServer")
+  (global-name "com.apple.securityd.xpc")
   (global-name "com.apple.dnssd.service")
   (global-name "com.apple.networkd")
   (global-name "com.apple.SystemConfiguration.DNSConfiguration")
@@ -1046,24 +1111,19 @@ mod tests {
         .unwrap();
         let profile = &spec.args[1];
         assert!(profile.contains("(deny file-write-unlink (literal (param \"ANCHOR_"));
-        assert!(profile.contains(r#"(regex #"/\.env$")"#));
-        let prefix = profile
-            .find(r#"(deny file-read* (regex #"/\.env\.[^/]+$"))"#)
-            .expect("env prefix deny");
-        let exempt = profile
-            .find(r#"(allow file-read* (regex #"/\.env\.example$"))"#)
-            .expect("template exemption");
-        let path_deny = profile
-            .find("(deny file-read* (subpath (param \"READ_DENY_")
-            .unwrap();
-        assert!(
-            prefix < exempt && exempt < path_deny,
-            "path denies must win"
-        );
-        assert!(
-            spec.args.iter().any(|a| a.ends_with("=/Users/tester/.ssh")),
-            "whole ~/.ssh denied"
-        );
+        // Project secrets files and tool credentials are readable to
+        // programs (masking covers their values); the protected list is not.
+        assert!(!profile.contains(r#"\.env"#), "{profile}");
+        let param = |value: &str| spec.args.iter().any(|a| a.ends_with(&format!("={value}")));
+        assert!(!param("/Users/tester/.aws"));
+        assert!(!param("/Users/tester/.npmrc"));
+        assert!(param("/Users/tester/.gnupg"));
+        assert!(param("/Users/tester/.bash_history"));
+        // `~/.ssh` is closed except its config, known hosts and public keys.
+        assert!(param("/Users/tester/.ssh"));
+        assert!(param("/Users/tester/.ssh/config"));
+        assert!(param("/Users/tester/.ssh/known_hosts"));
+        assert!(profile.contains("(require-not (subpath (param \"READ_OPEN_"));
     }
 
     // Seatbelt and bubblewrap argument builders over POSIX paths.
@@ -1099,10 +1159,8 @@ mod tests {
         let args = spec.args.join(" ");
         let root_s = root.display().to_string();
         assert!(args.contains(&format!("--bind {root_s} {root_s}")));
-        let file_mask = deny_placeholder()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "/dev/null".into());
-        assert!(args.contains(&format!("--ro-bind {file_mask} {root_s}/app/.env")));
+        // A project `.env` stays readable: dev servers load it.
+        assert!(!args.contains(&format!("{root_s}/app/.env")), "{args}");
         assert!(args.contains("--unshare-net"));
         let on = wrap(&backend, &policy(&root, true), inner(&root)).unwrap();
         assert!(!on.args.iter().any(|a| a == "--unshare-net"));
@@ -1190,7 +1248,29 @@ mod tests {
             .find("(allow process-info-pidinfo (target same-sandbox))")
             .unwrap();
         assert!(allow < deny && pid_deny < pid_allow);
-        assert!(!profile.contains("com.apple.SecurityServer"));
+        // The keychain service is reachable only with network.
+        assert!(profile.contains("com.apple.SecurityServer"));
+        let off = wrap(
+            &SandboxBackend::Seatbelt,
+            &policy(&root, false),
+            inner(&root),
+        )
+        .unwrap();
+        assert!(!off.args[1].contains("com.apple.SecurityServer"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keychain_files_open_only_with_network() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let keychains = resolved(Path::new("/Users/tester/Library/Keychains"));
+        let off = read_denies(&policy(&root, false), std::slice::from_ref(&root));
+        assert!(off.paths.contains(&keychains));
+        let on = read_denies(&policy(&root, true), std::slice::from_ref(&root));
+        assert!(!on.paths.contains(&keychains));
+        // Browser data stays closed either way.
+        assert!(on.paths.iter().any(|p| p.ends_with("Library/Safari")));
     }
 
     // Seatbelt and bubblewrap argument builders over POSIX paths.
@@ -1325,43 +1405,138 @@ mod tests {
         let home = base.join("home");
         let root = base.join("work");
         std::fs::create_dir_all(home.join(".ssh")).unwrap();
-        std::fs::create_dir_all(home.join(".aws/sso")).unwrap();
-        std::fs::write(home.join(".zshrc"), "export KEY=1").unwrap();
+        std::fs::write(home.join(".ssh/id_ed25519"), "KEY").unwrap();
+        std::fs::write(home.join(".ssh/id_ed25519.pub"), "PUB").unwrap();
+        std::fs::write(home.join(".ssh/config"), "Host *").unwrap();
+        std::fs::create_dir_all(home.join(".gnupg/private-keys-v1.d")).unwrap();
+        std::fs::write(home.join(".bash_history"), "export KEY=1").unwrap();
+        std::fs::create_dir_all(home.join(".aws")).unwrap();
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(".env.test"), "SECRET=1").unwrap();
-        std::fs::write(root.join(".env.example"), "SECRET=").unwrap();
         let mut p = policy(&root, false);
         p.home = Some(home.clone());
-        // Nested under the `~/.aws` mask: must be dropped.
-        p.private_dirs = vec![home.join(".aws/sso")];
+        // Nested under the `~/.gnupg` mask: must be dropped.
+        p.private_dirs = vec![home.join(".gnupg/private-keys-v1.d")];
         let backend = SandboxBackend::Bubblewrap(PathBuf::from("/usr/bin/bwrap"));
         let spec = wrap(&backend, &p, inner(&root)).unwrap();
         let args = spec.args.join(" ");
-        let ssh = home.join(".ssh").display().to_string();
-        assert!(
-            args.contains(&format!("--perms 0000 --tmpfs {ssh}")),
-            "{args}"
-        );
-        let aws = home.join(".aws").display().to_string();
-        assert!(
-            args.contains(&format!("--perms 0000 --tmpfs {aws} ")),
-            "{args}"
-        );
-        assert!(!args.contains(&format!("{aws}/sso")), "{args}");
-        let zshrc = home.join(".zshrc").display().to_string();
         let file_mask = deny_placeholder()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "/dev/null".into());
+        let gnupg = home.join(".gnupg").display().to_string();
         assert!(
-            args.contains(&format!("--ro-bind {file_mask} {zshrc}")),
+            args.contains(&format!("--perms 0000 --tmpfs {gnupg} ")),
             "{args}"
         );
-        let env_test = root.join(".env.test").display().to_string();
+        assert!(!args.contains(&format!("{gnupg}/private")), "{args}");
+        // `~/.ssh`: the private key is masked, its public key and config
+        // stay readable.
+        let key = home.join(".ssh/id_ed25519").display().to_string();
         assert!(
-            args.contains(&format!("--ro-bind {file_mask} {env_test}")),
+            args.contains(&format!("--ro-bind {file_mask} {key} ")),
             "{args}"
         );
-        assert!(!args.contains(".env.example"), "{args}");
+        assert!(!args.contains(".ssh/id_ed25519.pub"), "{args}");
+        assert!(!args.contains(".ssh/config"), "{args}");
+        let history = home.join(".bash_history").display().to_string();
+        assert!(
+            args.contains(&format!("--ro-bind {file_mask} {history}")),
+            "{args}"
+        );
+        // Tool credentials and project secrets files are readable.
+        assert!(
+            !args.contains(&home.join(".aws").display().to_string()),
+            "{args}"
+        );
+        assert!(!args.contains(".env.test"), "{args}");
+    }
+
+    /// CX-10: one fixture tree, the same verdicts from Seatbelt (path
+    /// parameters), bubblewrap (masks) and MXC (denied paths).
+    #[cfg(unix)]
+    #[test]
+    fn the_protected_list_is_the_same_on_every_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let root = base.join("project");
+        for d in [".ssh", ".gnupg", ".aws", ".config/gh"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        for f in [
+            ".ssh/id_ed25519",
+            ".ssh/id_ed25519.pub",
+            ".ssh/deploy.pem",
+            ".ssh/config",
+            ".ssh/known_hosts",
+            ".gnupg/pubring.kbx",
+            ".aws/credentials",
+            ".npmrc",
+            ".bash_history",
+            ".zshrc",
+            ".config/gh/hosts.yml",
+        ] {
+            std::fs::write(home.join(f), "x").unwrap();
+        }
+        std::fs::write(root.join(".env"), "x").unwrap();
+        let mut p = policy(&root, false);
+        p.home = Some(home.clone());
+        let roots = [root.clone()];
+
+        let closed = [
+            home.join(".ssh/id_ed25519"),
+            home.join(".ssh/deploy.pem"),
+            home.join(".gnupg/pubring.kbx"),
+            home.join(".bash_history"),
+        ];
+        let open = [
+            home.join(".ssh/id_ed25519.pub"),
+            home.join(".ssh/config"),
+            home.join(".ssh/known_hosts"),
+            home.join(".aws/credentials"),
+            home.join(".npmrc"),
+            home.join(".zshrc"),
+            home.join(".config/gh/hosts.yml"),
+            root.join(".env"),
+        ];
+
+        // Seatbelt: a path is closed when a deny parameter covers it and no
+        // open parameter (a carved exception) does.
+        let built = seatbelt_profile(&p, &roots);
+        let params = |prefix: &str| -> Vec<PathBuf> {
+            built
+                .params
+                .iter()
+                .filter(|(name, _)| name.starts_with(prefix))
+                .map(|(_, path)| path.clone())
+                .collect()
+        };
+        let (denied, reopened) = (params("READ_DENY"), params("READ_OPEN"));
+        let seatbelt_closed = |path: &Path| {
+            denied.iter().any(|d| path.starts_with(d))
+                && !reopened.iter().any(|o| path.starts_with(o))
+        };
+        // bubblewrap and MXC: masked paths and everything below them.
+        let masks = bubblewrap_read_masks(&p, &roots);
+        let masked = |path: &Path| masks.iter().any(|m| path.starts_with(m));
+        let mxc = build_mxc_launch(&p, &roots, &inner(&root));
+        let mxc_closed = |path: &Path| mxc.denied.iter().any(|m| path.starts_with(m));
+
+        for path in &closed {
+            assert!(seatbelt_closed(path), "seatbelt open: {}", path.display());
+            assert!(masked(path), "bubblewrap open: {}", path.display());
+            assert!(mxc_closed(path), "mxc open: {}", path.display());
+        }
+        for path in &open {
+            assert!(
+                !seatbelt_closed(path),
+                "seatbelt closed: {}",
+                path.display()
+            );
+            assert!(!masked(path), "bubblewrap closed: {}", path.display());
+            assert!(!mxc_closed(path), "mxc closed: {}", path.display());
+        }
     }
 
     #[test]
@@ -1471,7 +1646,8 @@ mod tests {
         assert_eq!(launch.command, vec!["bash".to_string()]);
         assert_eq!(launch.writable_roots, vec![root.clone()]);
         assert!(launch.read_only.contains(&root.join(".git/hooks")));
-        assert!(launch.denied.contains(&root.join(".env")));
+        // A project `.env` stays readable to programs.
+        assert!(!launch.denied.contains(&root.join(".env")));
         assert!(!launch.allow_network);
     }
 

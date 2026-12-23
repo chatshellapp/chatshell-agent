@@ -59,6 +59,15 @@ pub enum DenyEntry {
         prefix: &'static str,
         except: &'static [&'static str],
     },
+    /// A home-relative directory and everything in it, except the entries
+    /// named in `open` and the files directly in it whose name ends with
+    /// one of `open_suffixes` (`~/.ssh` without `config`, `known_hosts`
+    /// and the `*.pub` keys).
+    HomeExcept {
+        dir: &'static str,
+        open: &'static [&'static str],
+        open_suffixes: &'static [&'static str],
+    },
 }
 
 /// A named set of read denies with one rationale.
@@ -73,7 +82,7 @@ pub struct DenyGroup {
     pub entries: &'static [DenyEntry],
 }
 
-use DenyEntry::{Absolute, Home, Name, NamePrefix};
+use DenyEntry::{Absolute, Home, HomeExcept, Name, NamePrefix};
 
 /// Every read deny group. The file tools (`check_read`), the permission
 /// gate (ask tier), and the OS jail (`sandbox`) all consume this table.
@@ -285,6 +294,77 @@ pub const READ_DENY_GROUPS: &[DenyGroup] = &[
     },
 ];
 
+/// Groups of [`READ_DENY_GROUPS`] that are also on the jail's protected
+/// list (see [`jail_protected_groups`]).
+const JAIL_SHARED_GROUPS: &[&str] = &[
+    "password_stores",
+    "password_stores_macos",
+    "password_stores_linux",
+    "password_stores_windows",
+    "shell_history",
+    "browser_data_macos",
+    "browser_data_linux",
+    "personal_data_macos",
+    "agent_credentials",
+    "system_secrets",
+];
+
+/// Protected-list groups the file tools cover through broader groups
+/// (`credentials` closes all of `~/.ssh`; the jail opens its public parts).
+pub const JAIL_ONLY_GROUPS: &[DenyGroup] = &[
+    DenyGroup {
+        id: "private_keys",
+        label: "SSH or GnuPG private keys",
+        tier: ReadTier::Deny,
+        platform: Platform::Any,
+        entries: &[
+            HomeExcept {
+                dir: ".ssh",
+                open: &["config", "config.d", "known_hosts", "known_hosts.old"],
+                open_suffixes: &[".pub"],
+            },
+            Home(".gnupg"),
+        ],
+    },
+    DenyGroup {
+        id: "password_store_cli",
+        label: "password manager or keychain",
+        tier: ReadTier::Deny,
+        platform: Platform::Any,
+        entries: &[Home(".config/op")],
+    },
+    DenyGroup {
+        id: "browser_data_windows",
+        label: "browser data",
+        tier: ReadTier::Deny,
+        platform: Platform::Windows,
+        entries: &[
+            Home("AppData/Local/Google/Chrome/User Data"),
+            Home("AppData/Local/Chromium/User Data"),
+            Home("AppData/Local/Microsoft/Edge/User Data"),
+            Home("AppData/Local/BraveSoftware"),
+            Home("AppData/Roaming/Mozilla/Firefox"),
+            Home("AppData/Roaming/Opera Software"),
+        ],
+    },
+];
+
+/// The jail's protected list on this platform: what programs inside the
+/// OS sandbox can never read (private keys, password stores, browser
+/// data, personal data, shell history, AI tool logins, system secrets).
+/// Everything else in the home folder stays readable to programs, so
+/// CLI tools find their own config and credentials (`~/.aws`, `~/.kube`,
+/// `~/.npmrc`, `~/.ssh/config`, project `.env` files). ChatShell's own
+/// data is closed separately ([`private_dirs`]). The file tools keep the
+/// full [`READ_DENY_GROUPS`].
+pub fn jail_protected_groups() -> impl Iterator<Item = &'static DenyGroup> {
+    READ_DENY_GROUPS
+        .iter()
+        .filter(|group| JAIL_SHARED_GROUPS.contains(&group.id))
+        .chain(JAIL_ONLY_GROUPS)
+        .filter(|group| group.platform.current())
+}
+
 /// Label of the runtime-registered private directories (see
 /// [`register_private_dir`]).
 pub const PRIVATE_DIR_LABEL: &str = "ChatShell app data";
@@ -385,6 +465,9 @@ pub fn classify_read(path: &Path) -> Option<ReadBlock> {
 /// [`classify_read`] with the home directory, absolute entries, and
 /// private directories resolved once, for classifying many paths.
 pub struct ReadClassifier {
+    /// Classify against the jail's protected list instead of the file
+    /// tools' groups.
+    jail: bool,
     homes: Vec<PathBuf>,
     /// Absolute entries with their symlink-resolved spelling.
     absolutes: Vec<(&'static str, Option<PathBuf>)>,
@@ -404,6 +487,23 @@ impl ReadClassifier {
         Self::with(home_dir().as_deref(), private_dirs(), private_exceptions())
     }
 
+    /// A classifier for the jail's protected list
+    /// ([`jail_protected_groups`]) and the private directories.
+    pub fn jail() -> Self {
+        Self {
+            jail: true,
+            ..Self::new()
+        }
+    }
+
+    fn groups(&self) -> Box<dyn Iterator<Item = &'static DenyGroup>> {
+        if self.jail {
+            Box::new(jail_protected_groups())
+        } else {
+            Box::new(active_read_groups())
+        }
+    }
+
     fn with(home: Option<&Path>, private: Vec<PathBuf>, exceptions: Vec<PathBuf>) -> Self {
         let homes = home
             .into_iter()
@@ -416,6 +516,7 @@ impl ReadClassifier {
             })
             .collect();
         let absolutes = active_read_groups()
+            .chain(JAIL_ONLY_GROUPS)
             .flat_map(|group| group.entries)
             .chain(active_write_ask_groups().flat_map(|group| group.entries))
             .filter_map(|entry| match entry {
@@ -424,6 +525,7 @@ impl ReadClassifier {
             })
             .collect();
         Self {
+            jail: false,
             homes,
             absolutes,
             private,
@@ -449,7 +551,7 @@ impl ReadClassifier {
             label: PRIVATE_DIR_LABEL,
             matched: dir.display().to_string(),
         });
-        for group in active_read_groups() {
+        for group in self.groups() {
             for entry in group.entries {
                 if let Some(matched) = self.entry_matches(entry, path) {
                     best = stricter(
@@ -522,6 +624,27 @@ impl ReadClassifier {
                     && !except.iter().any(|e| names_equal(name, e)))
                 .then(|| name.to_string())
             }
+            HomeExcept {
+                dir,
+                open,
+                open_suffixes,
+            } => self.homes.iter().find_map(|home| {
+                let base = home.join(dir);
+                let rest = path.strip_prefix(&base).ok()?;
+                let mut parts = rest.components();
+                let first = parts.next().and_then(|c| c.as_os_str().to_str());
+                let opened = match first {
+                    Some(first) => {
+                        open.iter().any(|o| names_equal(first, o))
+                            || (parts.next().is_none()
+                                && open_suffixes
+                                    .iter()
+                                    .any(|suffix| fold(first).ends_with(&fold(suffix))))
+                    }
+                    None => false,
+                };
+                (!opened).then(|| format!("~/{dir}"))
+            }),
         }
     }
 }
@@ -1035,6 +1158,53 @@ mod tests {
     use super::*;
 
     // ---- Windows name folding (ADR 11 path_policy row) --------------------
+
+    #[test]
+    fn the_jail_list_closes_private_keys_but_not_tool_config() {
+        let home = home_dir().unwrap();
+        let jail = ReadClassifier::jail();
+        let files = ReadClassifier::new();
+        for closed in [
+            ".ssh/id_ed25519",
+            ".ssh/work.pem",
+            ".gnupg/pubring.kbx",
+            ".bash_history",
+        ] {
+            assert!(
+                jail.classify_lexical(&home.join(closed)).is_some(),
+                "{closed}"
+            );
+        }
+        for open in [
+            ".ssh/config",
+            ".ssh/known_hosts",
+            ".ssh/id_ed25519.pub",
+            ".aws/credentials",
+            ".kube/config",
+            ".npmrc",
+            ".zshrc",
+        ] {
+            assert!(jail.classify_lexical(&home.join(open)).is_none(), "{open}");
+        }
+        assert!(jail.classify_lexical(Path::new("/work/app/.env")).is_none());
+        // The file tools keep their full deny groups.
+        assert!(
+            files
+                .classify_lexical(&home.join(".aws/credentials"))
+                .is_some()
+        );
+        assert!(files.classify_lexical(&home.join(".ssh/config")).is_some());
+        assert!(
+            files
+                .classify_lexical(Path::new("/work/app/.env"))
+                .is_some()
+        );
+        // A public key nested deeper is not a direct `*.pub` entry.
+        assert!(
+            jail.classify_lexical(&home.join(".ssh/keys/a.pub"))
+                .is_some()
+        );
+    }
 
     #[test]
     fn folded_prefixes_match_whole_components_in_any_case() {
