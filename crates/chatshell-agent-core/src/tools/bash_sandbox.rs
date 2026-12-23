@@ -50,6 +50,9 @@ pub enum EscalationDecision {
     /// Restart the session with network access for the rest of it, then
     /// run the command again.
     AllowNetworkSession,
+    /// Run this command once more inside the sandbox with network (the
+    /// user saved a network rule for it); before a run, run it so.
+    RetryWithNetwork,
     /// Keep the sandboxed result.
     Deny,
     /// Keep the sandboxed result; the host reported the denial to the
@@ -496,6 +499,17 @@ fn blocked_what(kind: EscalationKind) -> &'static str {
 /// Result annotation: the user allowed network for the session.
 pub const NOTE_NETWORK_ALLOWED: &str = "[sandbox escalation: the user allowed network access for \
 the rest of this session. The shell was restarted, so earlier cd/export state is gone.]";
+
+/// Result annotation: the user allowed network for the session; the
+/// restarted shell kept its directory and exports.
+pub const NOTE_NETWORK_ALLOWED_KEPT: &str = "[sandbox escalation: the user allowed network access \
+for the rest of this session. The shell was restarted with its directory and exported variables \
+carried over.]";
+
+/// Result annotation: the user saved a network rule; the command ran once
+/// more with network.
+pub const NOTE_NETWORK_RULE_SAVED: &str = "[sandbox escalation: the user saved a rule allowing \
+network for this command; it ran again with network. Result below is from that run.]";
 
 /// Result annotation: the sandbox blocked the command and nobody approved
 /// an escape.
@@ -1315,6 +1329,35 @@ else:
         let out = run(&f.tool, LOOKUP).await;
         assert!(!out.contains("were not valid"), "{out}");
         assert!(out.contains("could not be found"), "{out}");
+    }
+
+    /// CX-19: an approved delta runs in a one-off jailed shell that
+    /// starts with the session's directory and exports and hands its own
+    /// back.
+    #[tokio::test]
+    async fn a_delta_run_keeps_the_session_directory_and_exports() {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
+            return;
+        };
+        std::fs::create_dir_all(f.root.join("sub")).unwrap();
+        run(&f.tool, "cd sub && export KEEP=kept-value").await;
+        let command = "echo \"in:$KEEP:$PWD\"; export ADDED=added-value; cd ..";
+        f.deltas.authorize(
+            command,
+            None,
+            ExecutionDelta {
+                network: true,
+                ..ExecutionDelta::default()
+            },
+        );
+        let out = run(&f.tool, command).await;
+        assert!(out.contains("in:kept-value:"), "{out}");
+        assert!(out.contains("/sub"), "{out}");
+        let out = run(&f.tool, "echo \"after:$KEEP:$ADDED:$PWD\"").await;
+        assert!(out.contains("after:kept-value:added-value:"), "{out}");
+        assert!(!out.contains("/sub"), "{out}");
+        // The session itself never had network.
+        assert!(!f.network.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

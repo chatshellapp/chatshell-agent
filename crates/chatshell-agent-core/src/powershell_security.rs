@@ -2506,6 +2506,36 @@ pub fn detect_egress(command: &str, edition: PsEdition) -> Option<String> {
 /// bash (`git push`). `None` when any command name is not provable, any
 /// .NET method is called, or the parse failed: such commands are never
 /// grant-coverable.
+/// The words of every command in `command`, name first (canonical,
+/// lowercase), for matching saved rules. `None` when any command cannot be
+/// read as literal words: a dynamic name or argument, a splat, `--%`, a
+/// .NET method call, or a parse failure. Script blocks contribute their
+/// commands.
+pub fn segment_words(command: &str, edition: PsEdition) -> Option<Vec<Vec<String>>> {
+    let analysis = analysis(command, edition);
+    if !analysis.ast_available || !analysis.calls.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for command in &analysis.commands {
+        match &command.name {
+            CommandName::Dynamic(_) => return None,
+            CommandName::ScriptBlock => continue,
+            CommandName::Literal { canonical, .. } => {
+                if command.stop_parsing || command.invocation != Invocation::Plain {
+                    return None;
+                }
+                let mut words = vec![canonical.clone()];
+                for word in command.native_words() {
+                    words.push(word?);
+                }
+                segments.push(words);
+            }
+        }
+    }
+    (!segments.is_empty()).then_some(segments)
+}
+
 pub fn grant_keys(command: &str, edition: PsEdition) -> Option<Vec<String>> {
     let analysis = analysis(command, edition);
     if !analysis.ast_available || !analysis.calls.is_empty() {

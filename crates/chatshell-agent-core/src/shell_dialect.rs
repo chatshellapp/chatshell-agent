@@ -166,6 +166,16 @@ pub fn detect_egress(dialect: ShellDialect, command: &str) -> Option<String> {
     }
 }
 
+/// The words of every command segment, for matching saved rules (see
+/// [`crate::cli_rules`]); `None` when the command cannot be read as plain
+/// words.
+pub fn segment_words(dialect: ShellDialect, command: &str) -> Option<Vec<Vec<String>>> {
+    match dialect {
+        ShellDialect::Bash => crate::cli_rules::bash_segment_words(command),
+        ShellDialect::PowerShell(edition) => powershell_security::segment_words(command, edition),
+    }
+}
+
 /// Grant keys of the command (without the `bash:` prefix); `None` when it
 /// cannot be keyed.
 pub fn grant_keys(dialect: ShellDialect, command: &str) -> Option<Vec<String>> {

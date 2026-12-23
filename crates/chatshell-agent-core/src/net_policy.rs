@@ -266,6 +266,32 @@ pub(crate) fn client_egress(base: &str, operands: &[&str]) -> Option<Vec<String>
     })
 }
 
+/// Whether `base` (a program name) is a general-purpose network client
+/// whose destination is named on the command line.
+pub fn is_network_client(base: &str) -> bool {
+    NETWORK_CLIENTS.iter().any(|(name, _, _)| *name == base)
+}
+
+/// The non-loopback destination hosts of one invocation of client `base`
+/// with `operands` (quotes removed). `None` when `base` is not a known
+/// client; `Some(None)` when the destination cannot be identified;
+/// `Some(Some(empty))` when the call stays on this machine.
+pub fn client_hosts(base: &str, operands: &[&str]) -> Option<Option<Vec<String>>> {
+    let (kind, value_options) = NETWORK_CLIENTS
+        .iter()
+        .find(|(name, _, _)| *name == base)
+        .map(|(_, kind, value_options)| (*kind, *value_options))?;
+    Some(
+        destination_hosts(kind, value_options, operands).map(|hosts| {
+            hosts
+                .into_iter()
+                .filter(|host| !is_loopback_host(host))
+                .map(|host| host.to_ascii_lowercase())
+                .collect()
+        }),
+    )
+}
+
 /// Host of a URL operand (`https://h/p`), for clients that take one.
 pub(crate) fn url_host(word: &str) -> Option<String> {
     http_host(word)

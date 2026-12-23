@@ -8,6 +8,7 @@ pub mod bash_ast;
 pub mod bash_security;
 pub mod blob_sync;
 pub mod citations;
+pub mod cli_rules;
 pub mod compaction;
 pub mod context_pruning;
 pub mod conversation;

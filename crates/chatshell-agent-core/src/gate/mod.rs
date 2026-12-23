@@ -18,6 +18,7 @@
 //! `auto` allow would. Denials become `ToolCallAction::Skip`, so the model
 //! receives the reason as the tool result and can adapt.
 
+use crate::cli_rules::{self, RuleStore, SavedRule};
 use crate::judgment::engine::{
     self as review_engine, Eligibility, JudgeModel, JudgeParams, Review, ReviewFailure,
     ReviewOutcome,
@@ -407,6 +408,9 @@ pub struct GateEnvironment {
     pub dialect: ShellDialect,
     /// The device's remembered grants, when the host keeps them.
     pub persistent: Option<PersistentGrantStore>,
+    /// The device's saved rules, when the host keeps them: read on every
+    /// call, and written by "Always allow" and "Never" on a card.
+    pub rules: Option<RuleStore>,
     /// The session's auto-review state (eligibility, denials, run-anyway).
     pub review: Arc<ReviewState>,
     /// Row ids for the turn's tool calls when the turn is recorded: the
@@ -433,6 +437,10 @@ pub enum ApprovalDecision {
     RetryUnsandboxed,
     /// Sandbox escalation: allow network for the rest of the session.
     AllowNetworkSession,
+    /// Save the card's proposed rules, then allow this call once.
+    AllowAlways,
+    /// Save the card's proposed deny rules, then deny this call.
+    DenyAlways,
 }
 
 impl ApprovalDecision {
@@ -444,6 +452,8 @@ impl ApprovalDecision {
             "deny" => Some(ApprovalDecision::Deny),
             "retry-unsandboxed" => Some(ApprovalDecision::RetryUnsandboxed),
             "allow-network-session" => Some(ApprovalDecision::AllowNetworkSession),
+            "allow-always" => Some(ApprovalDecision::AllowAlways),
+            "deny-always" => Some(ApprovalDecision::DenyAlways),
             _ => None,
         }
     }
@@ -634,6 +644,12 @@ impl PermissionGate {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
             dialect: self.environment.dialect,
+            rules: self
+                .environment
+                .rules
+                .as_ref()
+                .map(RuleStore::rule_set)
+                .unwrap_or_default(),
         }
     }
 
@@ -860,6 +876,16 @@ impl PermissionGate {
                     } else {
                         "run anyway".to_string()
                     };
+                } else if mode != PermissionMode::Yolo
+                    && let Some(command) = command
+                    && let Some(delta) = crate::permission::rule_delta(&ctx, args)
+                {
+                    // A saved rule covers what the command needs: open it
+                    // for this one run.
+                    source = format!("saved rule ({})", delta.describe());
+                    self.environment
+                        .deltas
+                        .authorize(command, bash_workdir(args), delta);
                 }
                 (CheckOutcome::Allow, source)
             }
@@ -872,8 +898,15 @@ impl PermissionGate {
                 // Classify only occurs in judged `auto`, which always has a
                 // judge; should that ever break, fail safe to a prompt.
                 None => {
-                    self.prompt(tool_name, args, request.subject, request.forced, None)
-                        .await
+                    self.prompt(
+                        tool_name,
+                        args,
+                        request.subject,
+                        request.forced,
+                        None,
+                        RuleProposals::default(),
+                    )
+                    .await
                 }
             },
             GateDecision::Prompt { subject, forced } => {
@@ -1094,7 +1127,8 @@ impl PermissionGate {
         let reason = review.outcome.model_reason();
         match &review.outcome {
             ReviewOutcome::Allow { verdict } => {
-                self.emit_marker(
+                let rules = self.marker_rule_proposals(ctx, tool_name, args, delta.as_ref());
+                self.emit_marker_with_rules(
                     tool_call_id,
                     tool_name,
                     args,
@@ -1103,6 +1137,7 @@ impl PermissionGate {
                     Some(verdict),
                     Some(review.duration),
                     false,
+                    rules_payload(&rules),
                 );
                 (CheckOutcome::Allow, source_of(verdict))
             }
@@ -1173,6 +1208,34 @@ impl PermissionGate {
         duration: Option<Duration>,
         suggest_mode_switch: bool,
     ) {
+        self.emit_marker_with_rules(
+            tool_call_id,
+            tool_name,
+            args,
+            kind,
+            decision_id,
+            verdict,
+            duration,
+            suggest_mode_switch,
+            Value::Null,
+        );
+    }
+
+    /// `emit_marker` plus the rules the marker's "Always allow" button
+    /// would save (`rules: {allow}`), or `null`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_marker_with_rules(
+        &self,
+        tool_call_id: Option<&str>,
+        tool_name: &str,
+        args: &Value,
+        kind: &str,
+        decision_id: Option<&str>,
+        verdict: Option<&crate::judgment::verdict::Verdict>,
+        duration: Option<Duration>,
+        suggest_mode_switch: bool,
+        rules: Value,
+    ) {
         (self.emitter)(
             AUTO_REVIEW_EVENT,
             json!({
@@ -1187,6 +1250,7 @@ impl PermissionGate {
                 "rationale": verdict.map(|v| v.rationale.as_str()),
                 "duration_ms": duration.map(|d| d.as_millis() as u64),
                 "suggest_mode_switch": suggest_mode_switch,
+                "rules": rules,
             }),
         );
     }
@@ -1252,7 +1316,12 @@ impl PermissionGate {
                 detail,
             }) if jailed_bash => {
                 let plan = escape_delta(args, ctx, None);
-                self.network_before_execution(args, subject, detail, plan)
+                let forced = ForcedPrompt {
+                    kind: ForcedPromptKind::Network,
+                    detail: detail.clone(),
+                };
+                let proposals = self.rule_proposals(ctx, tool_name, args, Some(&forced), None);
+                self.network_before_execution(args, subject, detail, plan, proposals)
                     .await
             }
             // Any other jailed bash card: a command flagged ahead of the
@@ -1265,7 +1334,130 @@ impl PermissionGate {
                     let need = crate::shell_request::network_need(ctx.dialect, args);
                     escape_delta(args, ctx, need.as_deref())
                 });
-                self.prompt(tool_name, args, subject, forced, plan).await
+                let proposals =
+                    self.rule_proposals(ctx, tool_name, args, forced.as_ref(), plan.as_ref());
+                self.prompt(tool_name, args, subject, forced, plan, proposals)
+                    .await
+            }
+        }
+    }
+
+    /// What "Always allow" and "Never" on a bash card would save (only
+    /// when the host keeps rules and bash is jailed). "Always allow" is
+    /// offered for network and out-of-root write escapes, never for a
+    /// security signal or running outside the sandbox (INV-CX-2).
+    /// An auto allow that opened the network for a jailed command offers
+    /// "Always allow network for …" on its marker, so the next run of the
+    /// same program needs no review. Nothing else is offered there.
+    fn marker_rule_proposals(
+        &self,
+        ctx: &GateContext,
+        tool_name: &str,
+        args: &Value,
+        delta: Option<&ExecutionDelta>,
+    ) -> RuleProposals {
+        let command = args.get("command").and_then(Value::as_str);
+        let (Some(_), true, "bash", Some(command), Some(delta)) = (
+            &self.environment.rules,
+            ctx.sandbox_available,
+            tool_name,
+            command,
+            delta,
+        ) else {
+            return RuleProposals::default();
+        };
+        if !delta.network || delta.unsandboxed {
+            return RuleProposals::default();
+        }
+        let suggested = crate::shell_request::DeclaredRequest::from_args(args).suggested_rule;
+        RuleProposals {
+            allow: cli_rules::propose_network_rules(ctx.dialect, command, &suggested),
+            deny: None,
+        }
+    }
+
+    fn rule_proposals(
+        &self,
+        ctx: &GateContext,
+        tool_name: &str,
+        args: &Value,
+        forced: Option<&ForcedPrompt>,
+        plan: Option<&EscapePlan>,
+    ) -> RuleProposals {
+        let command = args.get("command").and_then(Value::as_str);
+        let (Some(_), true, "bash", Some(command)) = (
+            &self.environment.rules,
+            ctx.sandbox_available,
+            tool_name,
+            command,
+        ) else {
+            return RuleProposals::default();
+        };
+        let deny = cli_rules::propose_deny_rules(ctx.dialect, command);
+        let allow = match forced.map(|forced| forced.kind) {
+            None | Some(ForcedPromptKind::Network) => {
+                let suggested =
+                    crate::shell_request::DeclaredRequest::from_args(args).suggested_rule;
+                let needs_network =
+                    forced.is_some() || plan.is_some_and(|plan| plan.network.is_some());
+                let roots = plan
+                    .and_then(|plan| plan.delta.as_ref())
+                    .map(|delta| delta.writable_roots.clone())
+                    .unwrap_or_default();
+                let unbounded = plan.is_some_and(|plan| !plan.unbounded.is_empty());
+                let mut rules: Vec<SavedRule> = Vec::new();
+                let mut complete = !unbounded;
+                if needs_network {
+                    match cli_rules::propose_network_rules(ctx.dialect, command, &suggested) {
+                        Some(found) => rules.extend(found),
+                        None => complete = false,
+                    }
+                }
+                if !roots.is_empty() {
+                    match cli_rules::propose_write_rules(&roots) {
+                        Some(found) => rules.extend(found),
+                        None => complete = false,
+                    }
+                }
+                (complete && !rules.is_empty()).then_some(rules)
+            }
+            Some(_) => None,
+        };
+        RuleProposals { allow, deny }
+    }
+
+    /// Proposals for a card after a sandboxed run was denied.
+    fn escalation_proposals(&self, request: &EscalationRequest) -> RuleProposals {
+        if self.environment.rules.is_none() {
+            return RuleProposals::default();
+        }
+        let dialect = self.environment.dialect;
+        RuleProposals {
+            allow: (request.kind == EscalationKind::Network)
+                .then(|| cli_rules::propose_network_rules(dialect, &request.command, &[]))
+                .flatten(),
+            deny: cli_rules::propose_deny_rules(dialect, &request.command),
+        }
+    }
+
+    /// Save `rules` to the device's rule store (a user action on a card).
+    async fn save_rules(&self, rules: &[SavedRule]) -> bool {
+        let Some(store) = self.environment.rules.clone() else {
+            return false;
+        };
+        let rules = rules.to_vec();
+        match tokio::task::spawn_blocking(move || store.add(&rules)).await {
+            Ok(Ok(saved)) => {
+                tracing::info!("🛡️ [rules] Saved {} rule(s) from a card", saved.len());
+                true
+            }
+            Ok(Err(err)) => {
+                tracing::warn!("🛡️ [rules] Could not save rules: {err:#}");
+                false
+            }
+            Err(err) => {
+                tracing::warn!("🛡️ [rules] Save task failed: {err}");
+                false
             }
         }
     }
@@ -1291,6 +1483,7 @@ impl PermissionGate {
         command: String,
         detail: String,
         plan: EscapePlan,
+        proposals: RuleProposals,
     ) -> (CheckOutcome, String) {
         let decision = self
             .escalation_card(
@@ -1302,9 +1495,27 @@ impl PermissionGate {
                 false,
                 Some(&plan),
                 Some(args),
+                proposals,
             )
             .await;
         match decision {
+            // A network rule was saved: this run gets network once, like
+            // every later run the rule covers.
+            EscalationDecision::RetryWithNetwork => {
+                let mut delta = plan.delta.clone().unwrap_or_default();
+                delta.network = true;
+                self.authorize_escape(
+                    args,
+                    &EscapePlan {
+                        delta: Some(delta),
+                        ..plan
+                    },
+                );
+                (
+                    CheckOutcome::Allow,
+                    "user: always allow (rule saved)".to_string(),
+                )
+            }
             EscalationDecision::AllowNetworkSession => {
                 if let Some(flag) = &self.environment.network_flag {
                     flag.store(true, Ordering::SeqCst);
@@ -1333,6 +1544,7 @@ impl PermissionGate {
         subject: String,
         forced: Option<ForcedPrompt>,
         escape: Option<EscapePlan>,
+        proposals: RuleProposals,
     ) -> (CheckOutcome, String) {
         // Forced prompts are about this specific call: never offer a
         // session grant or remembering for them. Neither for a jailed bash
@@ -1367,6 +1579,7 @@ impl PermissionGate {
                 "remember": remember.as_ref().map_or(Value::Null, scope_payload),
                 "escape": escape.as_ref().map_or(Value::Null, escape_payload),
                 "declared": if tool_name == "bash" { declared_payload(args) } else { Value::Null },
+                "rules": rules_payload(&proposals),
             }),
         );
         tracing::info!(
@@ -1393,12 +1606,45 @@ impl PermissionGate {
             ""
         };
         let decision = answer.map(|received| received.map(|answer| answer.decision));
-        if let (Ok(Ok(ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession)), Some(plan)) =
-            (&decision, &escape)
+        if let (
+            Ok(Ok(
+                ApprovalDecision::AllowOnce
+                | ApprovalDecision::AllowSession
+                | ApprovalDecision::AllowAlways,
+            )),
+            Some(plan),
+        ) = (&decision, &escape)
         {
             self.authorize_escape(args, plan);
         }
         match decision {
+            Ok(Ok(ApprovalDecision::AllowAlways)) => {
+                let saved = match &proposals.allow {
+                    Some(rules) => self.save_rules(rules).await,
+                    None => false,
+                };
+                (
+                    CheckOutcome::Allow,
+                    if saved {
+                        "user: always allow (rule saved)".to_string()
+                    } else {
+                        "user: allow once (no rule saved)".to_string()
+                    },
+                )
+            }
+            Ok(Ok(ApprovalDecision::DenyAlways)) => {
+                if let Some(rules) = &proposals.deny {
+                    self.save_rules(rules).await;
+                }
+                (
+                    CheckOutcome::Deny(
+                        "User denied this tool call and saved a rule to always deny it. Do not \
+                         retry it; ask the user how to proceed."
+                            .to_string(),
+                    ),
+                    "user: never (deny rule saved)".to_string(),
+                )
+            }
             Ok(Ok(ApprovalDecision::AllowOnce)) => (
                 CheckOutcome::Allow,
                 format!("user: allow once{remembered_note}"),
@@ -1454,7 +1700,9 @@ impl PermissionGate {
             self.report_jail_denial(&judge, &request);
             return EscalationDecision::Reported;
         }
-        self.escalation_card(request, true, None, None).await
+        let proposals = self.escalation_proposals(&request);
+        self.escalation_card(request, true, None, None, proposals)
+            .await
     }
 
     /// Show an escalation card. `retry_option` offers "run once outside
@@ -1467,6 +1715,7 @@ impl PermissionGate {
         retry_option: bool,
         escape: Option<&EscapePlan>,
         args: Option<&Value>,
+        proposals: RuleProposals,
     ) -> EscalationDecision {
         let (request_id, receiver) = self.registry.register(&self.conversation_id);
         let network = request.kind == EscalationKind::Network;
@@ -1492,6 +1741,7 @@ impl PermissionGate {
                 "escalation": { "network_option": network, "retry_option": retry_option },
                 "escape": escape.map_or(Value::Null, escape_payload),
                 "declared": args.map_or(Value::Null, declared_payload),
+                "rules": rules_payload(&proposals),
             }),
         );
         tracing::info!(
@@ -1508,6 +1758,25 @@ impl PermissionGate {
                     EscalationDecision::AllowNetworkSession,
                     "user: allow network this session",
                 ),
+                ApprovalDecision::AllowAlways if network && proposals.allow.is_some() => {
+                    if self
+                        .save_rules(proposals.allow.as_deref().unwrap_or_default())
+                        .await
+                    {
+                        (
+                            EscalationDecision::RetryWithNetwork,
+                            "user: always allow network (rule saved)",
+                        )
+                    } else {
+                        (EscalationDecision::Deny, "rule could not be saved")
+                    }
+                }
+                ApprovalDecision::DenyAlways => {
+                    if let Some(deny) = &proposals.deny {
+                        self.save_rules(deny).await;
+                    }
+                    (EscalationDecision::Deny, "user: never (deny rule saved)")
+                }
                 _ => (EscalationDecision::Deny, "user: deny"),
             },
             Ok(Err(_dropped)) => {
@@ -1650,6 +1919,21 @@ fn escape_payload(plan: &EscapePlan) -> Value {
         "network": plan.network,
         "outside": outside,
     })
+}
+
+/// What a card's "Always allow" and "Never" would save.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RuleProposals {
+    allow: Option<Vec<SavedRule>>,
+    deny: Option<Vec<SavedRule>>,
+}
+
+/// Wire shape of a card's rule proposals; `null` when it offers neither.
+fn rules_payload(proposals: &RuleProposals) -> Value {
+    if proposals.allow.is_none() && proposals.deny.is_none() {
+        return Value::Null;
+    }
+    json!({ "allow": proposals.allow, "deny": proposals.deny })
 }
 
 /// Wire shape of a shell call's declaration (`justification`, the

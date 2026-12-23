@@ -89,6 +89,8 @@ pub struct GateContext {
     /// The language of the bash tool's commands, from the platform's shell
     /// resolver (ADR 11, INV-PS-1): every bash analysis runs in it.
     pub dialect: ShellDialect,
+    /// The user's saved rules (network, write, deny) in force this turn.
+    pub rules: crate::cli_rules::RuleSet,
 }
 
 /// What an MCP server declares about one of its tools, and whether the
@@ -467,6 +469,58 @@ fn bash_forced_prompt(
     None
 }
 
+/// The reason a deny rule gives the model.
+fn rule_denial(rule: &crate::cli_rules::SavedRule) -> String {
+    let what = match &rule.path {
+        Some(path) if rule.prefix.is_empty() => path.clone(),
+        _ => format!("`{}`", rule.prefix_text()),
+    };
+    format!(
+        "The user's saved rules deny {what}. Do not retry it or work around it; ask the user \
+         if it is needed."
+    )
+}
+
+/// The writable roots saved write rules open for a jailed bash call whose
+/// writes land outside its roots; `None` when there are none or a target
+/// is not covered.
+pub fn rule_write_roots(ctx: &GateContext, args: &Value) -> Option<Vec<PathBuf>> {
+    let command = args.get("command").and_then(Value::as_str)?;
+    if ctx.rules.is_empty() {
+        return None;
+    }
+    let plan = crate::judgment::delta::escape_delta(args, ctx, None);
+    if !plan.unbounded.is_empty() {
+        return None;
+    }
+    let roots = plan.delta?.writable_roots;
+    ctx.rules.write_roots(ctx.dialect, command, &roots)
+}
+
+/// What saved rules open for one jailed bash call the gate allowed: the
+/// network when the command needs it and network rules cover it, and the
+/// write-rule folders for its out-of-root writes. `None` when no rule
+/// applies (or bash is not jailed).
+pub fn rule_delta(
+    ctx: &GateContext,
+    args: &Value,
+) -> Option<crate::tools::bash_sandbox::ExecutionDelta> {
+    let command = args.get("command").and_then(Value::as_str)?;
+    if !ctx.sandbox_available || ctx.rules.is_empty() {
+        return None;
+    }
+    let network = !ctx.network_allowed
+        && shell_request::network_need(ctx.dialect, args).is_some()
+        && ctx.rules.network_covers(ctx.dialect, command);
+    let writable_roots = rule_write_roots(ctx, args).unwrap_or_default();
+    let delta = crate::tools::bash_sandbox::ExecutionDelta {
+        network,
+        writable_roots,
+        unsandboxed: false,
+    };
+    (!delta.is_empty()).then_some(delta)
+}
+
 /// True when `path` (a file-tool argument) resolves inside `workspace`.
 ///
 /// Relative paths are joined onto the workspace first, as the file tools
@@ -655,6 +709,19 @@ pub fn resolve_in(
         let workdir = args.get("workdir").and_then(Value::as_str);
         let bash_cwd = ctx.bash_cwd(workdir);
         let cwd = bash_cwd.as_str();
+        // The user's deny rules: always denied, never judged, every mode.
+        // Relative words resolve against the call's directory, or the
+        // analysis root when that is unprovable.
+        let deny_cwd = cwd
+            .map(PathBuf::from)
+            .or_else(|| ctx.analysis_root().map(Path::to_path_buf))
+            .or_else(dirs::home_dir)
+            .unwrap_or_default();
+        if let Some(rule) = ctx.rules.denied_command(dialect, command, &deny_cwd) {
+            return GateDecision::Deny {
+                reason: rule_denial(rule),
+            };
+        }
         let analysis_root = ctx.analysis_root();
         // Deleting existing paths outside the workspace escalates in the
         // prompting modes; `yolo` is full access, so only the catastrophic
@@ -694,8 +761,11 @@ pub fn resolve_in(
             return GateDecision::Allow;
         }
         // The network grant only means something when a sandbox enforces
-        // the alternative; without one, egress always escalates.
-        let network_allowed = sandboxed && ctx.network_allowed;
+        // the alternative; without one, egress always escalates. A saved
+        // network rule covering the command counts as a grant for it (the
+        // gate opens the network for that one run, `rule_delta`).
+        let network_allowed =
+            sandboxed && (ctx.network_allowed || ctx.rules.network_covers(dialect, command));
         let scope = bash_security::AbsorbScope {
             sandboxed,
             roots: ctx.jail_roots(),
@@ -736,6 +806,7 @@ pub fn resolve_in(
         if sandboxed
             && !shell_dialect::outside_write_targets(dialect, command, analysis_root, cwd, &scratch)
                 .is_empty()
+            && rule_write_roots(ctx, args).is_none()
         {
             return escalation.matrix(command.to_string(), JudgmentSource::OutOfWorkspaceWrite);
         }
@@ -745,6 +816,25 @@ pub fn resolve_in(
             return GateDecision::Allow;
         }
         return escalation.matrix(command.to_string(), JudgmentSource::UnsandboxedBash);
+    }
+
+    // The user's path deny rules cover the file tools too.
+    let file_path = match tool_name {
+        "read" | "grep" | "glob" | "edit" | "write" => {
+            args.get("path").and_then(Value::as_str).map(PathBuf::from)
+        }
+        _ => None,
+    };
+    if let Some(path) = &file_path {
+        let absolute = match workspace {
+            Some(workspace) if path.is_relative() => workspace.join(path),
+            _ => path.clone(),
+        };
+        if let Some(rule) = ctx.rules.denied_path(&absolute) {
+            return GateDecision::Deny {
+                reason: rule_denial(rule),
+            };
+        }
     }
 
     // File writes: the write blocklist denies in every mode (the tool
@@ -869,7 +959,8 @@ pub fn resolve_in(
     if matches!(tool_name, "edit" | "write")
         && let Some(path) = args.get("path").and_then(Value::as_str)
         && let Some(resolved) = grant_keys::grant_path(path)
-        && grants.file_granted(FileTier::Write, &resolved)
+        && (grants.file_granted(FileTier::Write, &resolved)
+            || ctx.rules.file_write_covered(&resolved))
     {
         return GateDecision::Allow;
     }
@@ -1962,6 +2053,7 @@ mod tests {
             cwd_drifted: false,
             mcp_tool_hints: Default::default(),
             dialect: Default::default(),
+            rules: Default::default(),
         }
     }
 
@@ -2045,6 +2137,7 @@ mod tests {
             cwd_drifted: false,
             mcp_tool_hints: Default::default(),
             dialect: Default::default(),
+            rules: Default::default(),
         };
         assert_eq!(
             judged(&auto(&ctx, "write", json!({ "path": "notes.md" }))),
@@ -2482,6 +2575,76 @@ mod tests {
     }
 
     #[test]
+    fn deny_rules_deny_in_every_mode_and_cover_file_tools() {
+        use crate::cli_rules::{RuleSet, SavedRule};
+        let ws = temp_workspace();
+        let vault = ws.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let mut ctx = auto_ctx(&ws, true, true);
+        ctx.rules = RuleSet::new(vec![
+            SavedRule::deny_prefix(vec!["terraform".into(), "destroy".into()]),
+            SavedRule::deny_path(vault.display().to_string()),
+        ]);
+        for mode in [
+            PermissionMode::Ask,
+            PermissionMode::Auto,
+            PermissionMode::Yolo,
+        ] {
+            let decide = |tool: &str, args: Value| {
+                resolve_in(mode, &ctx, tool, &args, &SessionGrants::default())
+            };
+            assert!(matches!(
+                decide("bash", json!({ "command": "terraform destroy" })),
+                GateDecision::Deny { .. }
+            ));
+            assert!(matches!(
+                decide(
+                    "read",
+                    json!({ "path": vault.join("k").display().to_string() })
+                ),
+                GateDecision::Deny { .. }
+            ));
+            assert!(matches!(
+                decide("write", json!({ "path": "vault/new.txt", "content": "x" })),
+                GateDecision::Deny { .. }
+            ));
+        }
+    }
+
+    // Bash write targets are POSIX paths (as in `judgment::delta`'s tests).
+    #[cfg(unix)]
+    #[test]
+    fn write_rules_open_out_of_root_writes_and_file_tools() {
+        use crate::cli_rules::{RuleSet, SavedRule};
+        let ws = temp_workspace();
+        let shared = tempfile::tempdir_in(dirs::home_dir().unwrap()).unwrap();
+        let shared = shared.path().canonicalize().unwrap();
+        let mut ctx = auto_ctx(&ws, true, false);
+        let command = format!("cp a.txt {}/a.txt", shared.display());
+        let args = json!({ "command": command });
+        assert_eq!(
+            judged(&auto(&ctx, "bash", args.clone())),
+            Some(JudgmentSource::OutOfWorkspaceWrite)
+        );
+        ctx.rules = RuleSet::new(vec![SavedRule::write(shared.display().to_string(), vec![])]);
+        assert_eq!(auto(&ctx, "bash", args.clone()), GateDecision::Allow);
+        let delta = rule_delta(&ctx, &args).expect("roots delta");
+        assert_eq!(delta.writable_roots, vec![shared.clone()]);
+        assert!(!delta.network);
+        let write = json!({ "path": shared.join("b.md").display().to_string(), "content": "x" });
+        assert_eq!(
+            resolve_in(
+                PermissionMode::Ask,
+                &ctx,
+                "write",
+                &write,
+                &SessionGrants::default()
+            ),
+            GateDecision::Allow
+        );
+    }
+
+    #[test]
     fn grants_short_circuit_matrix_arms_but_not_forced_sources_in_auto() {
         let ws = temp_workspace();
         let ctx = auto_ctx(&ws, false, false);
@@ -2733,6 +2896,7 @@ mod tests {
             cwd_drifted: false,
             mcp_tool_hints: Default::default(),
             dialect: Default::default(),
+            rules: Default::default(),
         };
         Jail {
             _root: root,

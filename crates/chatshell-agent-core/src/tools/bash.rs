@@ -29,9 +29,10 @@ use crate::tool_fs::{Fs, StdFs};
 use crate::tools::bash_output::{Captured, OutputCapture, SpillTarget, spill_notice};
 use crate::tools::bash_sandbox::{
     BashSandbox, EscalationDecision, EscalationKind, EscalationRequest, ExecutionDelta,
-    NOTE_NETWORK_ALLOWED, NOTE_RETRIED_UNSANDBOXED, NOTE_RUN_ANYWAY_UNSANDBOXED,
-    NOTE_SANDBOX_UNAVAILABLE, detect_denial, detect_startup_failure, host_refusal, note_delta,
-    note_denied, note_host_refused, note_reported,
+    NOTE_NETWORK_ALLOWED, NOTE_NETWORK_ALLOWED_KEPT, NOTE_NETWORK_RULE_SAVED,
+    NOTE_RETRIED_UNSANDBOXED, NOTE_RUN_ANYWAY_UNSANDBOXED, NOTE_SANDBOX_UNAVAILABLE, detect_denial,
+    detect_startup_failure, host_refusal, note_delta, note_denied, note_host_refused,
+    note_reported,
 };
 use crate::tools::powershell_driver::{self, ProcessTree, PsRun, PsSession, RunError, ScriptPlan};
 use std::sync::atomic::Ordering;
@@ -943,29 +944,26 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
 
         // --- ensure session (respawned when the launch config changed) ---
         let launch = self.launch_spec(self.sandbox.as_ref(), delta.as_ref())?;
-        self.ensure_session(guard, &launch.spec).await?;
-        let mut notes: Vec<String> = launch.note.into_iter().collect();
+        let mut notes: Vec<String> = launch.note.clone().into_iter().collect();
         if let Some(delta) = &delta {
             notes.push(note_delta(delta));
         }
 
-        let result = self.run_in(guard, &effective_command, timeout).await;
-        self.publish_drift(guard.as_ref());
-        // A delta covers this one execution: respawn the session with its
-        // normal profile right away, so nothing started under the delta
-        // (background jobs included) keeps the wider access.
-        if delta.is_some() {
-            let restored = match self.launch() {
-                Ok(normal) => self.ensure_session(guard, &normal.spec).await.is_ok(),
-                Err(_) => false,
-            };
-            if !restored {
-                if let Some(mut session) = guard.take() {
-                    session.kill().await;
-                }
-                tracing::warn!("🛡️ [bash] Could not restore the sandbox profile; session dropped");
+        // A delta covers this one execution: it runs in a one-off jailed
+        // shell carrying the session's directory and exports (CX-19), so
+        // nothing started under the delta keeps the wider access and the
+        // persistent session keeps its state.
+        let result = match &delta {
+            Some(_) => {
+                self.run_one_off(guard, &launch.spec, &effective_command, timeout)
+                    .await
             }
-        }
+            None => {
+                self.ensure_session(guard, &launch.spec).await?;
+                self.run_in(guard, &effective_command, timeout).await
+            }
+        };
+        self.publish_drift(guard.as_ref());
         let mut cmd = match result {
             Ok(cmd) => cmd,
             Err(e) => {
@@ -1036,10 +1034,28 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
                         cmd = rerun?;
                         notes.push(NOTE_RETRIED_UNSANDBOXED.to_string());
                     }
+                    Some(EscalationDecision::RetryWithNetwork) => {
+                        let network = ExecutionDelta {
+                            network: true,
+                            ..ExecutionDelta::default()
+                        };
+                        let spec = self.launch_spec(Some(sandbox), Some(&network))?.spec;
+                        cmd = self
+                            .run_one_off(guard, &spec, &effective_command, timeout)
+                            .await?;
+                        self.publish_drift(guard.as_ref());
+                        notes.push(NOTE_NETWORK_RULE_SAVED.to_string());
+                    }
                     Some(EscalationDecision::AllowNetworkSession) => {
                         sandbox.network_allowed.store(true, Ordering::SeqCst);
                         let relaunch = self.launch()?;
+                        // Carry the directory and exports into the
+                        // relaunched session (CX-19).
+                        let state = self.capture_state(guard).await;
                         self.ensure_session(guard, &relaunch.spec).await?;
+                        if let Some(state) = &state {
+                            self.restore_state(guard, state).await;
+                        }
                         let rerun = self.run_in(guard, &effective_command, timeout).await;
                         self.publish_drift(guard.as_ref());
                         match rerun {
@@ -1049,7 +1065,11 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
                                 return Err(e);
                             }
                         }
-                        notes.push(NOTE_NETWORK_ALLOWED.to_string());
+                        notes.push(if state.is_some() {
+                            NOTE_NETWORK_ALLOWED_KEPT.to_string()
+                        } else {
+                            NOTE_NETWORK_ALLOWED.to_string()
+                        });
                     }
                     Some(EscalationDecision::Deny) => notes.push(note_denied(kind, true)),
                     Some(EscalationDecision::Reported) => notes.push(note_reported(kind)),
@@ -1080,6 +1100,44 @@ struct Launch {
     spec: SpawnSpec,
     sandboxed: bool,
     note: Option<String>,
+}
+
+/// Marker line before a state report ([`BashTool::capture_state`]).
+const STATE_MARKER: &str = "__CHATSHELL_SESSION_STATE__";
+/// How long a state report or restore may take.
+const STATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A bash session's working directory and exported variables, as the
+/// shell reported them (`export -p` output is shell code bash writes
+/// itself, safe to read back into bash).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionState {
+    cwd: String,
+    exports: String,
+}
+
+impl SessionState {
+    fn parse(output: &str) -> Option<Self> {
+        let rest = output.split_once(&format!("{STATE_MARKER}\n"))?.1;
+        let (cwd, exports) = rest.split_once('\n').unwrap_or((rest, ""));
+        if cwd.is_empty() {
+            return None;
+        }
+        Some(SessionState {
+            cwd: cwd.to_string(),
+            exports: exports.to_string(),
+        })
+    }
+
+    /// Shell code that applies this state: the exports (read-only names
+    /// fail quietly), then `cd` into the directory.
+    fn restore_script(&self) -> String {
+        format!(
+            "{{ {}\n}} >/dev/null 2>&1; cd -- '{}' 2>/dev/null; true",
+            self.exports.trim_end(),
+            self.cwd.replace('\'', "'\\''")
+        )
+    }
 }
 
 impl<S: ShellSpawner + Default> BashTool<S> {
@@ -1168,6 +1226,70 @@ impl<S: ShellSpawner + Default> BashTool<S> {
 
     /// Run one command in `slot`'s session, honoring the abort signal
     /// (abort kills the session and empties the slot).
+    /// Run `command` once in a throwaway shell launched with `spec` (a
+    /// widened jail), seeded with the persistent session's directory and
+    /// exported variables, then copy the directory and exports back into
+    /// the persistent session (CX-19). Without a readable state the
+    /// throwaway shell starts fresh and nothing is copied (INV-CX-8).
+    async fn run_one_off(
+        &self,
+        guard: &mut Option<BashSession<S::Shell>>,
+        spec: &SpawnSpec,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<CommandOutput, BashError> {
+        let before = self.capture_state(guard).await;
+        let mut once: Option<BashSession<S::Shell>> =
+            Some(BashSession::new(&self.spawner, spec.clone()).await?);
+        if let Some(state) = &before {
+            self.restore_state(&mut once, state).await;
+        }
+        let result = self.run_in(&mut once, command, timeout).await;
+        let after = match &result {
+            Ok(_) => self.capture_state(&mut once).await,
+            Err(_) => None,
+        };
+        if let Some(mut session) = once.take() {
+            session.kill().await;
+        }
+        if let Some(state) = &after {
+            let restored = match self.launch() {
+                Ok(normal) => self.ensure_session(guard, &normal.spec).await.is_ok(),
+                Err(_) => false,
+            };
+            if restored {
+                self.restore_state(guard, state).await;
+            }
+        }
+        result
+    }
+
+    /// The session's working directory and exported variables, read from
+    /// the shell itself; `None` without a live session or when the report
+    /// does not fit in memory.
+    async fn capture_state(
+        &self,
+        slot: &mut Option<BashSession<S::Shell>>,
+    ) -> Option<SessionState> {
+        if !slot.as_mut().is_some_and(BashSession::is_alive) {
+            return None;
+        }
+        let script = format!("printf '%s\\n%s\\n' '{STATE_MARKER}' \"$PWD\"; export -p");
+        let output = self.run_in(slot, &script, STATE_TIMEOUT).await.ok()?;
+        if output.exit_code != 0 || output.captured.spill.is_some() {
+            return None;
+        }
+        SessionState::parse(&output.captured.scan_text)
+    }
+
+    /// Apply `state` to the session: its exports, then its directory.
+    async fn restore_state(&self, slot: &mut Option<BashSession<S::Shell>>, state: &SessionState) {
+        let script = state.restore_script();
+        if let Err(err) = self.run_in(slot, &script, STATE_TIMEOUT).await {
+            tracing::warn!("🖥️ [bash] Could not carry the session state over: {err}");
+        }
+    }
+
     async fn run_in(
         &self,
         slot: &mut Option<BashSession<S::Shell>>,
@@ -1308,6 +1430,26 @@ impl<S: ShellSpawner + Default> BashTool<S> {
                         .await?;
                     run = rerun;
                     notes.push(NOTE_RETRIED_UNSANDBOXED.to_string());
+                }
+                Some(EscalationDecision::RetryWithNetwork) => {
+                    // Each PowerShell call is its own process: a network
+                    // delta for the rerun is all a one-off run needs.
+                    let network = ExecutionDelta {
+                        network: true,
+                        ..ExecutionDelta::default()
+                    };
+                    let (rerun, _) = self
+                        .run_powershell(
+                            session,
+                            command,
+                            workdir,
+                            Some(sandbox),
+                            Some(&network),
+                            timeout,
+                        )
+                        .await?;
+                    run = rerun;
+                    notes.push(NOTE_NETWORK_RULE_SAVED.to_string());
                 }
                 Some(EscalationDecision::AllowNetworkSession) => {
                     sandbox.network_allowed.store(true, Ordering::SeqCst);

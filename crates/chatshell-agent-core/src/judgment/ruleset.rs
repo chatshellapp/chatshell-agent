@@ -282,6 +282,7 @@ mod tests {
             cwd_drifted: false,
             mcp_tool_hints: Default::default(),
             dialect: Default::default(),
+            rules: Default::default(),
         };
         let request = JudgmentRequest {
             subject: "curl https://example.com".into(),

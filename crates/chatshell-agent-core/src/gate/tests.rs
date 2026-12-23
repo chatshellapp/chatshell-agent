@@ -1,4 +1,5 @@
 use super::*;
+use crate::cli_rules::{RuleStore, SavedRule};
 use crate::permission::resolve;
 
 /// Captured (event, payload) pairs.
@@ -724,6 +725,15 @@ fn jailed_ask_fixture_with(
     workspace: PathBuf,
     deltas: ExecutionDeltas,
 ) -> Fixture {
+    jailed_ask_fixture_with_rules(network, workspace, deltas, None)
+}
+
+fn jailed_ask_fixture_with_rules(
+    network: Arc<AtomicBool>,
+    workspace: PathBuf,
+    deltas: ExecutionDeltas,
+    rules: Option<RuleStore>,
+) -> Fixture {
     let registry = ApprovalRegistry::new();
     let grants: GrantStore = Arc::new(Mutex::new(HashMap::new()));
     let (emitter, captured) = test_emitter();
@@ -744,6 +754,7 @@ fn jailed_ask_fixture_with(
             mcp_tool_hints: Default::default(),
             dialect: Default::default(),
             persistent: None,
+            rules,
             review: Default::default(),
             call_ids: None,
         },
@@ -929,6 +940,16 @@ fn judged_fixture_with(
     sandbox: bool,
     workspace: Option<PathBuf>,
 ) -> JudgedFixture {
+    judged_fixture_with_rules(conversation, judge, sandbox, workspace, None)
+}
+
+fn judged_fixture_with_rules(
+    conversation: &str,
+    judge: Arc<ScriptedJudge>,
+    sandbox: bool,
+    workspace: Option<PathBuf>,
+    rules: Option<RuleStore>,
+) -> JudgedFixture {
     let log_dir = tempfile::tempdir().unwrap();
     let log = DecisionLog::new(log_dir.path().join("decisions.db"));
     let posture = Posture {
@@ -968,6 +989,7 @@ fn judged_fixture_with(
             mcp_tool_hints: Default::default(),
             dialect: Default::default(),
             persistent: None,
+            rules,
             review: Default::default(),
             call_ids: None,
         },
@@ -1930,4 +1952,169 @@ async fn a_declared_network_need_shows_the_network_card_with_its_justification()
         "Sync with the service"
     );
     assert!(flag.load(Ordering::SeqCst));
+}
+
+// ---- Saved rules ------------------------------------------------------
+
+fn rule_store() -> (tempfile::TempDir, RuleStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RuleStore::new(dir.path().join(crate::cli_rules::STORE_FILE_NAME));
+    (dir, store)
+}
+
+#[tokio::test]
+async fn a_saved_network_rule_runs_the_command_with_network_silently() {
+    let (_dir, store) = rule_store();
+    store
+        .add(&[SavedRule::network(vec!["gh".into()], None)])
+        .unwrap();
+    let deltas = ExecutionDeltas::default();
+    let f = jailed_ask_fixture_with_rules(
+        Arc::new(AtomicBool::new(false)),
+        std::env::temp_dir(),
+        deltas.clone(),
+        Some(store),
+    );
+    let args = json!({ "command": "gh pr list", "network": true });
+    assert_eq!(f.gate.check("bash", &args).await, CheckOutcome::Allow);
+    assert!(requested_payloads(&f.captured).is_empty());
+    let delta = deltas.take("gh pr list", None).expect("network delta");
+    assert!(delta.network && !delta.unsandboxed);
+    // Undeclared and undetected: nothing to open, nothing authorized.
+    assert_eq!(
+        f.gate
+            .check("bash", &json!({ "command": "gh pr list" }))
+            .await,
+        CheckOutcome::Allow
+    );
+    assert!(deltas.take("gh pr list", None).is_none());
+}
+
+#[tokio::test]
+async fn always_allow_on_the_network_card_saves_a_rule_and_opens_this_run() {
+    let (_dir, store) = rule_store();
+    let deltas = ExecutionDeltas::default();
+    let network = Arc::new(AtomicBool::new(false));
+    let f = jailed_ask_fixture_with_rules(
+        network.clone(),
+        std::env::temp_dir(),
+        deltas.clone(),
+        Some(store.clone()),
+    );
+    let args = json!({
+        "command": "npm install left-pad",
+        "network": true,
+        "justification": "Install the dependency",
+    });
+    let task = tokio::spawn({
+        let gate = f.gate.clone();
+        let args = args.clone();
+        async move { gate.check("bash", &args).await }
+    });
+    answer_when_prompted(&f.registry, &f.captured, ApprovalDecision::AllowAlways, 0).await;
+    assert_eq!(task.await.unwrap(), CheckOutcome::Allow);
+    let payload = requested_payloads(&f.captured)[0].clone();
+    assert_eq!(
+        payload["rules"]["allow"][0]["prefix"],
+        json!(["npm", "install"])
+    );
+    assert_eq!(
+        payload["rules"]["deny"][0]["prefix"],
+        json!(["npm", "install"])
+    );
+    // Saved, this run opened, the session flag untouched.
+    let saved = store.load().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].prefix, vec!["npm", "install"]);
+    assert!(deltas.take("npm install left-pad", None).unwrap().network);
+    assert!(!network.load(Ordering::SeqCst));
+    // The next run of a covered command needs no card.
+    assert_eq!(
+        f.gate
+            .check(
+                "bash",
+                &json!({ "command": "npm install zod", "network": true })
+            )
+            .await,
+        CheckOutcome::Allow
+    );
+    assert_eq!(requested_payloads(&f.captured).len(), 1);
+}
+
+#[tokio::test]
+async fn never_on_a_card_saves_a_deny_rule() {
+    let (_dir, store) = rule_store();
+    let f = jailed_ask_fixture_with_rules(
+        Arc::new(AtomicBool::new(false)),
+        std::env::temp_dir(),
+        ExecutionDeltas::default(),
+        Some(store.clone()),
+    );
+    let args = json!({ "command": "curl https://example.com" });
+    let task = tokio::spawn({
+        let gate = f.gate.clone();
+        let args = args.clone();
+        async move { gate.check("bash", &args).await }
+    });
+    answer_when_prompted(&f.registry, &f.captured, ApprovalDecision::DenyAlways, 0).await;
+    assert!(matches!(task.await.unwrap(), CheckOutcome::Deny(_)));
+    assert_eq!(
+        store.load().unwrap()[0].kind,
+        crate::cli_rules::RuleKind::Deny
+    );
+    // Denied from now on without a card.
+    let again = f.gate.check("bash", &args).await;
+    assert!(matches!(again, CheckOutcome::Deny(reason) if reason.contains("saved rules")));
+    assert_eq!(requested_payloads(&f.captured).len(), 1);
+}
+
+#[tokio::test]
+async fn outside_and_security_cards_never_offer_always_allow() {
+    let (_dir, store) = rule_store();
+    let f = jailed_ask_fixture_with_rules(
+        Arc::new(AtomicBool::new(false)),
+        std::env::temp_dir(),
+        ExecutionDeltas::default(),
+        Some(store),
+    );
+    for args in [
+        json!({ "command": "open -a Preview x.pdf", "sandbox": "outside" }),
+        json!({ "command": "echo $(whoami)" }),
+    ] {
+        let index = requested_payloads(&f.captured).len();
+        let task = tokio::spawn({
+            let gate = f.gate.clone();
+            let args = args.clone();
+            async move { gate.check("bash", &args).await }
+        });
+        answer_when_prompted(&f.registry, &f.captured, ApprovalDecision::Deny, index).await;
+        task.await.unwrap();
+        let payload = requested_payloads(&f.captured)[index].clone();
+        assert!(payload["rules"]["allow"].is_null(), "{payload}");
+    }
+}
+
+#[tokio::test]
+async fn an_auto_network_allow_offers_a_rule_on_its_marker() {
+    let (_dir, store) = rule_store();
+    let workspace = tempfile::tempdir().unwrap();
+    let f = judged_fixture_with_rules(
+        "conv-r1",
+        ScriptedJudge::new(vec![JUDGE_ALLOW, JUDGE_ALLOW]),
+        true,
+        Some(workspace.path().to_path_buf()),
+        Some(store),
+    );
+    let command = "curl https://example.com/notes";
+    assert_eq!(
+        f.gate.check_call(Some("r1"), "bash", &bash(command)).await,
+        CheckOutcome::Allow
+    );
+    let marker = markers(&f.captured)[0].clone();
+    assert_eq!(marker["kind"], "allowed");
+    let allow = marker["rules"]["allow"].as_array().expect("proposed rules");
+    assert_eq!(allow.len(), 1);
+    assert_eq!(allow[0]["kind"], "network");
+    assert_eq!(allow[0]["prefix"], json!(["curl"]));
+    assert_eq!(allow[0]["host"], "example.com");
 }
