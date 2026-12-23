@@ -548,6 +548,10 @@ pub struct PermissionGate {
     emitter: PermissionEmitter,
     timeout: Duration,
     environment: GateEnvironment,
+    /// Held while a call escalates (a prompt or an auto-mode judgment), so
+    /// calls that run side by side escalate one at a time: the host shows
+    /// at most one approval card per conversation.
+    escalation: tokio::sync::Mutex<()>,
 }
 
 impl PermissionGate {
@@ -609,6 +613,7 @@ impl PermissionGate {
             emitter,
             timeout,
             environment: GateEnvironment::default(),
+            escalation: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -822,7 +827,19 @@ impl PermissionGate {
             // Both modes allow this call: no need to probe the judge yet.
             None => (PermissionMode::Ask, None),
         };
-        let decision = resolve_in(mode, &ctx, tool_name, args, &grants);
+        let mut decision = resolve_in(mode, &ctx, tool_name, args, &grants);
+        // One escalation at a time. A call that waited decides again: an
+        // approval granted meanwhile may now cover it.
+        let _escalation = if matches!(
+            decision,
+            GateDecision::Prompt { .. } | GateDecision::Classify(_)
+        ) {
+            let guard = self.escalation.lock().await;
+            decision = resolve_in(mode, &ctx, tool_name, args, &self.grants_snapshot());
+            Some(guard)
+        } else {
+            None
+        };
         let (outcome, source) = match decision {
             GateDecision::Allow => {
                 let mut source = allow_source(mode, &ctx, tool_name, args).to_string();
@@ -889,9 +906,9 @@ impl PermissionGate {
 
     /// Start the reviews of a finished model turn's tool calls at once.
     ///
-    /// rig runs a turn's tool calls one by one, and each would otherwise
-    /// wait for the previous call's review and execution before its own
-    /// review starts. A review reads no tool output — only the transcript
+    /// rig runs a turn's tool calls that may change something one by one,
+    /// and each would otherwise wait for the previous call's review and
+    /// execution before its own review starts. A review reads no tool output — only the transcript
     /// (history plus the tool inputs decided so far) and the call's
     /// request — so every call's review inputs are known when the turn
     /// finishes. Each is started now; the call's gate uses it only if its
@@ -1720,8 +1737,8 @@ impl PermissionHook {
 }
 
 impl AgentHook for PermissionHook {
-    /// The model's turn is complete and its tool calls are about to run
-    /// one by one: settle the turn's mode if they need it (the deferred
+    /// The model's turn is complete and its tool calls are about to run:
+    /// settle the turn's mode if they need it (the deferred
     /// judge's probe), then start their reviews together.
     fn on_model_turn_finished(
         &self,

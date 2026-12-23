@@ -31,6 +31,8 @@ rand = "0.8"
 scraper = "0.18"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "gzip", "deflate", "brotli", "zstd"] }
 rig = { version = "0.47.2", default-features = false, features = ["reqwest", "derive", "agent"] }
+# The `rig` facade does not re-export tool footprints (`Touches`, `Scope`).
+rig-core = { version = "0.47.2", default-features = false }
 # Default features pull in server-side dependencies; TLS comes from our own
 # reqwest features (the HTTP client is built by us and handed to rmcp).
 rmcp = { version = "3.11", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }

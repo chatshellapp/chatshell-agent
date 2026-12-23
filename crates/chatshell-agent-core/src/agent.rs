@@ -217,11 +217,7 @@ pub fn build_agent(
     if let Some(progress) = extras.progress {
         builder = builder.add_hook(progress);
     }
-    if extras.tools.is_empty() {
-        Ok(builder.build())
-    } else {
-        Ok(builder.dynamic_tools(extras.tools).build())
-    }
+    Ok(crate::tool_concurrency::register(builder, extras.tools).build())
 }
 
 pub(crate) fn build_messages(

@@ -205,9 +205,9 @@ fn is_turn_limit_end(error: &PromptError) -> bool {
     }
 }
 
-/// Tool calls of one model call that may run at once. Hosts and the
-/// permission gate rely on one: see [`run_turn`].
-pub const TOOL_CONCURRENCY: usize = 1;
+/// Tool calls of one model call that may run at once. Only calls whose
+/// footprints do not conflict share the slots: see [`run_turn`].
+pub const TOOL_CONCURRENCY: usize = crate::tool_concurrency::MAX_PARALLEL_TOOL_CALLS;
 
 macro_rules! stream_error {
     ($errors:expr, $($arg:tt)*) => {
@@ -238,12 +238,16 @@ pub async fn run_turn(
         .prompt(prompt)
         .history(history)
         .max_turns(options.max_turns)
-        // One call at a time, in call order: the permission gate holds at
-        // most one approval per turn, each host shows one approval card per
-        // conversation, and tools such as bash and write act on the same
-        // workspace. rig's default is the same; it is set here so a change
-        // of default cannot run calls side by side.
-        .tool_concurrency(TOOL_CONCURRENCY);
+        // Calls that only read (web, files, skills, MCP catalogs) run side
+        // by side; any other call, such as bash or write acting on the
+        // workspace, waits for every earlier call and holds back every
+        // later one, so it runs alone and in call order
+        // (`tool_concurrency::footprint`). Approvals stay one at a time:
+        // the permission gate escalates one call at a time. Results still
+        // reach the model and the hosts in call order, once the reply's
+        // calls have all settled.
+        .tool_concurrency(TOOL_CONCURRENCY)
+        .ordered_by_footprint(true);
     if let Some(hook) = limit::FinalCallHook::for_budget(options.max_turns) {
         request = request.add_hook(hook);
     }

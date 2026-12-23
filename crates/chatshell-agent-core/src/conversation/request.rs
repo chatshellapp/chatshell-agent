@@ -116,12 +116,7 @@ pub fn agent_with_tooling(
     hook: ToolProgressHook,
     tools: Vec<DynamicTool>,
 ) -> Agent {
-    let builder = builder.add_hook(hook);
-    if tools.is_empty() {
-        builder.build()
-    } else {
-        builder.dynamic_tools(tools).build()
-    }
+    crate::tool_concurrency::register(builder.add_hook(hook), tools).build()
 }
 
 async fn run_with_agent(
