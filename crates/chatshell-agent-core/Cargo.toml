@@ -58,6 +58,7 @@ htmd.workspace = true
 rmcp = { workspace = true, features = ["transport-child-process"] }
 readability.workspace = true
 rig.workspace = true
+rig-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 scraper.workspace = true

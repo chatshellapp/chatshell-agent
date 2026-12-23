@@ -771,10 +771,10 @@ impl rig::tool::Tool for OverlapTool {
     }
 }
 
-/// The permission gate and every host's approval card assume one call
-/// runs at a time.
+/// A tool that states no footprint may change anything, so its calls run
+/// one at a time.
 #[tokio::test]
-async fn the_calls_of_one_reply_run_one_at_a_time() {
+async fn calls_of_a_tool_without_a_footprint_run_one_at_a_time() {
     let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let model = scripted_model(vec![
         vec![
@@ -794,5 +794,127 @@ async fn the_calls_of_one_reply_run_one_at_a_time() {
     let (result, _) = record_agent(agent).await;
     result.expect("the turn succeeds");
     assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(TOOL_CONCURRENCY, 1);
+}
+
+/// What the tools of a reply did, in the order they did it.
+type Steps = Arc<Mutex<Vec<(&'static str, String)>>>;
+
+/// A dynamic tool named `name` that logs its start and end and waits a
+/// moment between them, answering with its name.
+fn logged_tool(name: &str, steps: &Steps) -> rig::tool::DynamicTool {
+    let tool = name.to_string();
+    let steps = steps.clone();
+    rig::tool::DynamicTool::new(
+        rig::message::ToolName::new(name).expect("a tool name"),
+        "Wait a moment",
+        json!({ "type": "object", "properties": {} }),
+        move |_args| {
+            let tool = tool.clone();
+            let steps = steps.clone();
+            Box::pin(async move {
+                steps.lock().unwrap().push(("start", tool.clone()));
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                steps.lock().unwrap().push(("end", tool.clone()));
+                Ok(rig::tool::ToolOutput::text(tool))
+            })
+        },
+    )
+}
+
+/// Run one reply calling `names` in order (call ids `c1`, `c2`, ...), each
+/// tool registered as the turn registers tools.
+async fn run_reply(names: &[&str]) -> (Vec<(&'static str, String)>, Vec<TurnEvent>) {
+    let steps = Steps::default();
+    let mut reply: Vec<MockEvent> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| tool_call_event(&format!("c{}", i + 1), name, json!({})))
+        .collect();
+    reply.push(final_event());
+    let model = scripted_model(vec![reply, vec![text_event("ok"), final_event()]]);
+    let mut unique: Vec<&str> = names.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    let tools = unique
+        .iter()
+        .map(|name| logged_tool(name, &steps))
+        .collect();
+    let agent = crate::tool_concurrency::register(AgentBuilder::new(model), tools).build();
+    let (result, events) = record_agent(agent).await;
+    result.expect("the turn succeeds");
+    let steps = steps.lock().unwrap().clone();
+    (steps, events)
+}
+
+/// The most calls running at once.
+fn most_at_once(steps: &[(&'static str, String)]) -> usize {
+    let mut running = 0usize;
+    let mut most = 0;
+    for (step, _) in steps {
+        if *step == "start" {
+            running += 1;
+            most = most.max(running);
+        } else {
+            running -= 1;
+        }
+    }
+    most
+}
+
+fn step(kind: &'static str, tool: &str) -> (&'static str, String) {
+    (kind, tool.to_string())
+}
+
+#[tokio::test]
+async fn read_only_calls_of_one_reply_run_together() {
+    let (steps, _) = run_reply(&["web_search", "web_fetch", "read", "web_search"]).await;
+    assert_eq!(most_at_once(&steps), 4, "{steps:?}");
+}
+
+#[tokio::test]
+async fn a_call_that_may_change_anything_runs_alone_in_call_order() {
+    let (steps, _) = run_reply(&["web_search", "web_fetch", "bash", "read", "grep"]).await;
+    // The two reads before bash run together and both end before it
+    // starts; bash ends before the reads after it start.
+    let bash_start = steps
+        .iter()
+        .position(|s| *s == step("start", "bash"))
+        .unwrap();
+    let bash_end = steps
+        .iter()
+        .position(|s| *s == step("end", "bash"))
+        .unwrap();
+    assert_eq!(bash_end, bash_start + 1, "bash ran alone: {steps:?}");
+    assert_eq!(most_at_once(&steps[..bash_start]), 2, "{steps:?}");
+    assert_eq!(most_at_once(&steps[bash_end + 1..]), 2, "{steps:?}");
+    for tool in ["web_search", "web_fetch"] {
+        let end = steps.iter().position(|s| *s == step("end", tool)).unwrap();
+        assert!(end < bash_start, "{tool} ends before bash: {steps:?}");
+    }
+    for tool in ["read", "grep"] {
+        let start = steps
+            .iter()
+            .position(|s| *s == step("start", tool))
+            .unwrap();
+        assert!(start > bash_end, "{tool} starts after bash: {steps:?}");
+    }
+}
+
+#[tokio::test]
+async fn unknown_tools_run_one_at_a_time() {
+    let (steps, _) = run_reply(&["some_platform_tool", "write", "some_platform_tool"]).await;
+    assert_eq!(most_at_once(&steps), 1, "{steps:?}");
+}
+
+#[tokio::test]
+async fn results_of_calls_run_together_arrive_in_call_order() {
+    let (_, events) = run_reply(&["web_fetch", "web_search", "read"]).await;
+    let completed: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            TurnEvent::ToolCallCompleted { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed, ["c1", "c2", "c3"]);
 }

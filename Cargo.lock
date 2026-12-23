@@ -1084,6 +1084,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.4",
  "rig",
+ "rig-core",
  "rmcp",
  "rusqlite",
  "scraper",

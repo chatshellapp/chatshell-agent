@@ -161,6 +161,49 @@ async fn allow_session_caches_grant() {
     assert!(matches!(task.await.unwrap(), CheckOutcome::Deny(_)));
 }
 
+/// Read-only calls run side by side, and some of them still prompt (a
+/// fetch into a private network): their cards come one at a time.
+#[tokio::test]
+async fn a_second_card_waits_until_the_first_is_answered() {
+    let f = fixture(PermissionMode::Ask);
+    let fetch = |url: &'static str| {
+        let gate = f.gate.clone();
+        tokio::spawn(async move { gate.check("web_fetch", &json!({ "url": url })).await })
+    };
+    let first = fetch("http://192.168.1.10/a");
+    let second = fetch("http://192.168.1.11/b");
+    let deadline = std::time::Instant::now() + PROMPT_WAIT;
+    while requested_payloads(&f.captured).is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no approval card");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Give the second call every chance to ask too.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(requested_payloads(&f.captured).len(), 1);
+    assert_eq!(f.registry.pending_count(), 1);
+    answer_when_prompted(&f.registry, &f.captured, ApprovalDecision::Deny, 0).await;
+    answer_when_prompted(&f.registry, &f.captured, ApprovalDecision::Deny, 1).await;
+    assert!(matches!(first.await.unwrap(), CheckOutcome::Deny(_)));
+    assert!(matches!(second.await.unwrap(), CheckOutcome::Deny(_)));
+}
+
+/// A call that waited for another's card decides again: the session grant
+/// that card minted covers it, so it never asks.
+#[tokio::test]
+async fn a_grant_from_one_card_covers_a_waiting_call() {
+    let f = fixture(PermissionMode::Ask);
+    let run = || {
+        let gate = f.gate.clone();
+        tokio::spawn(async move { gate.check("bash", &bash("git status")).await })
+    };
+    let first = run();
+    let second = run();
+    answer_when_prompted(&f.registry, &f.captured, ApprovalDecision::AllowSession, 0).await;
+    assert_eq!(first.await.unwrap(), CheckOutcome::Allow);
+    assert_eq!(second.await.unwrap(), CheckOutcome::Allow);
+    assert_eq!(requested_payloads(&f.captured).len(), 1);
+}
+
 #[tokio::test]
 async fn allow_session_mcp_grants_only_that_server_tool() {
     let f = fixture(PermissionMode::Ask);

@@ -67,6 +67,7 @@ pub mod sync_pass;
 pub mod sync_schema;
 pub mod thinking;
 pub mod tokenizer;
+pub mod tool_concurrency;
 pub mod tool_definitions;
 pub mod tool_fs;
 pub mod tool_images;
