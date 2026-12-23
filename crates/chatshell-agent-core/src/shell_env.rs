@@ -441,6 +441,9 @@ pub struct BashEnvConfig {
     /// (`Enter-VsDevShell`) when capturing the environment.
     #[serde(default)]
     pub vs_dev_shell: bool,
+    /// Which shell the bash tool runs (Windows: the PowerShell edition).
+    #[serde(default)]
+    pub shell: crate::shell_resolver::ShellChoice,
 }
 
 impl BashEnvConfig {

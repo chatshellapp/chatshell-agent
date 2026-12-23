@@ -88,25 +88,7 @@ pub fn edition_of(program: &Path) -> PsEdition {
 /// runs it in the OS sandbox (selects an unpackaged PowerShell). `None`
 /// when Windows has no PowerShell: the tool is not registered.
 pub fn platform_shell(sandboxed: bool) -> Option<ShellProfile> {
-    if !cfg!(windows) {
-        return Some(ShellProfile::Bash);
-    }
-    let system_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
-    let program_files = std::env::var_os("ProgramFiles")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("C:\\Program Files"));
-    let candidates = Candidates {
-        pwsh_install: program_files.join("PowerShell").join("7").join("pwsh.exe"),
-        system_powershell: system_root
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe"),
-    };
-    resolve_windows(&path_lookup, &|path| path.is_file(), &candidates, sandboxed)
-        .map(ShellProfile::powershell)
+    resolve_shell(&ShellChoice::Auto, sandboxed).0
 }
 
 /// The fixed install locations the ladder falls back to.
@@ -225,6 +207,339 @@ fn run_version_probe(program: &Path, timeout: Duration) -> Option<String> {
     valid.then_some(text)
 }
 
+/// The user's shell choice (Settings > Permissions > Shell), kept per
+/// device with the shell environment settings.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ShellChoice {
+    /// Today's ladder: bash on macOS and Linux; `pwsh`, then Windows
+    /// PowerShell, on Windows.
+    #[default]
+    Auto,
+    /// Windows: PowerShell 7 (`pwsh.exe`).
+    #[serde(rename = "powershell7")]
+    PowerShell7,
+    /// Windows: Windows PowerShell 5.1 (`powershell.exe`).
+    #[serde(rename = "windows_powershell")]
+    WindowsPowerShell,
+    /// Windows: a PowerShell executable at `path` (`pwsh.exe` or
+    /// `powershell.exe`).
+    Custom { path: String },
+}
+
+/// Why a custom shell path is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ShellChoiceError {
+    #[error("Only PowerShell can be chosen: the file must be pwsh.exe or powershell.exe")]
+    NotPowerShell,
+    #[error("The shell path must be absolute")]
+    NotAbsolute,
+    #[error("This shell can only be chosen on Windows")]
+    WrongPlatform,
+}
+
+impl ShellChoice {
+    /// Whether this choice can be saved on this platform (a missing file
+    /// is allowed: it falls back to Auto with a note).
+    pub fn validate(&self) -> Result<(), ShellChoiceError> {
+        match self {
+            ShellChoice::Auto => Ok(()),
+            _ if !cfg!(windows) => Err(ShellChoiceError::WrongPlatform),
+            ShellChoice::PowerShell7 | ShellChoice::WindowsPowerShell => Ok(()),
+            ShellChoice::Custom { path } => validate_custom(path, true),
+        }
+    }
+}
+
+/// A custom PowerShell path: absolute, named `pwsh.exe` or
+/// `powershell.exe` (`bash.exe`, `cmd.exe` and the rest are refused).
+fn validate_custom(path: &str, windows: bool) -> Result<(), ShellChoiceError> {
+    let name = path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(name.as_str(), "pwsh.exe" | "powershell.exe") {
+        return Err(ShellChoiceError::NotPowerShell);
+    }
+    let absolute = if windows {
+        let bytes = path.as_bytes();
+        (bytes.len() > 2 && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/'))
+            || path.starts_with("\\\\")
+    } else {
+        path.starts_with('/')
+    };
+    if !absolute {
+        return Err(ShellChoiceError::NotAbsolute);
+    }
+    Ok(())
+}
+
+/// The shell a choice resolved to, with what happened on the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolution {
+    pub program: Option<PathBuf>,
+    /// Plain-language notes for Settings: a Store package swapped under
+    /// the sandbox, a missing choice that fell back to Auto.
+    pub notes: Vec<String>,
+}
+
+/// Resolve `choice` on Windows. Explicit choices get the Store-package
+/// swap under a sandbox too (an unpackaged install of the same edition);
+/// a choice that cannot be found falls back to Auto, with a note.
+pub fn resolve_windows_choice(
+    choice: &ShellChoice,
+    lookup: &dyn Fn(&str) -> Vec<PathBuf>,
+    exists: &dyn Fn(&Path) -> bool,
+    candidates: &Candidates,
+    sandboxed: bool,
+) -> Resolution {
+    let mut notes = Vec::new();
+    let auto = |notes: &mut Vec<String>| {
+        let program = resolve_windows(lookup, exists, candidates, sandboxed);
+        if sandboxed
+            && let Some(unsandboxed) = resolve_windows(lookup, exists, candidates, false)
+            && Some(&unsandboxed) != program.as_ref()
+            && is_store_powershell(&unsandboxed)
+        {
+            notes.push(format!(
+                "{} is a Microsoft Store package, which cannot run inside the sandbox; \
+                 sandboxed commands use {} instead.",
+                unsandboxed.display(),
+                program
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "no PowerShell".into())
+            ));
+        }
+        program
+    };
+    // One edition: `PATH` hits, then the fixed install; the Store swap
+    // keeps the edition when an unpackaged copy exists.
+    let edition = |name: &str, fixed: &Path, notes: &mut Vec<String>| {
+        let hits: Vec<PathBuf> = lookup(name)
+            .into_iter()
+            .chain(exists(fixed).then(|| fixed.to_path_buf()))
+            .collect();
+        let first = hits.first().cloned()?;
+        if !sandboxed || !is_store_powershell(&first) {
+            return Some(first);
+        }
+        let swapped = hits.into_iter().find(|p| !is_store_powershell(p));
+        notes.push(match &swapped {
+            Some(swapped) => format!(
+                "{} is a Microsoft Store package, which cannot run inside the sandbox; \
+                 sandboxed commands use {} instead.",
+                first.display(),
+                swapped.display()
+            ),
+            None => format!(
+                "{} is a Microsoft Store package, which cannot run inside the sandbox.",
+                first.display()
+            ),
+        });
+        swapped
+    };
+    let chosen = match choice {
+        ShellChoice::Auto => {
+            return Resolution {
+                program: auto(&mut notes),
+                notes,
+            };
+        }
+        ShellChoice::PowerShell7 => edition("pwsh.exe", &candidates.pwsh_install, &mut notes),
+        ShellChoice::WindowsPowerShell => {
+            edition("powershell.exe", &candidates.system_powershell, &mut notes)
+        }
+        ShellChoice::Custom { path } => {
+            let path = PathBuf::from(path);
+            if validate_custom(&path.to_string_lossy(), true).is_err() || !exists(&path) {
+                None
+            } else if sandboxed && is_store_powershell(&path) {
+                notes.push(format!(
+                    "{} is a Microsoft Store package, which cannot run inside the sandbox.",
+                    path.display()
+                ));
+                None
+            } else {
+                Some(path)
+            }
+        }
+    };
+    match chosen {
+        Some(program) => Resolution {
+            program: Some(program),
+            notes,
+        },
+        None => {
+            notes.push(format!(
+                "The chosen shell ({}) was not found or cannot be used; new sessions use \
+                 Automatic instead.",
+                choice_label(choice)
+            ));
+            Resolution {
+                program: auto(&mut notes),
+                notes,
+            }
+        }
+    }
+}
+
+fn choice_label(choice: &ShellChoice) -> String {
+    match choice {
+        ShellChoice::Auto => "Automatic".into(),
+        ShellChoice::PowerShell7 => "PowerShell 7".into(),
+        ShellChoice::WindowsPowerShell => "Windows PowerShell 5.1".into(),
+        ShellChoice::Custom { path } => path.clone(),
+    }
+}
+
+/// The Windows install locations.
+fn windows_candidates() -> Candidates {
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+    let program_files = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\Program Files"));
+    Candidates {
+        pwsh_install: program_files.join("PowerShell").join("7").join("pwsh.exe"),
+        system_powershell: system_root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe"),
+    }
+}
+
+/// The bash tool's shell under `choice`, with resolution notes. `None`
+/// profile when Windows has no usable PowerShell.
+pub fn resolve_shell(choice: &ShellChoice, sandboxed: bool) -> (Option<ShellProfile>, Vec<String>) {
+    if !cfg!(windows) {
+        return (Some(ShellProfile::Bash), Vec::new());
+    }
+    let resolution = resolve_windows_choice(
+        choice,
+        &path_lookup,
+        &|path| path.is_file(),
+        &windows_candidates(),
+        sandboxed,
+    );
+    (
+        resolution.program.map(ShellProfile::powershell),
+        resolution.notes,
+    )
+}
+
+/// What Settings and the model are told about the shell.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellInfo {
+    /// `bash`, `PowerShell`, `Windows PowerShell`.
+    pub name: String,
+    pub version: Option<String>,
+    /// The executable, when it was found.
+    pub path: Option<String>,
+    /// Commands run in the OS sandbox.
+    pub sandboxed: bool,
+    pub notes: Vec<String>,
+}
+
+impl ShellInfo {
+    /// `bash 5.2.37 — /opt/homebrew/bin/bash — sandboxed`.
+    pub fn summary(&self) -> String {
+        let mut parts = vec![match &self.version {
+            Some(version) => format!("{} {version}", self.name),
+            None => self.name.clone(),
+        }];
+        if let Some(path) = &self.path {
+            parts.push(path.clone());
+        }
+        parts.push(
+            if self.sandboxed {
+                "sandboxed"
+            } else {
+                "not sandboxed"
+            }
+            .into(),
+        );
+        parts.join(" \u{2014} ")
+    }
+}
+
+/// Describe `profile`. Bash is looked up on `path_var` (the `PATH` its
+/// session gets) and its version probed once per path.
+pub fn shell_info(
+    profile: &ShellProfile,
+    sandboxed: bool,
+    path_var: Option<&str>,
+    notes: Vec<String>,
+) -> ShellInfo {
+    match profile {
+        ShellProfile::Bash => {
+            let program = path_var.and_then(|path| {
+                std::env::split_paths(path)
+                    .map(|dir| dir.join("bash"))
+                    .find(|candidate| candidate.is_file())
+            });
+            let version = program.as_deref().and_then(probe_bash_version);
+            ShellInfo {
+                name: "bash".into(),
+                version,
+                path: program.map(|p| p.display().to_string()),
+                sandboxed,
+                notes,
+            }
+        }
+        ShellProfile::PowerShell {
+            program,
+            edition,
+            version,
+        } => ShellInfo {
+            name: match edition {
+                PsEdition::Core => "PowerShell".into(),
+                PsEdition::Desktop => "Windows PowerShell".into(),
+            },
+            version: version.clone(),
+            path: Some(program.display().to_string()),
+            sandboxed,
+            notes,
+        },
+    }
+}
+
+/// `5.2.37` from `bash --version`, probed once per path.
+fn probe_bash_version(program: &Path) -> Option<String> {
+    static CACHE: LazyLock<Mutex<HashMap<PathBuf, Option<String>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(program) {
+        return hit.clone();
+    }
+    let version = std::process::Command::new(program)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .and_then(|output| parse_bash_version(&String::from_utf8_lossy(&output.stdout)));
+    CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(program.to_path_buf(), version.clone());
+    version
+}
+
+/// `GNU bash, version 5.2.37(1)-release (aarch64-apple-darwin24.0)` ->
+/// `5.2.37`.
+fn parse_bash_version(text: &str) -> Option<String> {
+    let rest = text.lines().next()?.split("version ").nth(1)?;
+    let version: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    (!version.is_empty()).then_some(version)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +656,152 @@ mod tests {
         assert_eq!(profile.display_name(), "PowerShell 7.4.6");
         assert_eq!(profile.dialect(), ShellDialect::PowerShell(PsEdition::Core));
         assert_eq!(ShellProfile::Bash.dialect(), ShellDialect::Bash);
+    }
+
+    fn choose(
+        choice: ShellChoice,
+        path: &[(&str, &[&str])],
+        fixed: &[&str],
+        sandboxed: bool,
+    ) -> Resolution {
+        let lookup = |name: &str| {
+            path.iter()
+                .filter(|(n, _)| *n == name)
+                .flat_map(|(_, hits)| hits.iter().map(PathBuf::from))
+                .collect()
+        };
+        let exists = |p: &Path| fixed.iter().any(|f| Path::new(f) == p);
+        resolve_windows_choice(&choice, &lookup, &exists, &candidates(), sandboxed)
+    }
+
+    const SYSTEM_PS: &str = "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+    const PWSH: &str = "C:/Program Files/PowerShell/7/pwsh.exe";
+
+    #[test]
+    fn each_choice_picks_its_edition() {
+        let fixed = &[SYSTEM_PS, PWSH];
+        assert_eq!(
+            choose(ShellChoice::Auto, &[], fixed, false).program,
+            Some(PathBuf::from(PWSH))
+        );
+        assert_eq!(
+            choose(ShellChoice::WindowsPowerShell, &[], fixed, false).program,
+            Some(PathBuf::from(SYSTEM_PS))
+        );
+        assert_eq!(
+            choose(ShellChoice::PowerShell7, &[], fixed, false).program,
+            Some(PathBuf::from(PWSH))
+        );
+        let custom = "D:/tools/pwsh.exe";
+        let resolution = choose(
+            ShellChoice::Custom {
+                path: custom.into(),
+            },
+            &[],
+            &[SYSTEM_PS, custom],
+            false,
+        );
+        assert_eq!(resolution.program, Some(PathBuf::from(custom)));
+        assert!(resolution.notes.is_empty());
+    }
+
+    #[test]
+    fn a_missing_choice_falls_back_to_auto_with_a_note() {
+        let resolution = choose(ShellChoice::PowerShell7, &[], &[SYSTEM_PS], false);
+        assert_eq!(resolution.program, Some(PathBuf::from(SYSTEM_PS)));
+        assert!(resolution.notes[0].contains("PowerShell 7"));
+        let resolution = choose(
+            ShellChoice::Custom {
+                path: "D:/gone/pwsh.exe".into(),
+            },
+            &[],
+            &[SYSTEM_PS],
+            false,
+        );
+        assert_eq!(resolution.program, Some(PathBuf::from(SYSTEM_PS)));
+        assert!(resolution.notes[0].contains("D:/gone/pwsh.exe"));
+    }
+
+    #[test]
+    fn explicit_choices_swap_store_packages_under_a_sandbox() {
+        let store = "C:/Users/me/AppData/Local/Microsoft/WindowsApps/pwsh.exe";
+        let path: &[(&str, &[&str])] = &[("pwsh.exe", &[store])];
+        let unsandboxed = choose(ShellChoice::PowerShell7, path, &[PWSH], false);
+        assert_eq!(unsandboxed.program, Some(PathBuf::from(store)));
+        let sandboxed = choose(ShellChoice::PowerShell7, path, &[PWSH], true);
+        assert_eq!(sandboxed.program, Some(PathBuf::from(PWSH)));
+        assert!(sandboxed.notes[0].contains("Microsoft Store"));
+        // Auto names the swap too.
+        let auto = choose(ShellChoice::Auto, path, &[SYSTEM_PS], true);
+        assert_eq!(auto.program, Some(PathBuf::from(SYSTEM_PS)));
+        assert!(auto.notes[0].contains("Microsoft Store"));
+    }
+
+    #[test]
+    fn custom_paths_must_be_powershell() {
+        assert_eq!(validate_custom("C:\\tools\\pwsh.exe", true), Ok(()));
+        assert_eq!(validate_custom("C:/x/PowerShell.exe", true), Ok(()));
+        assert_eq!(
+            validate_custom("C:\\Program Files\\Git\\bin\\bash.exe", true),
+            Err(ShellChoiceError::NotPowerShell)
+        );
+        assert_eq!(
+            validate_custom("C:\\Windows\\System32\\cmd.exe", true),
+            Err(ShellChoiceError::NotPowerShell)
+        );
+        assert_eq!(
+            validate_custom("pwsh.exe", true),
+            Err(ShellChoiceError::NotAbsolute)
+        );
+    }
+
+    #[test]
+    fn bash_versions_and_summaries_read_plainly() {
+        assert_eq!(
+            parse_bash_version("GNU bash, version 5.2.37(1)-release (aarch64-apple-darwin24.0)\n"),
+            Some("5.2.37".into())
+        );
+        assert_eq!(parse_bash_version("garbage"), None);
+        let info = ShellInfo {
+            name: "bash".into(),
+            version: Some("5.2.37".into()),
+            path: Some("/opt/homebrew/bin/bash".into()),
+            sandboxed: true,
+            notes: Vec::new(),
+        };
+        assert_eq!(
+            info.summary(),
+            "bash 5.2.37 \u{2014} /opt/homebrew/bin/bash \u{2014} sandboxed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_is_found_on_the_session_path() {
+        let info = shell_info(
+            &ShellProfile::Bash,
+            false,
+            Some("/bin:/usr/bin"),
+            Vec::new(),
+        );
+        assert_eq!(info.name, "bash");
+        assert!(info.path.is_some_and(|p| p.ends_with("/bash")));
+        assert!(info.version.is_some());
+    }
+
+    #[test]
+    fn shell_choices_serialize_as_tagged_objects() {
+        assert_eq!(
+            serde_json::to_value(ShellChoice::Custom {
+                path: "C:/x/pwsh.exe".into()
+            })
+            .unwrap(),
+            serde_json::json!({ "kind": "custom", "path": "C:/x/pwsh.exe" })
+        );
+        assert_eq!(
+            serde_json::from_value::<ShellChoice>(serde_json::json!({ "kind": "powershell7" }))
+                .unwrap(),
+            ShellChoice::PowerShell7
+        );
     }
 }
