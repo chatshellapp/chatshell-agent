@@ -2426,11 +2426,16 @@ pub(crate) fn redirects_absorbable(
     true
 }
 
-/// The classifier warning that still applies to `command` under `scope`
-/// (ADR 09 §1): contained redirect and heredoc-newline warnings are
-/// absorbed, every other warning re-emits. `None` when nothing remains.
-/// The approval gate and the bash tool's output annotation both use this,
-/// so a silent gate never meets a loud result.
+// Two readers (audit, CX-26). The strict reader is the tree-sitter AST
+// (`bash_ast`): parse errors, substitutions, an unreadable command name.
+// The loose readers are the string scans (`split_compound_command`,
+// `strip_safe_wrappers`, the validators, `dynamic_code`). Allow decisions
+// (grant keys, saved network and write rules, absorption) are consulted
+// only after the strict reader parsed the command and no unabsorbed
+// warning remains, so a loose reader can only add prompts, never remove
+// one. Tests: `grants_never_cover_what_the_strict_reader_flags`
+// (permission.rs) and `a_jail_absorbs_contained_structure_but_not_unanalysable_commands`.
+
 /// Whether a jail contains the command's [`WarningKind::Contained`]
 /// structure: the command name is readable and no segment runs code built
 /// at run time (ADR 09 amendment: inside the jail only unanalysable
@@ -2498,6 +2503,12 @@ pub fn dynamic_code(command: &str) -> bool {
     })
 }
 
+/// The classifier warning that still applies to `command` under `scope`
+/// (ADR 09 §1, as amended): contained redirects, heredoc newlines and
+/// [`WarningKind::Contained`] structure are absorbed in a jail, every other
+/// warning re-emits. `None` when nothing remains. The approval gate and the
+/// bash tool's output annotation both use this, so a silent gate never
+/// meets a loud result.
 pub fn effective_warning(
     command: &str,
     classification: &CommandClassification,

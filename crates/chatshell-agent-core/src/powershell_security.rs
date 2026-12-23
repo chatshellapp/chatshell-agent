@@ -1842,6 +1842,19 @@ fn classify(command: &str, edition: PsEdition, analysis: &PsAnalysis) -> Command
             "[security notice] Command contains Unicode dashes or quotes, which PowerShell treats as parameter markers and quotes",
         );
     }
+    // `#requires` is read before the script runs (module loads, elevation
+    // with `-RunAsAdministrator`, edition checks) and the analysis does not
+    // model it: the script is not understood.
+    if command.lines().any(|line| {
+        line.trim_start()
+            .get(..9)
+            .is_some_and(|head| head.eq_ignore_ascii_case("#requires"))
+    }) {
+        warn(
+            WarningKind::Other,
+            "[security notice] Script uses #requires, which loads modules or demands elevation before it runs",
+        );
+    }
     for redirect in &analysis.redirects {
         if redirect.shape != RedirectShape::FdDup {
             warn(
@@ -2821,6 +2834,51 @@ mod tests {
         assert!(warned("Remove-Item \u{2013}Recurse x"));
     }
 
+    /// Every typographic quote and dash PowerShell reads as a quote or a
+    /// parameter marker makes the script not understood, and a jail never
+    /// absorbs it.
+    #[test]
+    fn each_typographic_quote_and_dash_is_never_understood() {
+        let ws = tempfile::tempdir().unwrap();
+        let jailed = AbsorbScope {
+            sandboxed: true,
+            roots: vec![ws.path().to_path_buf()],
+            cwd: bash_security::BashCwd {
+                path: Some(ws.path().to_path_buf()),
+                trusted: true,
+            },
+        };
+        for c in [
+            '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2013}', '\u{2014}', '\u{2015}',
+        ] {
+            let command = format!("Write-Output {c}x{c}");
+            let classification = classify_command(&command, PsEdition::Core);
+            assert!(
+                matches!(classification.verdict, SecurityVerdict::Warn(_)),
+                "U+{:04X}",
+                c as u32
+            );
+            assert!(
+                effective_warning(&command, PsEdition::Core, &classification, &jailed).is_some(),
+                "U+{:04X} absorbed",
+                c as u32
+            );
+        }
+    }
+
+    #[test]
+    fn requires_statements_are_never_understood() {
+        for script in [
+            "#requires -RunAsAdministrator\nGet-ChildItem",
+            "#Requires -Modules Az\nGet-AzContext",
+            "  #REQUIRES -Version 7\nGet-Date",
+        ] {
+            assert!(warned(script), "{script:?}");
+        }
+        assert!(!warned("# requires nothing, a comment\nGet-Date"));
+        assert!(!warned("Get-Date # not #requires at line start"));
+    }
+
     // ---- write and deletion targets ----------------------------------------
 
     fn spelled_writes(command: &str) -> Vec<String> {
@@ -3112,5 +3170,59 @@ mod tests {
             k("cargo build && cargo test"),
             Some(vec!["cargo build".into(), "cargo test".into()])
         );
+    }
+
+    /// PowerShell's own parser as an oracle (`windows11`, `--ignored`):
+    /// whenever our analysis reports a parsed script, PowerShell parses it
+    /// without errors too.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn powershell_parser_agrees_on_parsed_scripts() {
+        let scripts = [
+            "Get-ChildItem -Recurse | Where-Object { $_.Length -gt 1kb }",
+            "$x = 1; if ($x -eq 1) { 'one' } else { 'other' }",
+            "Set-Content -Path out.txt -Value 'x'",
+            "& 'C:\\Program Files\\Git\\cmd\\git.exe' status",
+            "Get-Process | Sort-Object CPU -Descending | Select-Object -First 5",
+            "@'\nhere\n'@ | Out-File notes.txt",
+            "foreach ($f in Get-ChildItem *.txt) { $f.Name }",
+        ];
+        let program = crate::shell_resolver::platform_shell(false)
+            .and_then(|profile| match profile {
+                crate::shell_resolver::ShellProfile::PowerShell { program, .. } => Some(program),
+                _ => None,
+            })
+            .expect("PowerShell");
+        for script in scripts {
+            let ours = classify_command(script, crate::shell_resolver::edition_of(&program));
+            if !ours.ast_available {
+                continue;
+            }
+            let probe = "$e = $null; [void][System.Management.Automation.Language.Parser]::\
+                 ParseInput([Console]::In.ReadToEnd(), [ref]$null, [ref]$e); $e.Count";
+            let mut child = std::process::Command::new(&program)
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    probe,
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            let errors = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            assert_eq!(errors, "0", "{script}");
+        }
     }
 }
