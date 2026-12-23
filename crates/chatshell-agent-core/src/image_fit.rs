@@ -8,11 +8,16 @@
 //! transparency and the PNG fits, otherwise JPEG at decreasing quality,
 //! then smaller dimensions, until it fits [`MAX_BASE64_BYTES`].
 //!
+//! An EXIF orientation (phone cameras store pixels sideways and tag the
+//! rotation) is applied to the pixels: re-encoding drops the tag, and
+//! providers do not all honor it, so such an image never passes through.
+//!
 //! Used by the read tool for inline image results and by hosts for
 //! attached images. The desktop frontend applies the same limits at attach
 //! time (`src/lib/image-fit.ts`) so oversized images never cross IPC.
 
-use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader};
+use image::metadata::Orientation;
+use image::{DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader};
 use std::io::Cursor;
 
 /// Longest side sent to a provider.
@@ -88,17 +93,19 @@ pub fn fit_image(bytes: &[u8]) -> Result<FittedImage, String> {
     let format = reader
         .format()
         .ok_or_else(|| "unknown image format".to_string())?;
-    let (width, height) = reader
-        .into_dimensions()
+    // Reads the header (and EXIF) only; pixels are decoded below if needed.
+    let mut decoder = reader
+        .into_decoder()
         .map_err(|e| format!("unreadable image: {e}"))?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let upright = orientation == Orientation::NoTransforms;
+    let (width, height) = displayed_dimensions(decoder.dimensions(), orientation);
 
-    if (width as u64) * (height as u64) < MIN_PIXELS {
-        return upscale_tiny(bytes, format, width, height);
-    }
-
-    if let Some(mime) = provider_format(format)
+    if upright
+        && let Some(mime) = provider_format(format)
         && width.max(height) <= MAX_SIDE
         && bytes.len() <= MAX_ENCODED_BYTES
+        && (width as u64) * (height as u64) >= MIN_PIXELS
     {
         return Ok(FittedImage {
             bytes: bytes.to_vec(),
@@ -109,8 +116,14 @@ pub fn fit_image(bytes: &[u8]) -> Result<FittedImage, String> {
         });
     }
 
-    let image = image::load_from_memory_with_format(bytes, format)
-        .map_err(|e| format!("could not decode image: {e}"))?;
+    let mut image =
+        DynamicImage::from_decoder(decoder).map_err(|e| format!("could not decode image: {e}"))?;
+    image.apply_orientation(orientation);
+
+    if (width as u64) * (height as u64) < MIN_PIXELS {
+        return upscale_tiny(&image);
+    }
+
     let has_alpha = image.color().has_alpha();
 
     let mut side = width.max(height).min(MAX_SIDE);
@@ -144,18 +157,12 @@ pub fn fit_image(bytes: &[u8]) -> Result<FittedImage, String> {
 /// Upscale an image below [`MIN_PIXELS`] by the smallest whole factor that
 /// reaches it. Nearest-neighbor keeps icons and pixel art crisp; PNG keeps
 /// it lossless (the result is tiny either way).
-fn upscale_tiny(
-    bytes: &[u8],
-    format: ImageFormat,
-    width: u32,
-    height: u32,
-) -> Result<FittedImage, String> {
+fn upscale_tiny(image: &DynamicImage) -> Result<FittedImage, String> {
+    let (width, height) = image.dimensions();
     let pixels = (width as u64) * (height as u64);
     if pixels == 0 {
         return Err("image has no pixels".to_string());
     }
-    let image = image::load_from_memory_with_format(bytes, format)
-        .map_err(|e| format!("could not decode image: {e}"))?;
     let mut factor: u32 = 2;
     while pixels * (factor as u64).pow(2) < MIN_PIXELS {
         factor += 1;
@@ -163,6 +170,17 @@ fn upscale_tiny(
     let (w, h) = (width * factor, height * factor);
     let scaled = image.resize_exact(w, h, image::imageops::FilterType::Nearest);
     Ok(fitted(encode_png(&scaled)?, "image/png", w, h))
+}
+
+/// Width and height as displayed once `orientation` is applied.
+fn displayed_dimensions((w, h): (u32, u32), orientation: Orientation) -> (u32, u32) {
+    match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (h, w),
+        _ => (w, h),
+    }
 }
 
 fn fitted(bytes: Vec<u8>, mime: &str, width: u32, height: u32) -> FittedImage {
@@ -226,6 +244,67 @@ mod tests {
         out.extend_from_slice(&chunk);
         out.extend_from_slice(&png[33..]);
         out
+    }
+
+    /// A JPEG of `image` tagged with EXIF `orientation` (an APP1 segment
+    /// holding a one-entry little-endian TIFF IFD, inserted after SOI).
+    fn jpeg_with_orientation(image: DynamicImage, orientation: u16) -> Vec<u8> {
+        let jpeg = encode(image, ImageFormat::Jpeg);
+        let mut tiff = b"II*\0".to_vec();
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD offset
+        tiff.extend_from_slice(&1u16.to_le_bytes()); // one entry
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_le_bytes()); // count
+        tiff.extend_from_slice(&orientation.to_le_bytes());
+        tiff.extend_from_slice(&[0, 0]); // value padding
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // no next IFD
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend_from_slice(&tiff);
+        let mut out = jpeg[..2].to_vec();
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn exif_orientation_is_applied_to_the_pixels() {
+        // Stored landscape 64x32: left half red, right half blue. Tag 6
+        // (rotate 90 clockwise) displays it portrait with red on top.
+        let stored = RgbImage::from_fn(64, 32, |x, _| {
+            if x < 32 {
+                Rgb([255, 0, 0])
+            } else {
+                Rgb([0, 0, 255])
+            }
+        });
+        let tagged = jpeg_with_orientation(DynamicImage::ImageRgb8(stored), 6);
+        let fitted = fit_image(&tagged).unwrap();
+        assert!(fitted.changed, "a rotated image must not pass through");
+        assert_eq!((fitted.width, fitted.height), (32, 64));
+        let decoded = image::load_from_memory(&fitted.bytes).unwrap().to_rgb8();
+        assert_eq!(decoded.dimensions(), (32, 64));
+        let top = decoded.get_pixel(16, 8);
+        let bottom = decoded.get_pixel(16, 56);
+        assert!(
+            top[0] > 200 && top[2] < 60,
+            "top should be red, got {top:?}"
+        );
+        assert!(
+            bottom[2] > 200 && bottom[0] < 60,
+            "bottom should be blue, got {bottom:?}"
+        );
+    }
+
+    #[test]
+    fn upright_exif_tag_still_passes_through() {
+        let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(64, 32, Rgb([9, 9, 9])));
+        let tagged = jpeg_with_orientation(image, 1);
+        let fitted = fit_image(&tagged).unwrap();
+        assert!(!fitted.changed);
+        assert_eq!(fitted.bytes, tagged);
     }
 
     #[test]
