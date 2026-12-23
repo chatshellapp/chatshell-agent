@@ -2079,7 +2079,7 @@ async fn outside_and_security_cards_never_offer_always_allow() {
     );
     for args in [
         json!({ "command": "open -a Preview x.pdf", "sandbox": "outside" }),
-        json!({ "command": "echo $(whoami)" }),
+        json!({ "command": "eval \"$(whoami)\"" }),
     ] {
         let index = requested_payloads(&f.captured).len();
         let task = tokio::spawn({

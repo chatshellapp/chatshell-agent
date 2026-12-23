@@ -80,6 +80,7 @@ pub mod translation;
 pub mod types;
 pub mod video;
 pub mod visual_output;
+pub mod warn_harness;
 pub mod web_fetch;
 pub mod web_fetch_chain;
 pub mod web_search;

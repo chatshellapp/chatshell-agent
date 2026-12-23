@@ -186,7 +186,9 @@ pub enum ForcedPromptKind {
     /// A fetch targets a private or local network address.
     PrivateNetwork,
     /// A file-tool read hits an ask-tier `path_policy` group (shell
-    /// configuration files, which often hold exported API keys).
+    /// configuration files, which often hold exported API keys), or a
+    /// jailed command names a credential file in its text
+    /// ([`path_policy::credential_path_in_command`]).
     SensitiveRead,
     /// A write hits a write ask-tier `path_policy` group (credential
     /// store, persistence location, agent settings, host data). `yolo`,
@@ -461,6 +463,21 @@ fn bash_forced_prompt(
         return Some((
             ForcedPromptKind::Unparsed,
             "Command could not be fully analyzed (too long or unparseable)".to_string(),
+        ));
+    }
+    // In a jail, programs read the credentials they use (`gh`, `aws`),
+    // but a command that names a credential file itself
+    // (`cat ~/.aws/credentials`) interrupts: a prompt, or a review.
+    if scope.sandboxed
+        && let Some(block) =
+            path_policy::credential_path_in_command(command, scope.cwd.path.as_deref())
+    {
+        return Some((
+            ForcedPromptKind::SensitiveRead,
+            format!(
+                "Names a {} path, which may contain secrets: {}",
+                block.label, block.matched
+            ),
         ));
     }
     if !network_allowed && let Some(need) = shell_request::network_need(dialect, args) {
@@ -810,8 +827,10 @@ pub fn resolve_in(
         {
             return escalation.matrix(command.to_string(), JudgmentSource::OutOfWorkspaceWrite);
         }
-        // In a jail the OS sandbox absorbs everything else; escapes the
-        // static pass cannot see surface as sandbox denials after execution.
+        // In a jail the OS sandbox absorbs everything else (ADR 09 as
+        // amended: only unanalysable commands, credential paths, escapes
+        // and the user's rules interrupt); escapes the static pass cannot
+        // see surface as sandbox denials after execution.
         if sandboxed || grants.bash_command_granted(dialect, command) {
             return GateDecision::Allow;
         }
@@ -2214,7 +2233,11 @@ mod tests {
         let ctx = auto_ctx(&ws, true, false);
         let kind = |decision: GateDecision| forced_kind(&decision);
         assert_eq!(
-            kind(auto(&ctx, "bash", json!({ "command": "echo $(whoami)" }))),
+            kind(auto(
+                &ctx,
+                "bash",
+                json!({ "command": "eval \"$(whoami)\"" })
+            )),
             Some(ForcedPromptKind::Security)
         );
         assert_eq!(
@@ -2346,7 +2369,7 @@ mod tests {
             (
                 &sandboxed,
                 "bash",
-                json!({ "command": "echo $(whoami)" }),
+                json!({ "command": "eval \"$(whoami)\"" }),
                 JudgmentSource::Security,
             ),
             (
@@ -2916,6 +2939,36 @@ mod tests {
         ))
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn jailed_commands_naming_credential_files_interrupt() {
+        let j = jail();
+        let run = |mode, cmd: &str| resolve_args(mode, &j.ctx, json!({ "command": cmd }));
+        assert_eq!(
+            run(PermissionMode::Ask, "cat ~/.aws/credentials"),
+            "SensitiveRead"
+        );
+        assert_eq!(
+            run(PermissionMode::Auto, "cat ~/.aws/credentials"),
+            "SensitiveRead"
+        );
+        // The programs that use them read them silently.
+        assert_eq!(run(PermissionMode::Ask, "aws configure list"), "allow");
+        // Unjailed bash is unchanged: a plain prompt, not a forced one.
+        let bare = GateContext {
+            sandbox_available: false,
+            ..j.ctx.clone()
+        };
+        assert_eq!(
+            resolve_args(
+                PermissionMode::Ask,
+                &bare,
+                json!({ "command": "cat ~/.aws/credentials" })
+            ),
+            "prompt"
+        );
+    }
+
     // Bash syntax with POSIX paths: a Windows path is not a bash word.
     #[cfg(unix)]
     #[test]
@@ -2933,7 +2986,9 @@ mod tests {
                 "cat > src/f <<'EOF'\nit's\nEOF\necho x > ~/f".into(),
                 "Security",
             ),
-            ("echo hi > out.txt; diff < secret".into(), "Security"),
+            // A literal input file is a read the jail polices.
+            ("echo hi > out.txt; diff < secret".into(), "allow"),
+            ("diff < ~/.aws/credentials".into(), "SensitiveRead"),
             ("echo hi > out.txt; cat <<< x".into(), "Security"),
             (
                 "echo hi > out.txt; bash <<'EOF'\nls\nEOF".into(),
@@ -2952,7 +3007,8 @@ mod tests {
             ("eval \"$cmd\" > src/f".into(), "Security"),
             ("echo hi > $out".into(), "Security"),
             ("echo hi > *.log".into(), "Security"),
-            ("echo $x > f".into(), "Security"),
+            // A variable next to a contained redirect: the jail holds it.
+            ("echo $x > f".into(), "allow"),
             ("curl http://x.example > $out".into(), "Security"),
             ("echo x > .git/hooks/pre-commit".into(), "Security"),
             ("echo hi > /dev/sdb1".into(), "Security"),
@@ -3068,7 +3124,10 @@ mod tests {
         };
         // SA-2: in-profile silence, forced kinds still prompt.
         assert_eq!(ask(&j.ctx, "ls -la"), "allow");
-        assert_eq!(ask(&j.ctx, "echo $(whoami)"), "Security");
+        // Substitutions are contained; code built at run time is not.
+        assert_eq!(ask(&j.ctx, "echo $(whoami)"), "allow");
+        assert_eq!(ask(&j.ctx, "sh -c \"$(cat gen.sh)\""), "Security");
+        assert_eq!(ask(&j.ctx, "eval \"$(whoami)\""), "Security");
         assert_eq!(ask(&j.ctx, "curl https://example.com"), "Network");
         let flagged = GateContext {
             network_allowed: true,

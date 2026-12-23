@@ -1934,7 +1934,7 @@ fn classify(command: &str, edition: PsEdition, analysis: &PsAnalysis) -> Command
     let (_, delete_uncertain) = delete_operands(analysis);
     if write_uncertain || delete_uncertain {
         warn(
-            WarningKind::Other,
+            WarningKind::Contained,
             "[security notice] Command writes or deletes paths the analysis could not determine",
         );
     }
@@ -2284,11 +2284,15 @@ pub fn effective_warning(
         .then(|| scope.cwd.as_str())
         .flatten();
     let redirects_ok = bash_security::redirects_absorbable(analysis, &scope.roots, cwd);
+    // Writes and deletions the analysis cannot place stay inside the jail's
+    // writable roots; a computed command name is never contained.
+    let contained_ok = !classification.unreadable_command_name;
     let remaining: Vec<&str> = classification
         .warnings
         .iter()
         .filter(|warning| match warning.kind {
             WarningKind::Redirection => !redirects_ok,
+            WarningKind::Contained => !contained_ok,
             WarningKind::Newline | WarningKind::Other => true,
         })
         .map(|warning| warning.message.as_str())

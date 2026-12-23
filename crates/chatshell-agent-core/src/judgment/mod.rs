@@ -49,7 +49,8 @@ pub enum JudgmentSource {
     Network,
     /// Fetch into a private or local network.
     PrivateNetwork,
-    /// File-tool read of an ask-tier path.
+    /// File-tool read of an ask-tier path, or a jailed command naming a
+    /// credential file in its text.
     SensitiveRead,
     /// Write into a write ask-tier path (credential store, persistence
     /// location, agent settings, host data).
