@@ -1857,3 +1857,77 @@ async fn eligible_deferred_judge_keeps_auto_semantics() {
     assert_eq!(f.judge.calls(), 0, "workspace edits need no review");
     assert!(no_prompts(&f.captured));
 }
+
+// ---- Declared requests (`network`, `sandbox: "outside"`) ------------
+
+#[tokio::test]
+async fn an_approved_outside_request_runs_once_unsandboxed() {
+    let deltas = ExecutionDeltas::default();
+    let f = jailed_ask_fixture_with(
+        Arc::new(AtomicBool::new(false)),
+        std::env::temp_dir(),
+        deltas.clone(),
+    );
+    let command = "open -a Preview report.pdf";
+    let args = json!({
+        "command": command,
+        "sandbox": "outside",
+        "justification": "Open the report in Preview",
+        "suggested_rule": ["open"],
+    });
+    let task = tokio::spawn({
+        let gate = f.gate.clone();
+        let args = args.clone();
+        async move { gate.check("bash", &args).await }
+    });
+    answer_when_prompted(&f.registry, &f.captured, ApprovalDecision::AllowOnce, 0).await;
+    assert_eq!(task.await.unwrap(), CheckOutcome::Allow);
+    let payload = requested_payloads(&f.captured)[0].clone();
+    assert_eq!(payload["warning"]["kind"], "outside_sandbox");
+    assert_eq!(payload["escape"]["outside"], true);
+    assert_eq!(
+        payload["declared"]["justification"],
+        "Open the report in Preview"
+    );
+    assert_eq!(payload["declared"]["suggested_rule"], json!(["open"]));
+    assert_eq!(payload["grant"], Value::Null);
+    let delta = deltas.take(command, None).expect("unsandboxed once");
+    assert!(delta.unsandboxed);
+    // Once only.
+    assert!(deltas.take(command, None).is_none());
+}
+
+#[tokio::test]
+async fn a_declared_network_need_shows_the_network_card_with_its_justification() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let f = jailed_ask_fixture_with(
+        flag.clone(),
+        std::env::temp_dir(),
+        ExecutionDeltas::default(),
+    );
+    let args = json!({
+        "command": "sometool sync",
+        "network": true,
+        "justification": "Sync with the service",
+    });
+    let task = tokio::spawn({
+        let gate = f.gate.clone();
+        let args = args.clone();
+        async move { gate.check("bash", &args).await }
+    });
+    answer_when_prompted(
+        &f.registry,
+        &f.captured,
+        ApprovalDecision::AllowNetworkSession,
+        0,
+    )
+    .await;
+    assert_eq!(task.await.unwrap(), CheckOutcome::Allow);
+    let payload = requested_payloads(&f.captured)[0].clone();
+    assert_eq!(payload["warning"]["kind"], "sandbox_network");
+    assert_eq!(
+        payload["declared"]["justification"],
+        "Sync with the service"
+    );
+    assert!(flag.load(Ordering::SeqCst));
+}

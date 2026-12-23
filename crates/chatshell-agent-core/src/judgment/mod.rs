@@ -68,6 +68,8 @@ pub enum JudgmentSource {
     UnknownTool,
     /// Bash in `auto` with no sandbox backend.
     UnsandboxedBash,
+    /// Jailed bash declared `sandbox: "outside"`.
+    OutsideSandbox,
 }
 
 impl From<ForcedPromptKind> for JudgmentSource {
@@ -81,6 +83,7 @@ impl From<ForcedPromptKind> for JudgmentSource {
             ForcedPromptKind::SensitiveWrite => JudgmentSource::SensitiveWrite,
             ForcedPromptKind::OutsideDeletion => JudgmentSource::OutsideDeletion,
             ForcedPromptKind::McpDestructive => JudgmentSource::McpDestructive,
+            ForcedPromptKind::OutsideSandbox => JudgmentSource::OutsideSandbox,
         }
     }
 }

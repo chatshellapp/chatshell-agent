@@ -208,6 +208,11 @@ const NETWORK_MARKERS: &[&str] = &[
     "getaddrinfo enotfound",
     "eai_again",
     "no route to host",
+    // Go clients (`dial tcp: lookup api.example.com: no such host`) and
+    // the AWS CLI.
+    "no such host",
+    "dial tcp",
+    "could not connect to the endpoint url",
     // Windows (WinSock and .NET spellings).
     "no such host is known",
     "the remote name could not be resolved",
@@ -450,10 +455,22 @@ pub fn note_delta(delta: &ExecutionDelta) -> String {
 pub fn note_reported(kind: EscalationKind) -> String {
     format!(
         "[sandbox: the OS sandbox blocked {}. Auto mode reported this to the user, who can run \
-         the command outside the sandbox once. Do not work around the sandbox; use a different \
-         approach or ask the user.]",
-        blocked_what(kind)
+         the command outside the sandbox once. If the command needs this access, {}; the \
+         reviewer decides. Do not work around the sandbox in any other way.]",
+        blocked_what(kind),
+        rerun_hint(kind)
     )
+}
+
+/// How the model asks for the access a denial of `kind` names (the
+/// declared-request parameters, [`crate::shell_request`]).
+fn rerun_hint(kind: EscalationKind) -> &'static str {
+    match kind {
+        EscalationKind::Network => "rerun it with `network: true` and a one-sentence justification",
+        EscalationKind::Filesystem | EscalationKind::Credentials | EscalationKind::Startup => {
+            "rerun it with `sandbox: \"outside\"` and a one-sentence justification"
+        }
+    }
 }
 
 fn blocked_what(kind: EscalationKind) -> &'static str {
@@ -486,7 +503,10 @@ pub fn note_denied(kind: EscalationKind, answered: bool) -> String {
              sandbox. Do not retry the same command; ask the user how to proceed.]"
         )
     } else {
-        format!("[sandbox: the OS sandbox blocked {what}.]")
+        format!(
+            "[sandbox: the OS sandbox blocked {what}. If the command needs this access, {}.]",
+            rerun_hint(kind)
+        )
     }
 }
 
@@ -845,6 +865,7 @@ mod os_sandbox_integration {
                 timeout: Some(30),
                 description: None,
                 workdir: None,
+                ..BashArgs::default()
             },
         )
         .await
@@ -1336,6 +1357,7 @@ else:
                 timeout: Some(30),
                 description: None,
                 workdir: workdir.map(str::to_string),
+                ..BashArgs::default()
             },
         )
         .await

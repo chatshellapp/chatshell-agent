@@ -36,6 +36,7 @@ use crate::judgment::{Evidence, JudgmentRequest, JudgmentSource};
 use crate::net_policy;
 use crate::path_policy::{self, ReadTier};
 use crate::shell_dialect::{self, ShellDialect};
+use crate::shell_request;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -195,6 +196,10 @@ pub enum ForcedPromptKind {
     /// An MCP server declares the tool destructive (`destructiveHint`).
     /// Prompts even under a remembered grant; `yolo` runs it.
     McpDestructive,
+    /// A jailed shell command declared `sandbox: "outside"`: approving it
+    /// runs this one execution outside the sandbox. Never covered by a
+    /// grant or a saved rule.
+    OutsideSandbox,
 }
 
 /// A prompt that session grants cannot satisfy, with the detail shown
@@ -430,8 +435,9 @@ pub fn remember_scope(tool_name: &str, args: &Value, dialect: ShellDialect) -> O
 
 /// Classifier signal that forces a bash prompt in prompting modes: a
 /// classifier warning first (the most serious), then an AST layer that
-/// could not run (fail closed: its validators were skipped), then network
-/// egress (skipped when the session already holds a network grant).
+/// could not run (fail closed: its validators were skipped), then a
+/// network need (detected egress or a `network: true` declaration;
+/// skipped when the session already holds a network grant).
 ///
 /// In a jail, contained redirect and heredoc warnings are absorbed (ADR 09
 /// §1): the arm keeps its position, so an absorbed command still passes
@@ -440,6 +446,7 @@ pub fn remember_scope(tool_name: &str, args: &Value, dialect: ShellDialect) -> O
 fn bash_forced_prompt(
     dialect: ShellDialect,
     command: &str,
+    args: &Value,
     classification: &bash_security::CommandClassification,
     network_allowed: bool,
     scope: &bash_security::AbsorbScope,
@@ -454,8 +461,8 @@ fn bash_forced_prompt(
             "Command could not be fully analyzed (too long or unparseable)".to_string(),
         ));
     }
-    if !network_allowed && let Some(egress) = shell_dialect::detect_egress(dialect, command) {
-        return Some((ForcedPromptKind::Network, egress));
+    if !network_allowed && let Some(need) = shell_request::network_need(dialect, args) {
+        return Some((ForcedPromptKind::Network, need));
     }
     None
 }
@@ -694,9 +701,33 @@ pub fn resolve_in(
             roots: ctx.jail_roots(),
             cwd: bash_cwd.clone(),
         };
-        if let Some((kind, detail)) =
-            bash_forced_prompt(dialect, command, &classification, network_allowed, &scope)
-        {
+        // Declared `sandbox: "outside"` in a jail: one card (or one
+        // classifier call) for running this execution unsandboxed, ahead
+        // of grants and every other signal, which it names too. Without a
+        // jail the command already runs outside, so the flag is moot.
+        let declared = shell_request::DeclaredRequest::from_args(args);
+        if sandboxed && declared.outside {
+            let mut detail = shell_request::outside_detail(&declared);
+            if let Some((_, also)) = bash_forced_prompt(
+                dialect,
+                command,
+                args,
+                &classification,
+                network_allowed,
+                &scope,
+            ) {
+                detail.push_str(&format!(" (also: {also})"));
+            }
+            return escalation.forced(command, ForcedPromptKind::OutsideSandbox, detail);
+        }
+        if let Some((kind, detail)) = bash_forced_prompt(
+            dialect,
+            command,
+            args,
+            &classification,
+            network_allowed,
+            &scope,
+        ) {
             return escalation.forced(command, kind, detail);
         }
         // Jailed bash: a write the jail would refuse (outside the
@@ -2349,6 +2380,105 @@ mod tests {
             );
             assert_eq!(judged(&decision), Some(JudgmentSource::Network));
         }
+    }
+
+    #[test]
+    fn a_declared_network_need_goes_through_the_network_path() {
+        let ws = temp_workspace();
+        let args = json!({
+            "command": "sometool sync",
+            "network": true,
+            "justification": "Sync with the service",
+        });
+        let jailed = auto_ctx(&ws, true, false);
+        // auto: one network judgment; ask: the network card.
+        assert_eq!(
+            judged(&auto(&jailed, "bash", args.clone())),
+            Some(JudgmentSource::Network)
+        );
+        let ask = resolve_in(
+            PermissionMode::Ask,
+            &jailed,
+            "bash",
+            &args,
+            &SessionGrants::default(),
+        );
+        assert_eq!(forced_kind(&ask), Some(ForcedPromptKind::Network));
+        // The session flag covers a declared need like detected egress.
+        assert_eq!(
+            auto(&auto_ctx(&ws, true, true), "bash", args.clone()),
+            GateDecision::Allow
+        );
+        // Undeclared, the same program runs jailed without asking.
+        assert_eq!(
+            auto(&jailed, "bash", json!({ "command": "sometool sync" })),
+            GateDecision::Allow
+        );
+    }
+
+    #[test]
+    fn a_declared_outside_request_is_one_forced_decision_in_a_jail() {
+        let ws = temp_workspace();
+        let args = json!({
+            "command": "open -a Preview report.pdf",
+            "sandbox": "outside",
+            "justification": "Open the report in Preview",
+        });
+        let jailed = auto_ctx(&ws, true, true);
+        assert_eq!(
+            judged(&auto(&jailed, "bash", args.clone())),
+            Some(JudgmentSource::OutsideSandbox)
+        );
+        let mut grants = SessionGrants::default();
+        grants.grant_bash_commands(&["open"]);
+        let ask = resolve_in(PermissionMode::Ask, &jailed, "bash", &args, &grants);
+        // A grant never covers running outside the sandbox.
+        assert_eq!(forced_kind(&ask), Some(ForcedPromptKind::OutsideSandbox));
+        let GateDecision::Prompt {
+            forced: Some(forced),
+            ..
+        } = ask
+        else {
+            panic!("expected a forced prompt");
+        };
+        assert!(forced.detail.contains("Open the report in Preview"));
+        // Without a sandbox the command already runs outside: no extra signal.
+        assert_eq!(
+            judged(&auto(&auto_ctx(&ws, false, false), "bash", args.clone())),
+            Some(JudgmentSource::UnsandboxedBash)
+        );
+        // yolo is unconfined anyway.
+        assert_eq!(
+            resolve_in(
+                PermissionMode::Yolo,
+                &jailed,
+                "bash",
+                &args,
+                &SessionGrants::default()
+            ),
+            GateDecision::Allow
+        );
+    }
+
+    #[test]
+    fn an_outside_request_names_other_signals_on_its_card() {
+        let ws = temp_workspace();
+        let decision = resolve_in(
+            PermissionMode::Ask,
+            &auto_ctx(&ws, true, false),
+            "bash",
+            &json!({ "command": "curl https://example.com", "sandbox": "outside" }),
+            &SessionGrants::default(),
+        );
+        let GateDecision::Prompt {
+            forced: Some(forced),
+            ..
+        } = decision
+        else {
+            panic!("expected a forced prompt");
+        };
+        assert_eq!(forced.kind, ForcedPromptKind::OutsideSandbox);
+        assert!(forced.detail.contains("example.com"), "{}", forced.detail);
     }
 
     #[test]

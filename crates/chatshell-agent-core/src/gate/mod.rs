@@ -35,7 +35,7 @@ use crate::permission::{
     subject_for,
 };
 use crate::permission_store::PersistentGrantStore;
-use crate::shell_dialect::{self, ShellDialect};
+use crate::shell_dialect::ShellDialect;
 use crate::tools::bash_sandbox::{
     EscalationDecision, EscalationKind, EscalationRequest, ExecutionDelta, ExecutionDeltas,
     SandboxEscalator,
@@ -1262,11 +1262,8 @@ impl PermissionGate {
             // second card after a network denial (ADR 08 single prompt).
             forced => {
                 let plan = jailed_bash.then(|| {
-                    let egress = args
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .and_then(|command| shell_dialect::detect_egress(ctx.dialect, command));
-                    escape_delta(args, ctx, egress.as_deref())
+                    let need = crate::shell_request::network_need(ctx.dialect, args);
+                    escape_delta(args, ctx, need.as_deref())
                 });
                 self.prompt(tool_name, args, subject, forced, plan).await
             }
@@ -1304,6 +1301,7 @@ impl PermissionGate {
                 },
                 false,
                 Some(&plan),
+                Some(args),
             )
             .await;
         match decision {
@@ -1368,6 +1366,7 @@ impl PermissionGate {
                 "grant": scope.as_ref().map_or(Value::Null, scope_payload),
                 "remember": remember.as_ref().map_or(Value::Null, scope_payload),
                 "escape": escape.as_ref().map_or(Value::Null, escape_payload),
+                "declared": if tool_name == "bash" { declared_payload(args) } else { Value::Null },
             }),
         );
         tracing::info!(
@@ -1455,17 +1454,19 @@ impl PermissionGate {
             self.report_jail_denial(&judge, &request);
             return EscalationDecision::Reported;
         }
-        self.escalation_card(request, true, None).await
+        self.escalation_card(request, true, None, None).await
     }
 
     /// Show an escalation card. `retry_option` offers "run once outside
     /// the sandbox" (only meaningful after a sandboxed run failed);
-    /// `escape` discloses a write widening the approval also carries.
+    /// `escape` discloses a write widening the approval also carries;
+    /// `args` (the call, before it ran) supplies its declaration.
     async fn escalation_card(
         &self,
         request: EscalationRequest,
         retry_option: bool,
         escape: Option<&EscapePlan>,
+        args: Option<&Value>,
     ) -> EscalationDecision {
         let (request_id, receiver) = self.registry.register(&self.conversation_id);
         let network = request.kind == EscalationKind::Network;
@@ -1490,6 +1491,7 @@ impl PermissionGate {
                 "remember": Value::Null,
                 "escalation": { "network_option": network, "retry_option": retry_option },
                 "escape": escape.map_or(Value::Null, escape_payload),
+                "declared": args.map_or(Value::Null, declared_payload),
             }),
         );
         tracing::info!(
@@ -1638,13 +1640,29 @@ fn escape_payload(plan: &EscapePlan) -> Value {
         .as_ref()
         .map(|delta| paths(&delta.writable_roots))
         .unwrap_or_default();
-    if roots.is_empty() && plan.unbounded.is_empty() && plan.network.is_none() {
+    let outside = plan.delta.as_ref().is_some_and(|delta| delta.unsandboxed);
+    if roots.is_empty() && plan.unbounded.is_empty() && plan.network.is_none() && !outside {
         return Value::Null;
     }
     json!({
         "writable_roots": roots,
         "unbounded": paths(&plan.unbounded),
         "network": plan.network,
+        "outside": outside,
+    })
+}
+
+/// Wire shape of a shell call's declaration (`justification`, the
+/// suggested rule) on a card; `null` when the call declares nothing the
+/// card shows.
+fn declared_payload(args: &Value) -> Value {
+    let declared = crate::shell_request::DeclaredRequest::from_args(args);
+    if declared.justification.is_none() && declared.suggested_rule.is_empty() {
+        return Value::Null;
+    }
+    json!({
+        "justification": declared.justification,
+        "suggested_rule": declared.suggested_rule,
     })
 }
 

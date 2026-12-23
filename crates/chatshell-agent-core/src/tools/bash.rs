@@ -11,7 +11,7 @@
 
 use rig::tool::Tool;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,7 @@ use crate::process_api::{ShellProcess, ShellSpawner, SpawnSpec, TokioSpawner};
 use crate::sandbox::{self, SandboxPolicy};
 use crate::shell_dialect;
 use crate::shell_env;
+use crate::shell_request;
 use crate::shell_resolver::ShellProfile;
 use crate::tool_fs::{Fs, StdFs};
 use crate::tools::bash_output::{Captured, OutputCapture, SpillTarget, spill_notice};
@@ -370,7 +371,7 @@ impl<P: ShellProcess> Drop for BashSession<P> {
 // ---------------------------------------------------------------------------
 
 /// Arguments for the bash tool
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct BashArgs {
     #[serde(default)]
     pub command: Option<String>,
@@ -380,6 +381,17 @@ pub struct BashArgs {
     pub description: Option<String>,
     #[serde(default)]
     pub workdir: Option<String>,
+    /// Declared network need (read by the permission gate, see
+    /// [`crate::shell_request`]); the tool itself ignores it.
+    #[serde(default)]
+    pub network: Option<Value>,
+    /// `"outside"`: run outside the sandbox (gate-decided).
+    #[serde(default)]
+    pub sandbox: Option<String>,
+    #[serde(default)]
+    pub justification: Option<String>,
+    #[serde(default)]
+    pub suggested_rule: Option<Value>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -700,6 +712,26 @@ impl<S: ShellSpawner + Default> BashTool<S> {
         }
     }
 
+    /// Whether commands run inside an OS sandbox.
+    fn jailed(&self) -> bool {
+        self.sandbox
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.backend.is_some())
+    }
+
+    /// `description` plus the sandbox guidance when commands are jailed:
+    /// what the jail allows and how to ask for more (the `network` and
+    /// `sandbox` parameters exist only then).
+    fn with_sandbox_guidance(&self, description: String) -> String {
+        match &self.sandbox {
+            Some(sandbox) if sandbox.backend.is_some() => format!(
+                "{description}\n{}",
+                shell_request::sandbox_guidance(sandbox.network_allowed.load(Ordering::SeqCst))
+            ),
+            _ => description,
+        }
+    }
+
     #[cfg(test)]
     fn check_dangerous(command: &str) -> Option<&'static str> {
         bash_security::check_dangerous(command)
@@ -739,19 +771,21 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
                 .sandbox
                 .as_ref()
                 .is_some_and(|sandbox| sandbox.backend.is_some());
-            return powershell_description(&self.shell.display_name(), *edition, jailed, &cwd_note);
+            let base =
+                powershell_description(&self.shell.display_name(), *edition, jailed, &cwd_note);
+            return self.with_sandbox_guidance(base);
         }
-        format!(
+        self.with_sandbox_guidance(format!(
             "Execute a bash command in a persistent session. \
                  Environment variables and working directory persist between calls. \
                  Use `cd` to change directories. \
                  Returns combined stdout and stderr. \
                  Always prefer non-interactive commands (avoid commands that require user input).{cwd_note}"
-        )
+        ))
     }
 
     fn parameters(&self) -> serde_json::Value {
-        json!({
+        let mut schema = json!({
             "type": "object",
             "properties": {
                 "command": {
@@ -780,7 +814,41 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
                 }
             },
             "required": ["command"]
-        })
+        });
+        if self.jailed() {
+            let properties = schema["properties"].as_object_mut().expect("object schema");
+            properties.insert(
+                shell_request::NETWORK_ARG.to_string(),
+                json!({
+                    "type": "boolean",
+                    "description": "Set to true when this command needs network access (package installs, git over HTTPS, cloud or vendor CLIs, API calls). The user or the reviewer approves it."
+                }),
+            );
+            properties.insert(
+                shell_request::SANDBOX_ARG.to_string(),
+                json!({
+                    "type": "string",
+                    "enum": [shell_request::SANDBOX_OUTSIDE],
+                    "description": "Set to \"outside\" only when this command cannot work inside the sandbox (GUI apps, system settings, programs that cannot start in it). The user or the reviewer approves it for this one run."
+                }),
+            );
+            properties.insert(
+                shell_request::JUSTIFICATION_ARG.to_string(),
+                json!({
+                    "type": "string",
+                    "description": "With network or sandbox: one sentence the user reads, saying why this command needs it, e.g. \"Fetch the PR list from GitHub\"."
+                }),
+            );
+            properties.insert(
+                shell_request::SUGGESTED_RULE_ARG.to_string(),
+                json!({
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional command prefix the user may save as a rule, e.g. [\"gh\", \"pr\"]. Never a shell, interpreter, or package runner on its own."
+                }),
+            );
+        }
+        schema
     }
 
     async fn call(
@@ -1505,6 +1573,51 @@ fn powershell_description(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declared_request_parameters_and_guidance_exist_only_in_a_jail() {
+        let bare: BashTool = BashTool::with_working_directory("/tmp".to_string());
+        let schema = bare.parameters();
+        assert!(schema["properties"].get("network").is_none());
+        assert!(!bare.description().contains("Sandbox:"));
+
+        let jailed: BashTool = BashTool::with_working_directory("/tmp".to_string()).with_sandbox(
+            crate::tools::bash_sandbox::BashSandbox {
+                backend: Some(sandbox::SandboxBackend::Seatbelt),
+                scratch_dir: std::env::temp_dir(),
+                network_allowed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                escalator: None,
+                deltas: Default::default(),
+                cwd_drifted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        );
+        let schema = jailed.parameters();
+        for name in ["network", "sandbox", "justification", "suggested_rule"] {
+            assert!(schema["properties"].get(name).is_some(), "{name}");
+        }
+        assert_eq!(schema["properties"]["sandbox"]["enum"], json!(["outside"]));
+        assert_eq!(schema["required"], json!(["command"]));
+        let description = jailed.description();
+        assert!(description.contains("network: true"), "{description}");
+        assert!(
+            description.contains("Could not resolve host"),
+            "{description}"
+        );
+    }
+
+    #[test]
+    fn declared_request_arguments_deserialize() {
+        let args: BashArgs = serde_json::from_value(json!({
+            "command": "gh pr list",
+            "network": true,
+            "sandbox": "outside",
+            "justification": "List PRs",
+            "suggested_rule": ["gh", "pr"],
+        }))
+        .unwrap();
+        assert_eq!(args.sandbox.as_deref(), Some("outside"));
+        assert_eq!(args.justification.as_deref(), Some("List PRs"));
+    }
 
     #[cfg(unix)]
     fn failing_launcher(script: &str) -> SpawnSpec {
