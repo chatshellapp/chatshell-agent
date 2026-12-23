@@ -191,6 +191,72 @@ impl Database {
         Ok(stored)
     }
 
+    /// Attach the live files of `source_id` to `target_id` as well, after
+    /// the target's current files and in the source's order (desktop
+    /// resend re-links the original's attachments the same way). The file
+    /// rows and their bytes are shared, not copied. One transaction; nothing
+    /// is written for a deleted target.
+    pub async fn copy_message_files(
+        &self,
+        source_id: &str,
+        target_id: &str,
+    ) -> Result<Vec<MessageFile>> {
+        let now = Utc::now().to_rfc3339();
+        // Reads before it writes: take the write lock first (see
+        // `ensure_participant`).
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ? AND deleted_at IS NULL)",
+        )
+        .bind(target_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !live {
+            anyhow::bail!("message {target_id} does not exist");
+        }
+        let sources: Vec<FileRow> = sqlx::query_as(&format!(
+            "SELECT {FILE_COLUMNS} FROM message_attachments AS ma \
+             JOIN files AS f ON f.id = ma.attachment_id \
+             JOIN messages AS m ON m.id = ma.message_id \
+             WHERE ma.message_id = ? AND ma.attachment_type = 'file' \
+               AND ma.deleted_at IS NULL AND f.deleted_at IS NULL AND m.deleted_at IS NULL \
+             ORDER BY ma.display_order, ma.created_at"
+        ))
+        .bind(source_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let first_order: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(display_order) + 1, 0) FROM message_attachments \
+             WHERE message_id = ? AND deleted_at IS NULL",
+        )
+        .bind(target_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut copied = Vec::with_capacity(sources.len());
+        for (index, row) in sources.into_iter().enumerate() {
+            let mut copy = file(row);
+            let link_id = Uuid::now_v7().to_string();
+            sqlx::query(
+                "INSERT INTO message_attachments (id, message_id, attachment_type, \
+                     attachment_id, display_order, created_at, updated_at) \
+                 VALUES (?, ?, 'file', ?, ?, ?, ?)",
+            )
+            .bind(&link_id)
+            .bind(target_id)
+            .bind(&copy.file_id)
+            .bind(first_order + index as i64)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+            copy.id = link_id;
+            copy.message_id = target_id.to_string();
+            copied.push(copy);
+        }
+        tx.commit().await?;
+        Ok(copied)
+    }
+
     /// Live file rows with a content hash (blob upload candidates).
     pub async fn hashed_files(&self) -> Result<Vec<HashedFile>> {
         let rows: Vec<(String, Option<String>, String, i64)> = sqlx::query_as(
@@ -334,6 +400,48 @@ mod tests {
                 .as_deref(),
             Some("/b/f2.png")
         );
+    }
+
+    #[tokio::test]
+    async fn copied_files_share_the_source_rows_in_order() {
+        let (db, _dir, conversation, source) = message().await;
+        db.attach_files(
+            &source,
+            &[
+                new_file("f1", "/a/f1.png", Some("h1")),
+                new_file("f2", "/a/f2.png", Some("h2")),
+            ],
+        )
+        .await
+        .unwrap();
+        let target = db
+            .create_message(CreateMessageRequest {
+                conversation_id: Some(conversation.clone()),
+                parent_id: None,
+                sender_type: "user".into(),
+                sender_id: None,
+                content: "see attached".into(),
+                tokens: None,
+            })
+            .await
+            .unwrap()
+            .id;
+
+        let copied = db.copy_message_files(&source, &target).await.unwrap();
+        let files = db.message_files(&target).await.unwrap();
+        assert_eq!(copied, files);
+        assert_eq!(
+            files.iter().map(|f| f.file_id.as_str()).collect::<Vec<_>>(),
+            ["f1", "f2"]
+        );
+        assert!(files.iter().all(|f| f.message_id == target));
+        assert_eq!(files[0].storage_path.as_deref(), Some("/a/f1.png"));
+        assert_eq!(db.message_files(&source).await.unwrap().len(), 2);
+        // One file row each, linked twice: one blob per hash.
+        assert_eq!(db.hashed_files().await.unwrap().len(), 2);
+
+        db.delete_conversation(&conversation).await.unwrap();
+        assert!(db.copy_message_files(&source, &target).await.is_err());
     }
 
     #[tokio::test]

@@ -1576,6 +1576,18 @@ impl ChatShellStore {
         Ok(stored.into_iter().map(Into::into).collect())
     }
 
+    /// Attach the live files of `source_id` to `target_id` too (resend),
+    /// sharing the file rows; one transaction.
+    pub fn copy_message_files(
+        &self,
+        source_id: String,
+        target_id: String,
+    ) -> Result<Vec<StoredMessageFile>, StoreError> {
+        let db = self.db.clone();
+        let copied = blocking(async move { db.copy_message_files(&source_id, &target_id).await })?;
+        Ok(copied.into_iter().map(Into::into).collect())
+    }
+
     /// Live file rows with a content hash (blob upload candidates).
     pub fn hashed_files(&self) -> Result<Vec<HashedFileRecord>, StoreError> {
         let db = self.db.clone();
