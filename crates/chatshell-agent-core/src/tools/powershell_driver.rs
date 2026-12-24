@@ -357,11 +357,23 @@ pub(crate) fn parse_status(text: &str) -> Option<Status> {
     Some(Status { code, location })
 }
 
-/// Splits a byte stream into lines for [`OutputCapture`].
+/// Splits a byte stream into lines for [`OutputCapture`], and turns the
+/// CLIXML a PowerShell host writes for errors it reports itself (a script
+/// that does not parse, with `-EncodedCommand` and redirected output) back
+/// into text. `-OutputFormat Text` does not stop it in Windows PowerShell
+/// 5.1, and PowerShell 7 then colors the text instead.
 #[derive(Default)]
 struct LineBuffer {
     pending: Vec<u8>,
+    /// The `#< CLIXML` marker was seen; the next `<Objs` block is decoded.
+    clixml: Option<String>,
 }
+
+/// The line a PowerShell host writes before a CLIXML block.
+const CLIXML_MARKER: &str = "#< CLIXML";
+
+/// Largest CLIXML block decoded; a longer one is passed through as is.
+const CLIXML_LIMIT: usize = 1 << 20;
 
 impl LineBuffer {
     fn feed(&mut self, bytes: &[u8], capture: &mut OutputCapture) {
@@ -371,16 +383,92 @@ impl LineBuffer {
             if line.len() >= 2 && line[line.len() - 2] == b'\r' {
                 line.remove(line.len() - 2);
             }
-            capture.push(&String::from_utf8_lossy(&line));
+            self.line(&String::from_utf8_lossy(&line), capture);
+        }
+    }
+
+    fn line(&mut self, line: &str, capture: &mut OutputCapture) {
+        match self.clixml.as_mut() {
+            None if line.trim_end() == CLIXML_MARKER => self.clixml = Some(String::new()),
+            None => capture.push(line),
+            Some(block) if block.is_empty() && !line.starts_with("<Objs") => {
+                // A marker with no block after it: keep both as written.
+                capture.push(&format!("{CLIXML_MARKER}\n"));
+                self.clixml = None;
+                capture.push(line);
+            }
+            Some(block) => {
+                block.push_str(line);
+                if block.contains("</Objs>") || block.len() > CLIXML_LIMIT {
+                    let block = self.clixml.take().unwrap_or_default();
+                    capture.push(&decode_clixml(&block).unwrap_or(block));
+                }
+            }
         }
     }
 
     fn finish(&mut self, capture: &mut OutputCapture) {
+        if let Some(block) = self.clixml.take() {
+            capture.push(&format!("{CLIXML_MARKER}\n{block}"));
+        }
         if !self.pending.is_empty() {
             let rest = std::mem::take(&mut self.pending);
             capture.push(&String::from_utf8_lossy(&rest));
         }
     }
+}
+
+/// The text of a CLIXML block's stream records (`<S S="Error">...</S>`
+/// and the like), with XML entities and `_xHHHH_` escapes undone and
+/// color codes removed. `None` when it holds no record.
+fn decode_clixml(block: &str) -> Option<String> {
+    let mut text = String::new();
+    let mut rest = block;
+    let mut found = false;
+    while let Some(start) = rest.find("<S S=\"") {
+        let after = &rest[start..];
+        let open_end = after.find('>')?;
+        let body = &after[open_end + 1..];
+        let close = body.find("</S>")?;
+        text.push_str(&unescape_clixml(&unescape_xml(&body[..close])));
+        found = true;
+        rest = &body[close + 4..];
+    }
+    if !found {
+        return None;
+    }
+    let text = crate::snapcompact::normalize::strip_ansi(&text).replace('\r', "");
+    Some(format!("{}\n", text.trim_end()))
+}
+
+fn unescape_xml(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Undo PowerShell's `_xHHHH_` escapes (UTF-16 code units).
+fn unescape_clixml(text: &str) -> String {
+    let mut units: Vec<u16> = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let escaped = rest
+            .strip_prefix("_x")
+            .filter(|tail| tail.len() >= 5 && tail.as_bytes()[4] == b'_')
+            .and_then(|tail| u16::from_str_radix(&tail[..4], 16).ok());
+        if let Some(unit) = escaped {
+            units.push(unit);
+            rest = &rest[7..];
+            continue;
+        }
+        let ch = rest.chars().next().unwrap_or_default();
+        let mut buf = [0u16; 2];
+        units.extend_from_slice(ch.encode_utf16(&mut buf));
+        rest = &rest[ch.len_utf8()..];
+    }
+    String::from_utf16_lossy(&units)
 }
 
 enum Outcome {
@@ -749,6 +837,45 @@ mod tests {
         assert!(script.contains("Set-Location -LiteralPath 'x''y' -ErrorAction Stop"));
         assert!(script.contains("WriteAllText('/s/status.txt'"));
         assert!(script.trim_end().ends_with("exit $__chatshell_code"));
+    }
+
+    /// What PowerShell 7.6 wrote for a script that did not parse
+    /// (Windows 11 VM, 2026-12-24), shortened.
+    const PARSE_ERROR_CLIXML: &str = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" \
+        xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><S S=\"Error\">\
+        _x001B_[31;1mParserError: _x001B_[0m_x000D__x000A_</S><S S=\"Error\">\
+        _x001B_[31;1m_x001B_[36;1mLine |_x001B_[0m_x000D__x000A_</S><S S=\"Error\">\
+        _x001B_[31;1m   1 | $($a) $($b) &amp; &lt;x&gt;_x001B_[0m_x000D__x000A_</S>\
+        <S S=\"Error\">_x001B_[31;1mUnexpected token '$(' in expression or statement.\
+        _x001B_[0m_x000D__x000A_</S></Objs>\r\n";
+
+    fn captured(chunks: &[&str]) -> String {
+        let mut capture = OutputCapture::new(None);
+        let mut lines = LineBuffer::default();
+        for chunk in chunks {
+            lines.feed(chunk.as_bytes(), &mut capture);
+        }
+        lines.finish(&mut capture);
+        capture.finish().scan_text
+    }
+
+    #[test]
+    fn host_clixml_becomes_plain_text() {
+        let text = captured(&["before\r\n", PARSE_ERROR_CLIXML]);
+        assert_eq!(
+            text,
+            "before\nParserError: \nLine |\n   1 | $($a) $($b) & <x>\n\
+             Unexpected token '$(' in expression or statement.\n"
+        );
+        // Split across reads, the same.
+        let (a, b) = PARSE_ERROR_CLIXML.split_at(40);
+        assert_eq!(captured(&["before\r\n", a, b]), text);
+    }
+
+    #[test]
+    fn a_clixml_marker_without_a_block_is_kept() {
+        assert_eq!(captured(&["#< CLIXML\n", "plain\n"]), "#< CLIXML\nplain\n");
+        assert_eq!(captured(&["#< CLIXML\n"]), "#< CLIXML\n");
     }
 
     #[test]
