@@ -133,6 +133,11 @@ impl Tool for GrepTool {
     type Args = GrepArgs;
     type Output = String;
 
+    /// The message reaches the model, with guidance for permission denials.
+    fn map_error(&self, error: Self::Error) -> rig::tool::ToolExecutionError {
+        super::classify_tool_error(error.0)
+    }
+
     fn description(&self) -> String {
         "Search file contents using regular expressions. \
                 Returns matching lines with file paths and line numbers. \

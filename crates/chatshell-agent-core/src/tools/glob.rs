@@ -88,6 +88,11 @@ impl Tool for GlobTool {
     type Args = GlobArgs;
     type Output = String;
 
+    /// The message reaches the model, with guidance for permission denials.
+    fn map_error(&self, error: Self::Error) -> rig::tool::ToolExecutionError {
+        super::classify_tool_error(error.0)
+    }
+
     fn description(&self) -> String {
         "Find files matching a glob pattern. \
                 Returns a list of matching file paths sorted by modification time (most recent first). \

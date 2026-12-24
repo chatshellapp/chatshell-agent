@@ -426,6 +426,11 @@ impl Tool for EditTool {
     type Args = EditArgs;
     type Output = String;
 
+    /// The message reaches the model, with guidance for permission denials.
+    fn map_error(&self, error: Self::Error) -> rig::tool::ToolExecutionError {
+        super::classify_tool_error(error.0)
+    }
+
     fn description(&self) -> String {
         "Make precise text replacements in a file. \
                 Specify the exact text to find (old_string) and its replacement (new_string), \
@@ -812,6 +817,14 @@ impl Tool for EditTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// rig shows the model only "the tool failed" for an unmapped error.
+    #[test]
+    fn errors_reach_the_model_with_their_message() {
+        use rig::tool::Tool as _;
+        let err = EditTool::new().map_error(EditError("old_string not found".into()));
+        assert_eq!(err.model_feedback(), Some("old_string not found"));
+    }
     use crate::tools::read::ReadTool;
 
     const INDENT_FILE: &str = "fn main() {\n        let x = 1;\n        let y = 2;\n}\n";

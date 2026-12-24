@@ -775,6 +775,14 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
     type Args = BashArgs;
     type Output = String;
 
+    /// The message reaches the model: rig's default shows only "the tool
+    /// failed" for a non-rig error, hiding blocked commands, refused write
+    /// targets and sessions that could not start.
+    fn map_error(&self, error: Self::Error) -> rig::tool::ToolExecutionError {
+        tracing::warn!("🖥️ [bash] Tool error: {}", error.0);
+        rig::tool::ToolExecutionError::other(error.0)
+    }
+
     fn description(&self) -> String {
         let cwd_note = if let Some(ref dir) = self.default_cwd {
             format!(" The session starts in: {}.", dir)
@@ -1749,6 +1757,19 @@ fn powershell_description(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// rig shows the model only "the tool failed" for an unmapped error; a
+    /// blocked command must say why.
+    #[test]
+    fn errors_reach_the_model_with_their_message() {
+        use rig::tool::Tool as _;
+        let tool: BashTool = BashTool::with_working_directory("/tmp".to_string());
+        let err = tool.map_error(BashError("Write target blocked: .git/hooks".into()));
+        assert_eq!(
+            err.model_feedback(),
+            Some("Write target blocked: .git/hooks")
+        );
+    }
 
     #[test]
     fn declared_request_parameters_and_guidance_exist_only_in_a_jail() {
