@@ -408,12 +408,14 @@ impl LineBuffer {
     }
 
     fn finish(&mut self, capture: &mut OutputCapture) {
-        if let Some(block) = self.clixml.take() {
-            capture.push(&format!("{CLIXML_MARKER}\n{block}"));
-        }
+        // The host writes the CLIXML block without a final newline, so it
+        // is usually still pending here.
         if !self.pending.is_empty() {
             let rest = std::mem::take(&mut self.pending);
-            capture.push(&String::from_utf8_lossy(&rest));
+            self.line(&String::from_utf8_lossy(&rest), capture);
+        }
+        if let Some(block) = self.clixml.take() {
+            capture.push(&format!("{CLIXML_MARKER}\n{block}"));
         }
     }
 }
@@ -840,14 +842,15 @@ mod tests {
     }
 
     /// What PowerShell 7.6 wrote for a script that did not parse
-    /// (Windows 11 VM, 2026-12-24), shortened.
+    /// (Windows 11 VM, 2026-12-24), shortened. The block ends without a
+    /// newline.
     const PARSE_ERROR_CLIXML: &str = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" \
         xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><S S=\"Error\">\
         _x001B_[31;1mParserError: _x001B_[0m_x000D__x000A_</S><S S=\"Error\">\
         _x001B_[31;1m_x001B_[36;1mLine |_x001B_[0m_x000D__x000A_</S><S S=\"Error\">\
         _x001B_[31;1m   1 | $($a) $($b) &amp; &lt;x&gt;_x001B_[0m_x000D__x000A_</S>\
         <S S=\"Error\">_x001B_[31;1mUnexpected token '$(' in expression or statement.\
-        _x001B_[0m_x000D__x000A_</S></Objs>\r\n";
+        _x001B_[0m_x000D__x000A_</S></Objs>";
 
     fn captured(chunks: &[&str]) -> String {
         let mut capture = OutputCapture::new(None);
@@ -867,9 +870,10 @@ mod tests {
             "before\nParserError: \nLine |\n   1 | $($a) $($b) & <x>\n\
              Unexpected token '$(' in expression or statement.\n"
         );
-        // Split across reads, the same.
+        // Split across reads, or followed by a newline, the same.
         let (a, b) = PARSE_ERROR_CLIXML.split_at(40);
         assert_eq!(captured(&["before\r\n", a, b]), text);
+        assert_eq!(captured(&["before\r\n", PARSE_ERROR_CLIXML, "\r\n"]), text);
     }
 
     #[test]
