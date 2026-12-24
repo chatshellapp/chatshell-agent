@@ -539,9 +539,10 @@ impl<'a> ValidationContext<'a> {
 // Compound command splitting
 // ---------------------------------------------------------------------------
 
-/// Split a command string on shell operators (`&&`, `||`, `;`, `|`)
-/// while respecting single quotes, double quotes, backticks, `$(...)`,
-/// `${...}`, and backslash escapes.
+/// Split a command string on shell operators (`&&`, `||`, `;`, `|`) and
+/// command-separating newlines while respecting single quotes, double
+/// quotes, backticks, `$(...)`, `${...}`, and backslash escapes. Heredoc
+/// bodies (data) and `#` comments are not segments.
 ///
 /// Each returned element is a trimmed subcommand string.
 pub fn split_compound_command(command: &str) -> Vec<&str> {
@@ -556,6 +557,8 @@ pub fn split_compound_command(command: &str) -> Vec<&str> {
     let mut in_backtick = false;
     let mut paren_depth: u32 = 0;
     let mut brace_depth: u32 = 0;
+    // Heredocs whose bodies start after the current line.
+    let mut pending: Vec<Heredoc> = Vec::new();
 
     while i < len {
         let ch = bytes[i];
@@ -618,6 +621,32 @@ pub fn split_compound_command(command: &str) -> Vec<&str> {
             continue;
         }
 
+        if ch == b'\n' {
+            push_trimmed(&mut parts, &command[start..i]);
+            i = skip_heredoc_bodies(command, i + 1, &mut pending);
+            start = i;
+            continue;
+        }
+        // A comment runs to the end of the line.
+        if ch == b'#' && (i == 0 || is_word_boundary(bytes[i - 1])) {
+            push_trimmed(&mut parts, &command[start..i]);
+            i = command[i..].find('\n').map_or(len, |at| i + at);
+            start = i;
+            continue;
+        }
+        if command[i..].starts_with("<<<") {
+            // A here-string: its word is on this line.
+            i += 3;
+            continue;
+        }
+        if command[i..].starts_with("<<")
+            && let Some((heredoc, end)) = heredoc_header(command, i + 2)
+        {
+            pending.push(heredoc);
+            i = end;
+            continue;
+        }
+
         // Operator detection
         if ch == b'&' && i + 1 < len && bytes[i + 1] == b'&' {
             push_trimmed(&mut parts, &command[start..i]);
@@ -649,6 +678,76 @@ pub fn split_compound_command(command: &str) -> Vec<&str> {
 
     push_trimmed(&mut parts, &command[start..]);
     parts
+}
+
+/// A heredoc announced on the current line: its delimiter, and whether
+/// `<<-` strips leading tabs from its lines.
+struct Heredoc {
+    delimiter: String,
+    strip_tabs: bool,
+}
+
+/// Bytes after which a `#` starts a comment.
+fn is_word_boundary(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || matches!(byte, b';' | b'&' | b'|' | b'(' | b')')
+}
+
+/// The heredoc whose `<<` operator ends just before `at`, and the byte
+/// after its delimiter word. Quotes and backslashes in the word only
+/// disable expansion; they are not part of the delimiter.
+fn heredoc_header(command: &str, at: usize) -> Option<(Heredoc, usize)> {
+    let bytes = command.as_bytes();
+    let mut i = at;
+    let strip_tabs = bytes.get(i) == Some(&b'-');
+    if strip_tabs {
+        i += 1;
+    }
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    let mut delimiter = String::new();
+    let mut quote: Option<u8> = None;
+    while let Some(&b) = bytes.get(i) {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => delimiter.push(b as char),
+            None if b == b'\'' || b == b'"' => quote = Some(b),
+            None if b == b'\\' => {}
+            None if b.is_ascii_whitespace() || b";&|<>()".contains(&b) => break,
+            None => delimiter.push(b as char),
+        }
+        i += 1;
+    }
+    (!delimiter.is_empty()).then_some((
+        Heredoc {
+            delimiter,
+            strip_tabs,
+        },
+        i,
+    ))
+}
+
+/// Skip the bodies of `pending` heredocs, which start at `at`: each runs
+/// to the line that is its delimiter. Returns where the next command
+/// starts (the end of the text when a body is never closed).
+fn skip_heredoc_bodies(command: &str, mut at: usize, pending: &mut Vec<Heredoc>) -> usize {
+    for heredoc in pending.drain(..) {
+        loop {
+            if at >= command.len() {
+                return command.len();
+            }
+            let end = command[at..].find('\n').map_or(command.len(), |n| at + n);
+            let mut line = command[at..end].trim_end_matches('\r');
+            if heredoc.strip_tabs {
+                line = line.trim_start_matches('\t');
+            }
+            at = (end + 1).min(command.len());
+            if line == heredoc.delimiter {
+                break;
+            }
+        }
+    }
+    at
 }
 
 fn push_trimmed<'a>(parts: &mut Vec<&'a str>, s: &'a str) {
@@ -2579,10 +2678,6 @@ const SCRIPT_SHELLS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "busybox",
 ];
 
-/// Whether a segment runs code built at run time: a shell's `-c` script
-/// or a `source` / `.` operand that is not literal (`bash -c "$x"`,
-/// `sh -c "$(curl …)"`, `source <(…)`, `. "$generated"`). `eval` has its
-/// own validator.
 /// `NAME=value` as a leading word.
 fn is_assignment_word(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
@@ -2592,6 +2687,10 @@ fn is_assignment_word(word: &str) -> bool {
     })
 }
 
+/// Whether a segment runs code built at run time: a shell's `-c` script
+/// or a `source` / `.` operand that is not literal (`bash -c "$x"`,
+/// `sh -c "$(curl …)"`, `source <(…)`, `. "$generated"`). `eval` has its
+/// own validator.
 pub fn dynamic_code(command: &str) -> bool {
     let dynamic = |words: &[&str]| {
         words
@@ -2633,7 +2732,7 @@ pub fn dynamic_code(command: &str) -> bool {
 }
 
 /// The classifier warning that still applies to `command` under `scope`
-/// (ADR 09 §1, as amended): contained redirects, heredoc newlines and
+/// (ADR 09 §1, as amended): contained redirects, newlines and
 /// [`WarningKind::Contained`] structure are absorbed in a jail, every other
 /// warning re-emits. `None` when nothing remains. The approval gate and the
 /// bash tool's output annotation both use this, so a silent gate never
@@ -2670,7 +2769,10 @@ pub fn remaining_warnings<'a>(
         .then(|| scope.cwd.as_str())
         .flatten();
     let redirects_ok = redirects_absorbable(analysis, &scope.roots, cwd);
-    let newline_ok = redirects_ok && !analysis.unattributed_newline;
+    // Every consumer of the compound splitter sees each line as its own
+    // segment (heredoc bodies excepted), so a newline hides nothing the
+    // jail-scoped checks would miss.
+    let newline_ok = redirects_ok;
     let contained_ok = structure_contained(command, classification);
     Some(
         classification
@@ -2695,6 +2797,50 @@ mod tests {
     use super::*;
 
     // ---- split_compound_command -------------------------------------------
+
+    #[test]
+    fn split_on_newlines_like_semicolons() {
+        assert_eq!(
+            split_compound_command("echo a\ngh api user 2>&1\n\necho b"),
+            vec!["echo a", "gh api user 2>&1", "echo b"]
+        );
+        // A continuation and a quoted newline do not end the command.
+        assert_eq!(
+            split_compound_command("echo a \\\n  b\necho 'x\ny' && ls"),
+            vec!["echo a \\\n  b", "echo 'x\ny'", "ls"]
+        );
+    }
+
+    #[test]
+    fn split_skips_heredoc_bodies_and_comments() {
+        assert_eq!(
+            split_compound_command("cat > f <<'EOF'\nrm -rf / && don't\nEOF\nls"),
+            vec!["cat > f <<'EOF'", "ls"]
+        );
+        assert_eq!(
+            split_compound_command("cat <<-END | wc -l\n\tbash -c \"$x\"\n\tEND\necho done"),
+            vec!["cat <<-END", "wc -l", "echo done"]
+        );
+        assert_eq!(
+            split_compound_command("# fetch\ngh api user # who\necho a#b; echo $#"),
+            vec!["gh api user", "echo a#b", "echo $#"]
+        );
+        // An unclosed body swallows the rest, as the shell reads it.
+        assert_eq!(split_compound_command("cat <<EOF\nls"), vec!["cat <<EOF"]);
+        // `<<<` is a here-string, not a heredoc.
+        assert_eq!(
+            split_compound_command("cat <<< x\nls"),
+            vec!["cat <<< x", "ls"]
+        );
+    }
+
+    /// Segment checks see every line, so a newline cannot hide a second
+    /// command from them.
+    #[test]
+    fn segment_checks_see_every_line() {
+        assert!(dynamic_code("echo start\nbash -c \"$script\""));
+        assert!(!dynamic_code("cat <<'EOF'\nbash -c \"$script\"\nEOF"));
+    }
 
     #[test]
     fn split_simple() {

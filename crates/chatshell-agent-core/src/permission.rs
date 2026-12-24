@@ -3017,10 +3017,17 @@ mod tests {
             ("cat > src/f <<'EOF'\nlog > ~/log\nEOF".into(), "allow"),
             ("cat > src/f <<-'EOF'\n\tx\n\tEOF".into(), "allow"),
             ("cat <<'EOF'\necho hi > out.txt\nEOF".into(), "Security"),
-            ("cat > src/f <<'EOF'\nx\nEOF\nls".into(), "Security"),
+            // A newline separates commands like `;`: inside the jail it
+            // interrupts only when a line would on its own.
+            ("cat > src/f <<'EOF'\nx\nEOF\nls".into(), "allow"),
+            ("echo a\ngh api user 2>&1\necho b".into(), "allow"),
+            ("echo start\neval \"$script\"".into(), "Security"),
+            ("ls\ncd ~\necho hi > out.txt".into(), "Security"),
+            // The body's apostrophe is data, so the line after it is
+            // read as the write outside the workspace it is.
             (
                 "cat > src/f <<'EOF'\nit's\nEOF\necho x > ~/f".into(),
-                "Security",
+                "OutOfWorkspaceWrite",
             ),
             // A literal input file is a read the jail polices.
             ("echo hi > out.txt; diff < secret".into(), "allow"),

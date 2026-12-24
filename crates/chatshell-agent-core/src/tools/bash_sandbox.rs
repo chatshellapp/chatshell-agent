@@ -245,9 +245,25 @@ const MASK_MARKER: &str = "permission denied";
 /// interactive prompt, which a non-interactive session cannot answer).
 const CREDENTIAL_MARKERS: &[&str] = &["could not read username for", "could not read password for"];
 
+/// Output fragments of a keychain lookup the sandbox refused because the
+/// command ran without network (the keychain opens only with network on
+/// macOS). They count only while network is blocked: `security` cannot set
+/// up the search, and `gh` reports its keyring token as invalid.
+const KEYCHAIN_MARKERS: &[&str] = &[
+    "one or more parameters passed to a function were not valid",
+    "errsecinteractionnotallowed",
+    "user interaction is not allowed",
+];
+
+/// `gh auth status` and friends: "The token in keyring is invalid."
+fn keychain_token_invalid(lower: &str) -> bool {
+    lower.contains("the token in ") && lower.contains(" is invalid")
+}
+
 /// Classify a failed sandboxed command's output. Network markers win
 /// when network is still blocked; then filesystem markers (including a
-/// permission error on a policy-blocked path); then credential markers.
+/// permission error on a policy-blocked path); then credential markers,
+/// and keychain refusals while network is blocked.
 pub fn detect_denial(output: &str, network_allowed: bool) -> Option<(EscalationKind, String)> {
     let detail = |line: &str| line.trim().chars().take(240).collect::<String>();
     let find = |markers: &[&str]| {
@@ -277,7 +293,20 @@ pub fn detect_denial(output: &str, network_allowed: bool) -> Option<(EscalationK
     }) {
         return Some((EscalationKind::Filesystem, detail(line)));
     }
-    find(CREDENTIAL_MARKERS).map(|line| (EscalationKind::Credentials, line))
+    if let Some(line) = find(CREDENTIAL_MARKERS) {
+        return Some((EscalationKind::Credentials, line));
+    }
+    if network_allowed {
+        return None;
+    }
+    output
+        .lines()
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            KEYCHAIN_MARKERS.iter().any(|marker| lower.contains(marker))
+                || keychain_token_invalid(&lower)
+        })
+        .map(|line| (EscalationKind::Credentials, detail(line)))
 }
 
 /// `STATUS_DLL_INIT_FAILED` and `STATUS_ACCESS_DENIED` as process exit
@@ -448,8 +477,9 @@ once outside the sandbox after the sandbox blocked it. Result below is from that
 /// Result annotation: the command ran with a per-execution delta.
 pub fn note_delta(delta: &ExecutionDelta) -> String {
     format!(
-        "[auto mode: this command ran with {} for this one execution. The shell was restarted \
-         for it and again after, so earlier cd/export state is gone.]",
+        "[auto mode: this command ran with {} for this one execution, in a separate shell that \
+         started from the session's directory and exported variables and handed its changes \
+         back.]",
         delta.describe()
     )
 }
@@ -721,6 +751,28 @@ mod tests {
         assert_eq!(kind, EscalationKind::Credentials);
         assert!(detail.contains("github.com"));
         assert!(note_denied(kind, true).contains("stored credentials"));
+    }
+
+    /// The keychain opens only with network (macOS): a refused lookup
+    /// without network escalates as credentials, so the note tells the
+    /// model to rerun with network instead of letting it trust "invalid".
+    #[test]
+    fn keychain_refusals_without_network_escalate_as_credentials() {
+        let gh = "github.com\n  X Failed to log in to github.com account octo (default)\n  \
+                  - The token in default is invalid.";
+        let (kind, detail) = detect_denial(gh, false).unwrap();
+        assert_eq!(kind, EscalationKind::Credentials);
+        assert!(detail.contains("token in default is invalid"), "{detail}");
+        assert!(note_reported(kind).contains("`network: true`"));
+        let security = "security: SecKeychainSearchCopyNext: One or more parameters passed to \
+                        a function were not valid.";
+        assert_eq!(
+            detect_denial(security, false).map(|(kind, _)| kind),
+            Some(EscalationKind::Credentials)
+        );
+        // With network the keychain answers: the same words are the host's.
+        assert_eq!(detect_denial(gh, true), None);
+        assert_eq!(detect_denial(security, true), None);
     }
 
     #[test]
@@ -1363,6 +1415,26 @@ else:
         let out = run(&f.tool, LOOKUP).await;
         assert!(!out.contains("were not valid"), "{out}");
         assert!(out.contains("could not be found"), "{out}");
+    }
+
+    /// A failed keychain lookup without network escalates as credentials,
+    /// so the model is told to rerun with network rather than trusting
+    /// the tool's "invalid token" reading.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_keychain_lookup_without_network_escalates_as_credentials() {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
+            return;
+        };
+        let out = run(
+            &f.tool,
+            "security find-generic-password -s chatshell-sandbox-probe-item",
+        )
+        .await;
+        let reqs = requests(&f);
+        assert_eq!(reqs.len(), 1, "{out}");
+        assert_eq!(reqs[0].kind, EscalationKind::Credentials, "{out}");
+        assert!(!f.network.load(Ordering::SeqCst));
     }
 
     /// CX-19: an approved delta runs in a one-off jailed shell that
