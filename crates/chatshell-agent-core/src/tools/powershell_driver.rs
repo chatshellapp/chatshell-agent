@@ -513,7 +513,7 @@ pub(crate) async fn run(
     // sees EOF once the command's tree is gone.
     drop(command);
     let mut child = spawned.map_err(spawn_error)?;
-    let tree = ProcessTree::attach(&child);
+    let tree = ProcessTree::attach(&child, launches_mxc_helper(spec));
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     std::thread::Builder::new()
@@ -641,6 +641,11 @@ async fn drain(
     }
 }
 
+/// `spec` starts the MXC sandbox helper rather than a shell.
+fn launches_mxc_helper(spec: &SpawnSpec) -> bool {
+    spec.args.first().map(String::as_str) == Some(crate::mxc_launch::MXC_HELPER_FLAG)
+}
+
 // ===========================================================================
 // Process trees
 // ===========================================================================
@@ -676,12 +681,19 @@ impl Drop for JobHandle {
 impl ProcessTree {
     /// Contain `child`'s tree. `None` when the platform refuses (the run
     /// proceeds; timeout then kills only the direct child).
+    ///
+    /// `helper_only`: `child` is the MXC sandbox helper. Its descendants
+    /// then leave this job silently: Windows refuses to start a packaged
+    /// (Store) app inside the sandbox from a process in a job that keeps its
+    /// children (access denied), and the helper holds MXC's own kill-on-close
+    /// job around the jailed tree, so killing the helper still kills that
+    /// tree.
     #[cfg(windows)]
-    fn attach(child: &tokio::process::Child) -> Option<Self> {
+    fn attach(child: &tokio::process::Child, helper_only: bool) -> Option<Self> {
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
+            JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
         };
         let process = child.raw_handle()?;
         // SAFETY: plain Win32 calls on handles this function owns; the
@@ -693,7 +705,11 @@ impl ProcessTree {
             }
             let job = JobHandle(job);
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            info.BasicLimitInformation.LimitFlags = if helper_only {
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+            } else {
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            };
             let ok = SetInformationJobObject(
                 job.0,
                 JobObjectExtendedLimitInformation,
@@ -708,14 +724,14 @@ impl ProcessTree {
     }
 
     #[cfg(unix)]
-    fn attach(child: &tokio::process::Child) -> Option<Self> {
+    fn attach(child: &tokio::process::Child, _helper_only: bool) -> Option<Self> {
         // `process_group(0)`: the child leads a new group with its pid.
         let pgid = i32::try_from(child.id()?).ok()?;
         Some(ProcessTree { pgid })
     }
 
     #[cfg(not(any(windows, unix)))]
-    fn attach(_child: &tokio::process::Child) -> Option<Self> {
+    fn attach(_child: &tokio::process::Child, _helper_only: bool) -> Option<Self> {
         None
     }
 
@@ -788,6 +804,19 @@ mod tests {
             workdir: None,
             status,
         }
+    }
+
+    #[test]
+    fn only_the_mxc_helper_launch_gets_a_breakaway_job() {
+        let mut spec = SpawnSpec::new(r"C:\app\chatshell-desktop.exe", r"C:\work");
+        spec.args = vec![crate::mxc_launch::MXC_HELPER_FLAG.to_string()];
+        assert!(launches_mxc_helper(&spec));
+        let mut shell = SpawnSpec::new(r"C:\Program Files\PowerShell\7\pwsh.exe", r"C:\work");
+        shell.args = vec!["-NoProfile".to_string()];
+        assert!(!launches_mxc_helper(&shell));
+        assert!(!launches_mxc_helper(&SpawnSpec::new(
+            "pwsh.exe", r"C:\work"
+        )));
     }
 
     #[test]
