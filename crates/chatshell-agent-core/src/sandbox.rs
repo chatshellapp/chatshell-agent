@@ -1576,8 +1576,13 @@ mod tests {
         let backend = SandboxBackend::Bubblewrap(PathBuf::from("/usr/bin/bwrap"));
         let mut p = policy(&root, false);
         p.temp_scratch = Some(root.clone());
-        let args = wrap(&backend, &p, inner(&root)).unwrap().args.join(" ");
-        assert!(!args.contains(&format!("--bind {} /tmp", root.display())));
+        let args = wrap(&backend, &p, inner(&root)).unwrap().args;
+        // Compare whole arguments: on Linux the root's own `--bind R R`
+        // starts with the text `--bind R /tmp`.
+        assert!(
+            !args.windows(3).any(|w| w[0] == "--bind" && w[2] == "/tmp"),
+            "nothing may be bound over /tmp: {args:?}"
+        );
         if cfg!(target_os = "linux") {
             assert!(!temp_channel_available(std::slice::from_ref(&root)));
             let policy = SandboxPolicy::for_bash(None, &root, false);
