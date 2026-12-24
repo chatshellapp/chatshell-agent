@@ -358,6 +358,17 @@ fn login_shell() -> PathBuf {
     PathBuf::from(fallback)
 }
 
+/// The name of the user's login shell (`zsh`, `bash`, `fish`, ...): the
+/// user database entry, then `$SHELL`. `None` when neither names one.
+#[cfg(unix)]
+pub fn login_shell_name() -> Option<String> {
+    [passwd_shell(), std::env::var("SHELL").ok()]
+        .into_iter()
+        .flatten()
+        .map(|shell| shell_name(Path::new(&shell)))
+        .find(|name| !name.is_empty())
+}
+
 #[cfg(unix)]
 fn passwd_shell() -> Option<String> {
     // SAFETY: getpwuid_r writes into the buffers we own; the returned

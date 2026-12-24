@@ -217,8 +217,9 @@ fn run_version_probe(program: &Path, timeout: Duration) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ShellChoice {
-    /// Today's ladder: bash on macOS and Linux; `pwsh`, then Windows
-    /// PowerShell, on Windows.
+    /// macOS and Linux: the user's login shell (zsh or bash; others fall
+    /// back to bash). Windows, which has no login shell: `pwsh`, then
+    /// Windows PowerShell.
     #[default]
     Auto,
     /// macOS, Linux: bash.
@@ -431,7 +432,15 @@ fn windows_candidates() -> Candidates {
 /// profile when Windows has no usable PowerShell.
 pub fn resolve_shell(choice: &ShellChoice, sandboxed: bool) -> (Option<ShellProfile>, Vec<String>) {
     if !cfg!(windows) {
-        return resolve_posix(choice, &|name| path_lookup(name).into_iter().next());
+        #[cfg(unix)]
+        let login = crate::login_env::login_shell_name();
+        #[cfg(not(unix))]
+        let login: Option<String> = None;
+        return resolve_posix(
+            choice,
+            &|name| path_lookup(name).into_iter().next(),
+            login.as_deref(),
+        );
     }
     let resolution = resolve_windows_choice(
         choice,
@@ -446,18 +455,40 @@ pub fn resolve_shell(choice: &ShellChoice, sandboxed: bool) -> (Option<ShellProf
     )
 }
 
-/// macOS and Linux: bash, or zsh when chosen and installed (a missing zsh
-/// falls back to bash with a note). `find` locates an executable.
+/// macOS and Linux: Automatic follows the user's login shell (`login`,
+/// its name), and bash or zsh can be chosen outright. A login shell
+/// ChatShell cannot run commands in (fish, sh, ksh, ...) and a missing
+/// zsh both fall back to bash, with a note. `find` locates an executable.
 pub fn resolve_posix(
     choice: &ShellChoice,
     find: &dyn Fn(&str) -> Option<PathBuf>,
+    login: Option<&str>,
 ) -> (Option<ShellProfile>, Vec<String>) {
+    let zsh = |why: &str| {
+        if find("zsh").is_some() {
+            (Some(ShellProfile::Zsh), Vec::new())
+        } else {
+            (
+                Some(ShellProfile::Bash),
+                vec![format!(
+                    "{why}zsh was not found on PATH; new sessions use bash instead."
+                )],
+            )
+        }
+    };
     match choice {
-        ShellChoice::Zsh if find("zsh").is_some() => (Some(ShellProfile::Zsh), Vec::new()),
-        ShellChoice::Zsh => (
-            Some(ShellProfile::Bash),
-            vec!["zsh was not found on PATH; new sessions use bash instead.".to_string()],
-        ),
+        ShellChoice::Zsh => zsh(""),
+        ShellChoice::Auto => match login {
+            Some("zsh") => zsh("Your login shell is zsh, but "),
+            Some("bash") | None => (Some(ShellProfile::Bash), Vec::new()),
+            Some(other) => (
+                Some(ShellProfile::Bash),
+                vec![format!(
+                    "Your login shell is {other}, which commands cannot run in yet; new sessions \
+                     use bash instead."
+                )],
+            ),
+        },
         _ => (Some(ShellProfile::Bash), Vec::new()),
     }
 }
@@ -843,18 +874,43 @@ mod tests {
     }
 
     #[test]
+    fn automatic_follows_the_login_shell() {
+        let found = |name: &str| (name == "zsh").then(|| PathBuf::from("/bin/zsh"));
+        let missing = |_: &str| None;
+        let auto = |login, find: &dyn Fn(&str) -> Option<PathBuf>| {
+            resolve_posix(&ShellChoice::Auto, find, login)
+        };
+        assert_eq!(
+            auto(Some("zsh"), &found),
+            (Some(ShellProfile::Zsh), Vec::new())
+        );
+        assert_eq!(
+            auto(Some("bash"), &found),
+            (Some(ShellProfile::Bash), Vec::new())
+        );
+        assert_eq!(auto(None, &found), (Some(ShellProfile::Bash), Vec::new()));
+        let (profile, notes) = auto(Some("zsh"), &missing);
+        assert_eq!(profile, Some(ShellProfile::Bash));
+        assert!(notes[0].contains("login shell is zsh"), "{notes:?}");
+        let (profile, notes) = auto(Some("fish"), &found);
+        assert_eq!(profile, Some(ShellProfile::Bash));
+        assert!(notes[0].contains("login shell is fish"), "{notes:?}");
+    }
+
+    #[test]
     fn zsh_is_chosen_only_when_installed() {
         let found = |name: &str| (name == "zsh").then(|| PathBuf::from("/bin/zsh"));
         let missing = |_: &str| None;
         assert_eq!(
-            resolve_posix(&ShellChoice::Zsh, &found),
+            resolve_posix(&ShellChoice::Zsh, &found, Some("bash")),
             (Some(ShellProfile::Zsh), Vec::new())
         );
-        let (profile, notes) = resolve_posix(&ShellChoice::Zsh, &missing);
+        let (profile, notes) = resolve_posix(&ShellChoice::Zsh, &missing, None);
         assert_eq!(profile, Some(ShellProfile::Bash));
         assert!(notes[0].contains("zsh was not found"));
+        // An explicit bash ignores the login shell.
         assert_eq!(
-            resolve_posix(&ShellChoice::Auto, &found).0,
+            resolve_posix(&ShellChoice::Bash, &found, Some("zsh")).0,
             Some(ShellProfile::Bash)
         );
         assert_eq!(ShellProfile::Zsh.dialect(), ShellDialect::Zsh);
