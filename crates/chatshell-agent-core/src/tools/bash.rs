@@ -1923,7 +1923,7 @@ mod tests {
                     program,
                     version: None,
                 }),
-                None => crate::shell_resolver::platform_shell(false)
+                None => crate::shell_resolver::platform_shell()
                     .filter(|shell| shell.dialect().is_powershell()),
             }
         }

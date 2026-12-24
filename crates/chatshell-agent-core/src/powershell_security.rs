@@ -3188,7 +3188,7 @@ mod tests {
             "@'\nhere\n'@ | Out-File notes.txt",
             "foreach ($f in Get-ChildItem *.txt) { $f.Name }",
         ];
-        let program = crate::shell_resolver::platform_shell(false)
+        let program = crate::shell_resolver::platform_shell()
             .and_then(|profile| match profile {
                 crate::shell_resolver::ShellProfile::PowerShell { program, .. } => Some(program),
                 _ => None,
