@@ -111,10 +111,23 @@ pub(crate) fn run() -> Result<i32> {
     )?;
     let mut logger = Logger::new(Mode::Buffer);
     // The SDK's diagnostic buffer may contain command or environment data;
-    // only the launch error message is surfaced.
+    // only the launch error is surfaced. `extended_error` carries the raw
+    // Win32 result, which MXC's diagnostic label can replace (it calls every
+    // failed launch under `WindowsApps` a packaged-app refusal).
     let mut child = BaseContainerRunner::new()
         .spawn(&request, &mut logger, StdioMode::Inherit)
-        .map_err(|error| anyhow::anyhow!("{} ({})", error.error_message, read_roots.describe()))?;
+        .map_err(|error| {
+            let detail = if error.extended_error.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", error.extended_error)
+            };
+            anyhow::anyhow!(
+                "{}{detail} ({})",
+                error.error_message,
+                read_roots.describe()
+            )
+        })?;
     child.wait().context("waiting for the sandboxed command")
 }
 
