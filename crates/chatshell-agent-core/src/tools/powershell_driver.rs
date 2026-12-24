@@ -654,6 +654,10 @@ fn launches_mxc_helper(spec: &SpawnSpec) -> bool {
 pub(crate) struct ProcessTree {
     #[cfg(windows)]
     job: JobHandle,
+    /// The direct child: pid and creation time (FILETIME ticks), so a
+    /// reused pid is never taken for it.
+    #[cfg(windows)]
+    root: (u32, u64),
     #[cfg(unix)]
     pgid: i32,
 }
@@ -719,7 +723,8 @@ impl ProcessTree {
             if ok == 0 || AssignProcessToJobObject(job.0, process as _) == 0 {
                 return None;
             }
-            Some(ProcessTree { job })
+            let root = (child.id()?, win_process::creation_time(process as _)?);
+            Some(ProcessTree { job, root })
         }
     }
 
@@ -736,10 +741,21 @@ impl ProcessTree {
     }
 
     /// Kill every process in the tree.
+    ///
+    /// On Windows the job holds the tree, except where a process starts its
+    /// children outside every job: the Store (MSIX) PowerShell does, so a
+    /// command's own child processes would outlive a timeout. While the root
+    /// still runs, its descendants are therefore also found by parent pid
+    /// (as `taskkill /T` does) and killed after the job.
     pub(crate) fn terminate(&self) {
         #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job.0, 1);
+        {
+            let strays = win_process::descendants_of_live_root(self.root);
+            // SAFETY: the job handle is owned by this tree.
+            unsafe {
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job.0, 1);
+            }
+            win_process::kill_all(&strays);
         }
         #[cfg(unix)]
         unsafe {
@@ -789,6 +805,134 @@ impl Drop for ProcessTree {
     }
 }
 
+/// One process from a system snapshot: pid, parent pid, creation time.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcEntry {
+    pid: u32,
+    parent: u32,
+    created: u64,
+}
+
+/// Pids of every descendant of `root` in `procs`. A process counts as a
+/// child only when it started after its parent, so an entry whose parent
+/// pid was reused by an unrelated, younger process is not followed.
+#[cfg(any(windows, test))]
+fn descendants(root: (u32, u64), procs: &[ProcEntry]) -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut frontier = vec![root];
+    while let Some((pid, created)) = frontier.pop() {
+        for entry in procs {
+            if entry.parent == pid
+                && entry.pid != pid
+                && entry.created >= created
+                && !found.contains(&entry.pid)
+                && entry.pid != root.0
+            {
+                found.push(entry.pid);
+                frontier.push((entry.pid, entry.created));
+            }
+        }
+    }
+    found
+}
+
+#[cfg(windows)]
+mod win_process {
+    use super::{ProcEntry, descendants};
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        TerminateProcess,
+    };
+
+    /// Creation time of `process` in FILETIME ticks.
+    pub(super) fn creation_time(process: HANDLE) -> Option<u64> {
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: `process` is a valid handle; the out-params are plain data.
+        let ok =
+            unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+        (ok != 0)
+            .then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
+
+    fn creation_time_of(pid: u32) -> Option<u64> {
+        // SAFETY: the handle is closed before returning.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let created = creation_time(handle);
+            CloseHandle(handle);
+            created
+        }
+    }
+
+    /// Every running process with a readable creation time.
+    fn snapshot() -> Vec<ProcEntry> {
+        let mut procs = Vec::new();
+        // SAFETY: the snapshot handle is closed before returning; the entry
+        // struct is plain data with its size set as the API requires.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return procs;
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(snap, &mut entry) != 0;
+            while more {
+                if let Some(created) = creation_time_of(entry.th32ProcessID) {
+                    procs.push(ProcEntry {
+                        pid: entry.th32ProcessID,
+                        parent: entry.th32ParentProcessID,
+                        created,
+                    });
+                }
+                more = Process32NextW(snap, &mut entry) != 0;
+            }
+            CloseHandle(snap);
+        }
+        procs
+    }
+
+    /// Descendants of `root`, or none when `root` no longer runs (its pid
+    /// may then belong to another process).
+    pub(super) fn descendants_of_live_root(root: (u32, u64)) -> Vec<u32> {
+        let procs = snapshot();
+        let alive = procs
+            .iter()
+            .any(|entry| entry.pid == root.0 && entry.created == root.1);
+        if alive {
+            descendants(root, &procs)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(super) fn kill_all(pids: &[u32]) {
+        for &pid in pids {
+            // SAFETY: the handle is closed right after use.
+            unsafe {
+                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !handle.is_null() {
+                    TerminateProcess(handle, 1);
+                    CloseHandle(handle);
+                }
+            }
+        }
+    }
+}
+
 // ===========================================================================
 // Tests
 // ===========================================================================
@@ -804,6 +948,26 @@ mod tests {
             workdir: None,
             status,
         }
+    }
+
+    #[test]
+    fn descendants_follow_parent_pids_but_not_reused_ones() {
+        let e = |pid, parent, created| ProcEntry {
+            pid,
+            parent,
+            created,
+        };
+        let procs = [
+            e(10, 1, 100), // root
+            e(11, 10, 110),
+            e(12, 11, 120), // grandchild
+            e(13, 12, 90),  // older than its "parent" 12: pid 12 was reused
+            e(20, 1, 105),  // unrelated
+        ];
+        let mut found = descendants((10, 100), &procs);
+        found.sort();
+        assert_eq!(found, vec![11, 12]);
+        assert!(descendants((20, 105), &procs).is_empty());
     }
 
     #[test]
