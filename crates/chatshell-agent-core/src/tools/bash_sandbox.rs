@@ -1442,6 +1442,48 @@ mod os_sandbox_integration {
         assert!(out.contains("unsignalable"), "{out}");
     }
 
+    /// The runtime directory holds the session bus, which runs
+    /// `systemd-run --user` outside the jail, and the keyring and agent
+    /// sockets. With or without network, none of it is reachable.
+    #[tokio::test]
+    async fn the_session_bus_and_runtime_sockets_are_hidden() {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
+            return;
+        };
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_dir())
+        else {
+            eprintln!("skipping: no XDG_RUNTIME_DIR");
+            return;
+        };
+        let probe = runtime.join(format!("chatshell-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&probe);
+        let _listener = std::os::unix::net::UnixListener::bind(&probe).unwrap();
+        let script = format!(
+            "test -S '{}' && echo probe-visible || echo probe-hidden; \
+             test -S \"$XDG_RUNTIME_DIR/bus\" && echo bus-visible || echo bus-hidden; \
+             echo \"addr=${{DBUS_SESSION_BUS_ADDRESS:-unset}}\"; \
+             if command -v systemd-run >/dev/null; then \
+               systemd-run --user --wait --quiet --collect true >/dev/null 2>&1; \
+               echo \"systemd-run=$?\"; \
+             fi",
+            probe.display()
+        );
+        for network in [false, true] {
+            f.network.store(network, Ordering::SeqCst);
+            let out = run(&f.tool, &script).await;
+            assert!(out.contains("probe-hidden"), "network {network}: {out}");
+            assert!(out.contains("bus-hidden"), "network {network}: {out}");
+            assert!(out.contains("addr=unset"), "network {network}: {out}");
+            assert!(!out.contains("systemd-run=0"), "network {network}: {out}");
+        }
+        let _ = std::fs::remove_file(&probe);
+    }
+
     /// Reads another process's argv and environment through
     /// `sysctl(KERN_PROCARGS2)`, the call behind `ps eww`.
     const PROCARGS_PROBE: &str = r#"

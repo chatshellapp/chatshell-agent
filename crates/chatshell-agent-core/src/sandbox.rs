@@ -35,7 +35,14 @@
 //! namespace, and a new session (no controlling terminal). A `.git`
 //! directory is bound onto itself so it becomes a mount point, which the
 //! kernel refuses to rename or remove (`EBUSY`); a `.git` file (worktree
-//! pointer) is bound read-only.
+//! pointer) is bound read-only. Host IPC endpoints are hidden
+//! ([`IpcMasks`]): a read-only bind does not stop `connect()` on a socket,
+//! and the session bus alone runs `systemd-run --user` outside the jail.
+//! The runtime directory (`/run/user/<uid>`, `$XDG_RUNTIME_DIR`), the
+//! D-Bus and X11 socket directories become empty tmpfs mounts, container
+//! sockets and the sockets the environment names (`SSH_AUTH_SOCK`, the bus
+//! addresses, `DOCKER_HOST`) are masked, and those variables are unset.
+//! Jailed commands therefore reach no keyring, SSH or GPG agent.
 //!
 //! # Known Linux limitations
 //!
@@ -54,6 +61,10 @@
 //!   (bubblewrap refuses symlink mount destinations), and a `.git` absent
 //!   at spawn time cannot be either (mounting would create one on the
 //!   host). In both cases bash can create or replace `.git` with hooks.
+//! - **Other sockets.** Only the known socket locations above are hidden;
+//!   a socket elsewhere (a database's, an agent started under `/tmp`
+//!   without its variable) stays reachable, and so do abstract sockets in
+//!   runs with network, which share the host's network namespace.
 //! - **Nested repositories** (a `.git` below a root, not at it) are not
 //!   anchored on either platform.
 //!
@@ -728,6 +739,17 @@ fn bubblewrap_spec(
         args.push(a.display().to_string());
         args.push(b.display().to_string());
     };
+    // Host IPC endpoints first, so that the binds below (roots, `/tmp`)
+    // still land on top of an emptied directory.
+    let ipc = ipc_masks(&|name| std::env::var_os(name), current_uid());
+    for dir in &ipc.dirs {
+        args.extend([
+            "--perms".into(),
+            "0700".into(),
+            "--tmpfs".into(),
+            dir.display().to_string(),
+        ]);
+    }
     // The temp channel: the scratch is bound over `/tmp`, so `/tmp` is the
     // scratch. Never when a writable root lives under `/tmp` (the overlay
     // would hide it).
@@ -766,6 +788,15 @@ fn bubblewrap_spec(
         } else if meta.is_file() {
             push3(&mut args, "--ro-bind", file_mask, &path);
         }
+    }
+    // Sockets outside the emptied directories, after the root binds so a
+    // root cannot expose one again. A file bound over a socket leaves
+    // nothing to connect to (`ECONNREFUSED`).
+    for socket in &ipc.sockets {
+        push3(&mut args, "--ro-bind", file_mask, socket);
+    }
+    for name in IPC_ENV_VARS {
+        args.extend(["--unsetenv".into(), (*name).into()]);
     }
     if !policy.allow_network {
         args.push("--unshare-net".into());
@@ -928,8 +959,7 @@ fn deny_placeholder() -> Option<PathBuf> {
     static PLACEHOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     PLACEHOLDER
         .get_or_init(|| {
-            // `/proc/self` is owned by the calling process's uid.
-            let uid = std::fs::metadata("/proc/self").ok()?.uid();
+            let uid = current_uid()?;
             let base = std::env::var_os("XDG_RUNTIME_DIR")
                 .map(PathBuf::from)
                 .filter(|dir| dir.is_absolute())
@@ -960,6 +990,129 @@ fn deny_placeholder() -> Option<PathBuf> {
 
 #[cfg(not(target_os = "linux"))]
 fn deny_placeholder() -> Option<PathBuf> {
+    None
+}
+
+/// Directories of host IPC endpoints, emptied in the jail (when they
+/// exist). `/run/user/<uid>` and `$XDG_RUNTIME_DIR` are added per user.
+const IPC_DIRS: &[&str] = &["/run/dbus", "/var/run/dbus", "/tmp/.X11-unix"];
+
+/// Host sockets masked in the jail (when they exist), beside the ones the
+/// [`IPC_SOCKET_VARS`] name.
+const IPC_SOCKETS: &[&str] = &[
+    "/run/docker.sock",
+    "/var/run/docker.sock",
+    "/run/podman/podman.sock",
+    "/run/containerd/containerd.sock",
+    "/run/snapd.socket",
+];
+
+/// Variables naming a socket: `SSH_AUTH_SOCK` is a path, the D-Bus
+/// addresses carry `unix:path=`, `DOCKER_HOST` `unix://`.
+const IPC_SOCKET_VARS: &[&str] = &[
+    "SSH_AUTH_SOCK",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DBUS_SYSTEM_BUS_ADDRESS",
+    "DOCKER_HOST",
+];
+
+/// Variables removed from the jail's environment: they point programs at
+/// the endpoints masked above (or at abstract sockets no mount can hide).
+const IPC_ENV_VARS: &[&str] = &[
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DBUS_SYSTEM_BUS_ADDRESS",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GPG_AGENT_INFO",
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+];
+
+/// Host IPC endpoints the jail hides. A read-only bind does not stop
+/// `connect()` on a socket, and `--unshare-net` covers only abstract
+/// sockets, so every reachable socket file is a way out of the jail: the
+/// session bus runs `systemd-run --user` outside it and reads the Secret
+/// Service; the SSH and GPG agents sign with keys whose files are masked;
+/// a container socket controls the host.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct IpcMasks {
+    /// Emptied with a tmpfs.
+    dirs: Vec<PathBuf>,
+    /// Covered with the deny placeholder.
+    sockets: Vec<PathBuf>,
+}
+
+/// The existing endpoints to hide, for this environment and user.
+fn ipc_masks(env: &dyn Fn(&str) -> Option<std::ffi::OsString>, uid: Option<u32>) -> IpcMasks {
+    let existing_dir = |path: PathBuf| {
+        let path = path.canonicalize().ok()?;
+        (path.is_dir() && path != Path::new("/")).then_some(path)
+    };
+    let mut dirs: Vec<PathBuf> = IPC_DIRS.iter().map(PathBuf::from).collect();
+    dirs.extend(uid.map(|uid| PathBuf::from(format!("/run/user/{uid}"))));
+    dirs.extend(
+        env("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute()),
+    );
+    let mut dirs: Vec<PathBuf> = dirs.into_iter().filter_map(existing_dir).collect();
+    dirs.sort();
+    dirs.dedup();
+
+    let mut sockets: Vec<PathBuf> = IPC_SOCKETS.iter().map(PathBuf::from).collect();
+    for name in IPC_SOCKET_VARS {
+        let Some(value) = env(name) else { continue };
+        sockets.extend(socket_paths(&value.to_string_lossy()));
+    }
+    let mut sockets: Vec<PathBuf> = sockets
+        .into_iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .filter(|path| is_socket(path) && !dirs.iter().any(|dir| path.starts_with(dir)))
+        .collect();
+    sockets.sort();
+    sockets.dedup();
+    IpcMasks { dirs, sockets }
+}
+
+/// Socket paths in a variable's value: a plain absolute path, the
+/// `unix:path=` entries of a D-Bus address list, or a `unix://` URL.
+fn socket_paths(value: &str) -> Vec<PathBuf> {
+    if let Some(path) = value.strip_prefix("unix://") {
+        return vec![PathBuf::from(path)];
+    }
+    if value.starts_with('/') {
+        return vec![PathBuf::from(value)];
+    }
+    value
+        .split(';')
+        .filter_map(|address| address.strip_prefix("unix:"))
+        .flat_map(|params| params.split(','))
+        .filter_map(|param| param.strip_prefix("path="))
+        .map(PathBuf::from)
+        .collect()
+}
+
+#[cfg(unix)]
+fn is_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
+}
+
+#[cfg(not(unix))]
+fn is_socket(_path: &Path) -> bool {
+    false
+}
+
+/// The calling process's uid: `/proc/self` is owned by it (Linux only, the
+/// one platform that runs bubblewrap).
+#[cfg(target_os = "linux")]
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn current_uid() -> Option<u32> {
     None
 }
 
@@ -1284,6 +1437,96 @@ mod tests {
         let session = spec.args.iter().position(|a| a == "--new-session");
         let dash = spec.args.iter().position(|a| a == "--").unwrap();
         assert!(session.is_some_and(|at| at < dash), "{:?}", spec.args);
+    }
+
+    #[test]
+    fn socket_paths_come_from_paths_bus_addresses_and_unix_urls() {
+        assert_eq!(
+            socket_paths("/tmp/ssh-x/agent.1"),
+            [PathBuf::from("/tmp/ssh-x/agent.1")]
+        );
+        assert_eq!(
+            socket_paths("unix:path=/run/user/1000/bus,guid=ab;unix:abstract=/tmp/dbus-x"),
+            [PathBuf::from("/run/user/1000/bus")]
+        );
+        assert_eq!(
+            socket_paths("unix:///run/docker.sock"),
+            [PathBuf::from("/run/docker.sock")]
+        );
+        assert!(socket_paths("tcp://127.0.0.1:2375").is_empty());
+        assert!(socket_paths("unix:abstract=/tmp/dbus-x").is_empty());
+    }
+
+    // Unix sockets and POSIX paths.
+    #[cfg(unix)]
+    #[test]
+    fn ipc_masks_empty_the_runtime_dir_and_cover_named_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let runtime = base.join("runtime");
+        let agents = base.join("agents");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::create_dir_all(&agents).unwrap();
+        let _bus = std::os::unix::net::UnixListener::bind(runtime.join("bus")).unwrap();
+        let _agent = std::os::unix::net::UnixListener::bind(agents.join("agent.1")).unwrap();
+        std::fs::write(agents.join("not-a-socket"), "").unwrap();
+        let env = |name: &str| -> Option<std::ffi::OsString> {
+            match name {
+                "XDG_RUNTIME_DIR" => Some(runtime.clone().into()),
+                "DBUS_SESSION_BUS_ADDRESS" => {
+                    Some(format!("unix:path={}", runtime.join("bus").display()).into())
+                }
+                "SSH_AUTH_SOCK" => Some(agents.join("agent.1").into()),
+                "DOCKER_HOST" => {
+                    Some(format!("unix://{}", agents.join("not-a-socket").display()).into())
+                }
+                _ => None,
+            }
+        };
+        let masks = ipc_masks(&env, None);
+        assert!(masks.dirs.contains(&runtime), "{masks:?}");
+        // The bus sits in the emptied runtime dir: no separate mask. A
+        // variable naming something that is not a socket masks nothing.
+        assert!(masks.sockets.contains(&agents.join("agent.1")), "{masks:?}");
+        assert!(
+            !masks.sockets.iter().any(|s| s.starts_with(&runtime)),
+            "{masks:?}"
+        );
+        assert!(
+            !masks.sockets.contains(&agents.join("not-a-socket")),
+            "{masks:?}"
+        );
+        // `/` is never emptied, and a relative runtime dir is ignored.
+        let root = |name: &str| (name == "XDG_RUNTIME_DIR").then(|| "/".into());
+        assert!(!ipc_masks(&root, None).dirs.contains(&PathBuf::from("/")));
+        let relative = |name: &str| (name == "XDG_RUNTIME_DIR").then(|| ".".into());
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert!(!ipc_masks(&relative, None).dirs.contains(&cwd));
+    }
+
+    // Seatbelt and bubblewrap argument builders over POSIX paths.
+    #[cfg(unix)]
+    #[test]
+    fn bubblewrap_unsets_the_ipc_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let backend = SandboxBackend::Bubblewrap(PathBuf::from("/usr/bin/bwrap"));
+        let args = wrap(&backend, &policy(&root, true), inner(&root))
+            .unwrap()
+            .args;
+        let dash = args.iter().position(|a| a == "--").unwrap();
+        for name in [
+            "DBUS_SESSION_BUS_ADDRESS",
+            "SSH_AUTH_SOCK",
+            "GPG_AGENT_INFO",
+        ] {
+            assert!(
+                args[..dash]
+                    .windows(2)
+                    .any(|w| w[0] == "--unsetenv" && w[1] == name),
+                "{name}: {args:?}"
+            );
+        }
     }
 
     // Seatbelt and bubblewrap argument builders over POSIX paths.
