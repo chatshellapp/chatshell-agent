@@ -219,13 +219,27 @@ impl<P: ShellProcess> BashSession<P> {
         spill: Option<SpillTarget>,
     ) -> Result<CommandOutput, BashError> {
         let marker = Self::make_marker("DONE");
+        let delimiter = Self::make_marker("CMD");
 
+        // The command reaches the shell as data, not as script text: a quoted
+        // here-document fills a variable and `eval` runs it. Written raw, an
+        // unfinished command (`echo $((1 +`, an open quote, a trailing `\`)
+        // would swallow the marker line below and hang until the timeout;
+        // through `eval` it is a syntax error with an exit code, in bash and
+        // zsh alike. `read` returns 1 at the end of its input, hence
+        // `|| true` for a session that ran `set -e`.
+        //
         // The marker echo must be a separate command so $? captures the
         // exit code of the user's command, not something internal. It also
         // reports the shell's directory (newlines replaced, so a hostile
         // directory name cannot break the line protocol): the gate trusts
         // relative write targets only while the shell is where it started.
-        let script = format!("{command}\necho \"{marker}$?|${{PWD//$'\\n'/?}}\"\n");
+        let script = format!(
+            "IFS= read -r -d '' __chatshell_cmd <<'{delimiter}' || true\n{command}\n{delimiter}\n\
+             eval \"$__chatshell_cmd\"\n\
+             echo \"{marker}$?|${{PWD//$'\\n'/?}}\"\n\
+             unset __chatshell_cmd\n"
+        );
 
         self.proc
             .write_stdin(script.as_bytes())
@@ -2192,6 +2206,63 @@ mod tests {
             out.captured.inline
         );
         assert!(!session.is_alive(), "session killed on timeout");
+    }
+
+    // Spawns bash, and zsh where it is installed (macOS and Linux).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unfinished_command_is_a_syntax_error_not_a_hang() {
+        let shells: Vec<(&str, Vec<String>)> = std::iter::once(("bash", Vec::new()))
+            .chain(
+                std::process::Command::new("zsh")
+                    .args(["-fc", "true"])
+                    .status()
+                    .is_ok_and(|s| s.success())
+                    .then(|| ("zsh", vec!["-f".to_string()])),
+            )
+            .collect();
+        for (shell, args) in shells {
+            let mut spec = SpawnSpec::new(shell, "/tmp");
+            spec.args = args;
+            let mut session = BashSession::new(&TokioSpawner, spec).await.unwrap();
+            // A trailing backslash is valid: it continues into nothing.
+            let cases = [
+                ("echo $((1 +", false),
+                ("echo 'open", false),
+                ("if true; then", false),
+                ("echo a \\", true),
+            ];
+            for (command, valid) in cases {
+                let out = session
+                    .execute(command, Duration::from_secs(10), None)
+                    .await
+                    .unwrap_or_else(|e| panic!("{shell}: {command:?}: {e:?}"));
+                assert!(!out.timed_out, "{shell}: {command:?} hung");
+                assert_eq!(
+                    out.exit_code == 0,
+                    valid,
+                    "{shell}: {command:?}: {:?}",
+                    out.captured
+                );
+            }
+            // The session survives, keeps its state and exit codes, and
+            // `set -e` does not end it on the framing's own `read`.
+            let out = session
+                .execute("f() { return 4; }; f", Duration::from_secs(10), None)
+                .await
+                .unwrap_or_else(|e| panic!("{shell}: {e:?}"));
+            assert_eq!(out.exit_code, 4, "{shell}");
+            let out = session
+                .execute("set -e; cd /; X=kept", Duration::from_secs(10), None)
+                .await
+                .unwrap_or_else(|e| panic!("{shell}: {e:?}"));
+            assert_eq!(out.exit_code, 0, "{shell}: {:?}", out.captured);
+            let out = session
+                .execute("echo \"$X $PWD\"", Duration::from_secs(10), None)
+                .await
+                .unwrap_or_else(|e| panic!("{shell}: {e:?}"));
+            assert_eq!(out.captured.inline, "kept /", "{shell}");
+        }
     }
 
     // Spawns bash (macOS and Linux; Windows runs PowerShell).
