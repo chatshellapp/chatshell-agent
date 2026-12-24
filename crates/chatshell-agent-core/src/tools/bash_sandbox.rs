@@ -245,25 +245,44 @@ const MASK_MARKER: &str = "permission denied";
 /// interactive prompt, which a non-interactive session cannot answer).
 const CREDENTIAL_MARKERS: &[&str] = &["could not read username for", "could not read password for"];
 
-/// Output fragments of a keychain lookup the sandbox refused because the
-/// command ran without network (the keychain opens only with network on
-/// macOS). They count only while network is blocked: `security` cannot set
-/// up the search, and `gh` reports its keyring token as invalid.
+/// macOS's own errors for a keychain lookup the sandbox refused (the
+/// keychain opens only with network): `security` cannot set up the
+/// search, and the Security framework refuses the interaction.
 const KEYCHAIN_MARKERS: &[&str] = &[
     "one or more parameters passed to a function were not valid",
     "errsecinteractionnotallowed",
     "user interaction is not allowed",
 ];
 
-/// `gh auth status` and friends: "The token in keyring is invalid."
-fn keychain_token_invalid(lower: &str) -> bool {
-    lower.contains("the token in ") && lower.contains(" is invalid")
+/// Words a CLI tool uses when it cannot find or use its stored login.
+/// Tools word this their own way ("token is invalid", "not logged in"),
+/// so no tool is named: without network any of these may mean the
+/// keychain was closed.
+const LOGIN_WORDS: &[&str] = &[
+    "token",
+    "keychain",
+    "keyring",
+    "credential",
+    "not logged in",
+    "authenticat",
+];
+
+/// The first line of a failed command's output that points at the closed
+/// keychain: one of macOS's errors, or a login word.
+fn keychain_closed(output: &str) -> Option<&str> {
+    output.lines().find(|line| {
+        let lower = line.to_ascii_lowercase();
+        KEYCHAIN_MARKERS
+            .iter()
+            .chain(LOGIN_WORDS)
+            .any(|marker| lower.contains(marker))
+    })
 }
 
 /// Classify a failed sandboxed command's output. Network markers win
 /// when network is still blocked; then filesystem markers (including a
 /// permission error on a policy-blocked path); then credential markers,
-/// and keychain refusals while network is blocked.
+/// and on macOS, while network is blocked, signs of the closed keychain.
 pub fn detect_denial(output: &str, network_allowed: bool) -> Option<(EscalationKind, String)> {
     let detail = |line: &str| line.trim().chars().take(240).collect::<String>();
     let find = |markers: &[&str]| {
@@ -296,17 +315,10 @@ pub fn detect_denial(output: &str, network_allowed: bool) -> Option<(EscalationK
     if let Some(line) = find(CREDENTIAL_MARKERS) {
         return Some((EscalationKind::Credentials, line));
     }
-    if network_allowed {
+    if network_allowed || !cfg!(target_os = "macos") {
         return None;
     }
-    output
-        .lines()
-        .find(|line| {
-            let lower = line.to_ascii_lowercase();
-            KEYCHAIN_MARKERS.iter().any(|marker| lower.contains(marker))
-                || keychain_token_invalid(&lower)
-        })
-        .map(|line| (EscalationKind::Credentials, detail(line)))
+    keychain_closed(output).map(|line| (EscalationKind::Credentials, detail(line)))
 }
 
 /// `STATUS_DLL_INIT_FAILED` and `STATUS_ACCESS_DENIED` as process exit
@@ -753,26 +765,43 @@ mod tests {
         assert!(note_denied(kind, true).contains("stored credentials"));
     }
 
-    /// The keychain opens only with network (macOS): a refused lookup
-    /// without network escalates as credentials, so the note tells the
-    /// model to rerun with network instead of letting it trust "invalid".
+    /// Without network the keychain is closed (macOS). macOS's errors and
+    /// a tool's own words for a missing login both point at it; other
+    /// failures do not.
     #[test]
-    fn keychain_refusals_without_network_escalate_as_credentials() {
+    fn closed_keychain_signs_name_no_tool() {
+        for out in [
+            "  - The token in default is invalid.",
+            "ERROR: Please run 'az login' to setup account. No credentials found.",
+            "[ERROR] You are not logged in.",
+            "Error: authentication required",
+            "Error saving credentials: error storing credentials in keyring",
+            "security: SecKeychainSearchCopyNext: One or more parameters passed to a function \
+             were not valid.",
+        ] {
+            assert!(keychain_closed(out).is_some(), "{out}");
+        }
+        for out in [
+            "grep: no match",
+            "test failed: expected 3, got 4",
+            "make: *** [all] Error 2",
+        ] {
+            assert!(keychain_closed(out).is_none(), "{out}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_closed_keychain_escalates_as_credentials_without_network() {
         let gh = "github.com\n  X Failed to log in to github.com account octo (default)\n  \
                   - The token in default is invalid.";
         let (kind, detail) = detect_denial(gh, false).unwrap();
         assert_eq!(kind, EscalationKind::Credentials);
         assert!(detail.contains("token in default is invalid"), "{detail}");
         assert!(note_reported(kind).contains("`network: true`"));
-        let security = "security: SecKeychainSearchCopyNext: One or more parameters passed to \
-                        a function were not valid.";
-        assert_eq!(
-            detect_denial(security, false).map(|(kind, _)| kind),
-            Some(EscalationKind::Credentials)
-        );
         // With network the keychain answers: the same words are the host's.
         assert_eq!(detect_denial(gh, true), None);
-        assert_eq!(detect_denial(security, true), None);
+        assert_eq!(detect_denial("grep: no match", false), None);
     }
 
     #[test]

@@ -151,7 +151,10 @@ pub fn sandbox_guidance(network_allowed: bool) -> String {
          work."
     };
     let keychain = if cfg!(target_os = "macos") {
-        " Commands with network can also use the login keychain (credential helpers, `gh`)."
+        " The login keychain opens only with network: a CLI tool that keeps its login there \
+         (credential helpers, cloud and vendor CLIs) needs `network: true` even for a local \
+         check such as its auth status, and without it may report the login as missing or \
+         invalid."
     } else {
         ""
     };
