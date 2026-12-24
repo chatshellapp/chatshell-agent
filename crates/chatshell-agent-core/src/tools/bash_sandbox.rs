@@ -254,28 +254,49 @@ const KEYCHAIN_MARKERS: &[&str] = &[
     "user interaction is not allowed",
 ];
 
-/// Words a CLI tool uses when it cannot find or use its stored login.
-/// Tools word this their own way ("token is invalid", "not logged in"),
-/// so no tool is named: without network any of these may mean the
-/// keychain was closed.
+/// Words a CLI tool uses for its stored login. Tools word a failure
+/// their own way ("token is invalid", "not logged in"), so no tool is
+/// named.
 const LOGIN_WORDS: &[&str] = &[
     "token",
     "keychain",
     "keyring",
     "credential",
-    "not logged in",
+    "login",
+    "logged in",
     "authenticat",
 ];
 
+/// Words that make a login line a failure. A login word alone is not
+/// enough: a config dump (`oauth_token: …`) or a tool's own progress
+/// line ("sent the token") mentions one without anything failing.
+const FAILURE_WORDS: &[&str] = &[
+    "invalid",
+    "not found",
+    "no credential",
+    "failed",
+    "error",
+    "unable",
+    "could not",
+    "cannot",
+    "can't",
+    "denied",
+    "missing",
+    "expired",
+    "required",
+    "unauthorized",
+    "not logged in",
+    "not authenticated",
+];
+
 /// The first line of a failed command's output that points at the closed
-/// keychain: one of macOS's errors, or a login word.
+/// keychain: one of macOS's errors, or a login word next to a failure
+/// word.
 fn keychain_closed(output: &str) -> Option<&str> {
     output.lines().find(|line| {
         let lower = line.to_ascii_lowercase();
-        KEYCHAIN_MARKERS
-            .iter()
-            .chain(LOGIN_WORDS)
-            .any(|marker| lower.contains(marker))
+        let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+        has(KEYCHAIN_MARKERS) || (has(LOGIN_WORDS) && has(FAILURE_WORDS))
     })
 }
 
@@ -481,10 +502,11 @@ fn names_blocked_path(line: &str, policy: &ReadClassifier) -> bool {
 pub const NOTE_RETRIED_UNSANDBOXED: &str = "[sandbox escalation: the OS sandbox blocked this command; \
 the user approved running it once outside the sandbox. Result below is from that run.]";
 
-/// Result annotation: run once outside the sandbox after the user tapped
-/// run-anyway on an auto-mode sandbox denial.
-pub const NOTE_RUN_ANYWAY_UNSANDBOXED: &str = "[auto mode: the user chose to run this command \
-once outside the sandbox after the sandbox blocked it. Result below is from that run.]";
+/// Result annotation: one approved run outside the sandbox. The user
+/// (run-anyway on a denial) or the reviewer (a declared
+/// `sandbox: "outside"`) may have approved it, so the note names neither.
+pub const NOTE_RAN_ONCE_OUTSIDE: &str = "[auto mode: this command was approved to run once \
+outside the sandbox. Result below is from that run.]";
 
 /// Result annotation: the command ran with a per-execution delta.
 pub fn note_delta(delta: &ExecutionDelta) -> String {
@@ -781,7 +803,12 @@ mod tests {
         ] {
             assert!(keychain_closed(out).is_some(), "{out}");
         }
+        // Mentions of a login with nothing failing, and failures with no
+        // login in them.
         for out in [
+            "    oauth_token: sbp_FAKE_b75dbf9ad7b21fe0ce39b6bf0e701132",
+            "sbprobe: sent the token from file; echoed back by the server: yes",
+            "Logged in as probe-user (token from file).",
             "grep: no match",
             "test failed: expected 3, got 4",
             "make: *** [all] Error 2",

@@ -30,7 +30,7 @@ use crate::tools::bash_output::{Captured, OutputCapture, SpillTarget, spill_noti
 use crate::tools::bash_sandbox::{
     BashSandbox, EscalationDecision, EscalationKind, EscalationRequest, ExecutionDelta,
     NOTE_NETWORK_ALLOWED, NOTE_NETWORK_ALLOWED_KEPT, NOTE_NETWORK_RULE_SAVED,
-    NOTE_RETRIED_UNSANDBOXED, NOTE_RUN_ANYWAY_UNSANDBOXED, NOTE_SANDBOX_UNAVAILABLE, detect_denial,
+    NOTE_RAN_ONCE_OUTSIDE, NOTE_RETRIED_UNSANDBOXED, NOTE_SANDBOX_UNAVAILABLE, detect_denial,
     detect_startup_failure, host_refusal, note_delta, note_denied, note_host_refused,
     note_reported,
 };
@@ -946,7 +946,7 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
             if let Some(mut session) = once.take() {
                 session.kill().await;
             }
-            let notes = vec![NOTE_RUN_ANYWAY_UNSANDBOXED.to_string()];
+            let notes = vec![NOTE_RAN_ONCE_OUTSIDE.to_string()];
             return Ok(self.render(rerun?, timeout_secs, &warn_prefix, &notes));
         }
         let delta = delta.filter(|_| {
@@ -1391,7 +1391,7 @@ impl<S: ShellSpawner + Default> BashTool<S> {
             let (run, _) = self
                 .run_powershell(session, command, workdir, None, None, timeout)
                 .await?;
-            let notes = vec![NOTE_RUN_ANYWAY_UNSANDBOXED.to_string()];
+            let notes = vec![NOTE_RAN_ONCE_OUTSIDE.to_string()];
             self.publish_ps_drift(session);
             return Ok(self.render(run_output(run), timeout_secs, &warn_prefix, &notes));
         }
