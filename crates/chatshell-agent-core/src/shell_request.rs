@@ -155,6 +155,10 @@ pub fn sandbox_guidance(network_allowed: bool) -> String {
          (credential helpers, cloud and vendor CLIs) needs `network: true` even for a local \
          check such as its auth status, and without it may report the login as missing or \
          invalid."
+    } else if cfg!(windows) {
+        " The Windows Credential Manager stays closed inside the sandbox: a CLI tool that keeps \
+         its login there needs `sandbox: \"outside\"` even for a local check such as its auth \
+         status, and inside may report the login as missing or \"Access is denied\"."
     } else {
         ""
     };

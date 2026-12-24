@@ -289,6 +289,21 @@ const FAILURE_WORDS: &[&str] = &[
     "not authenticated",
 ];
 
+/// The first line of a failed command's output where a Windows
+/// credential lookup was refused: PSEC keeps the Credential Manager
+/// closed, and the refusal reads like any access denial ("Windows
+/// Credential Manager: Access is denied. (os error 5)"), so it counts
+/// only next to a login word. A refused path ("Access to the path ... is
+/// denied") stays a filesystem denial.
+fn credential_store_refused(output: &str) -> Option<&str> {
+    output.lines().find(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("access is denied")
+            && !lower.contains(ACCESS_TO_PATH_MARKER)
+            && LOGIN_WORDS.iter().any(|word| lower.contains(word))
+    })
+}
+
 /// The first line of a failed command's output that points at the closed
 /// keychain: one of macOS's errors, or a login word next to a failure
 /// word.
@@ -301,9 +316,10 @@ fn keychain_closed(output: &str) -> Option<&str> {
 }
 
 /// Classify a failed sandboxed command's output. Network markers win
-/// when network is still blocked; then filesystem markers (including a
-/// permission error on a policy-blocked path); then credential markers,
-/// and on macOS, while network is blocked, signs of the closed keychain.
+/// when network is still blocked; then, on Windows, a refused credential
+/// store; then filesystem markers (including a permission error on a
+/// policy-blocked path); then credential markers, and on macOS, while
+/// network is blocked, signs of the closed keychain.
 pub fn detect_denial(output: &str, network_allowed: bool) -> Option<(EscalationKind, String)> {
     let detail = |line: &str| line.trim().chars().take(240).collect::<String>();
     let find = |markers: &[&str]| {
@@ -317,6 +333,11 @@ pub fn detect_denial(output: &str, network_allowed: bool) -> Option<(EscalationK
     };
     if !network_allowed && let Some(line) = find(NETWORK_MARKERS) {
         return Some((EscalationKind::Network, line));
+    }
+    if cfg!(windows)
+        && let Some(line) = credential_store_refused(output)
+    {
+        return Some((EscalationKind::Credentials, detail(line)));
     }
     if let Some(line) = find(FILESYSTEM_MARKERS) {
         return Some((EscalationKind::Filesystem, line));
@@ -532,15 +553,16 @@ pub fn note_reported(kind: EscalationKind) -> String {
 /// How the model asks for the access a denial of `kind` names (the
 /// declared-request parameters, [`crate::shell_request`]).
 fn rerun_hint(kind: EscalationKind) -> &'static str {
+    const NETWORK: &str = "rerun it with `network: true` and a one-sentence justification";
+    const OUTSIDE: &str = "rerun it with `sandbox: \"outside\"` and a one-sentence justification";
     match kind {
-        // The keychain opens with network (macOS); credential helpers
-        // that need it also talk to their service.
-        EscalationKind::Network | EscalationKind::Credentials => {
-            "rerun it with `network: true` and a one-sentence justification"
-        }
-        EscalationKind::Filesystem | EscalationKind::Startup => {
-            "rerun it with `sandbox: \"outside\"` and a one-sentence justification"
-        }
+        EscalationKind::Network => NETWORK,
+        // Windows keeps the Credential Manager closed in the sandbox
+        // whatever the network; the macOS keychain opens with network,
+        // and credential helpers that need it also talk to their service.
+        EscalationKind::Credentials if cfg!(windows) => OUTSIDE,
+        EscalationKind::Credentials => NETWORK,
+        EscalationKind::Filesystem | EscalationKind::Startup => OUTSIDE,
     }
 }
 
@@ -549,6 +571,9 @@ fn blocked_what(kind: EscalationKind) -> &'static str {
         EscalationKind::Network => "network access",
         EscalationKind::Filesystem => {
             "a filesystem operation (a write outside the workspace, or a protected path)"
+        }
+        EscalationKind::Credentials if cfg!(windows) => {
+            "access to stored credentials (Windows Credential Manager or a credential helper)"
         }
         EscalationKind::Credentials => {
             "access to stored credentials (keychain or credential helper)"
@@ -815,6 +840,41 @@ mod tests {
         ] {
             assert!(keychain_closed(out).is_none(), "{out}");
         }
+    }
+
+    /// PSEC refuses the Credential Manager with a bare access denial; next
+    /// to a login word it is a credentials denial, a refused path is not.
+    #[test]
+    fn a_refused_windows_credential_store_is_recognized() {
+        let out = "You are not logged in: no token found.\n  - Windows Credential Manager: \
+                   Access is denied. (os error 5)\nRun `sbprobe login` first.";
+        assert!(
+            credential_store_refused(out).is_some_and(|line| line.contains("Credential Manager"))
+        );
+        for out in [
+            "Set-Content : Access to the path 'C:\\Users\\me\\token.txt' is denied.",
+            "Access is denied.",
+            "Logged in as probe-user (token from file).",
+        ] {
+            assert!(credential_store_refused(out).is_none(), "{out}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_credential_store_escalates_as_credentials_on_windows() {
+        let out = "  - Windows Credential Manager: Access is denied. (os error 5)";
+        for network in [false, true] {
+            let (kind, detail) = detect_denial(out, network).unwrap();
+            assert_eq!(kind, EscalationKind::Credentials);
+            assert!(detail.contains("Credential Manager"), "{detail}");
+        }
+        let note = note_reported(EscalationKind::Credentials);
+        assert!(note.contains("Windows Credential Manager"), "{note}");
+        assert!(note.contains("`sandbox: \"outside\"`"), "{note}");
+        // A plain access denial stays a filesystem denial.
+        let (kind, _) = detect_denial("Access is denied.", false).unwrap();
+        assert_eq!(kind, EscalationKind::Filesystem);
     }
 
     #[cfg(target_os = "macos")]
