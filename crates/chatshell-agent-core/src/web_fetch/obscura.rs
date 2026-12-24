@@ -349,7 +349,11 @@ mod tests {
     async fn test_run_fetch_returns_stdout_html() {
         let dir = std::env::temp_dir().join("chatshell-obscura-test-stub");
         std::fs::create_dir_all(&dir).unwrap();
+        // Windows starts a script only by its extension; `.cmd` runs through cmd.exe.
+        #[cfg(unix)]
         let stub = dir.join("obscura-stub");
+        #[cfg(not(unix))]
+        let stub = dir.join("obscura-stub.cmd");
         #[cfg(unix)]
         {
             std::fs::write(
@@ -361,7 +365,7 @@ mod tests {
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         #[cfg(not(unix))]
-        std::fs::write(&stub, "@echo <html>stub</html>").unwrap();
+        std::fs::write(&stub, "@echo ^<html^>stub^</html^>").unwrap();
 
         let html = run_fetch(&stub, "https://example.com", Duration::from_secs(10))
             .await
@@ -373,7 +377,10 @@ mod tests {
     async fn test_run_fetch_times_out() {
         let dir = std::env::temp_dir().join("chatshell-obscura-test-stub");
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
         let stub = dir.join("obscura-sleep-stub");
+        #[cfg(not(unix))]
+        let stub = dir.join("obscura-sleep-stub.cmd");
         #[cfg(unix)]
         {
             std::fs::write(&stub, "#!/bin/sh\nsleep 30\n").unwrap();

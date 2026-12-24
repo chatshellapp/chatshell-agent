@@ -394,6 +394,7 @@ fn passwd_shell() -> Option<String> {
     }
 }
 
+#[cfg(unix)]
 fn shell_name(path: &Path) -> String {
     path.file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -526,14 +527,16 @@ mod tests {
         out.extend_from_slice(b"PWD=/tmp\0SHLVL=2\0");
         out.extend_from_slice(b"BAD NAME=x\0=novalue\0JAVA_HOME=/opt/jdk\0");
         let vars = parse_records(&out).unwrap();
-        assert_eq!(
-            vars,
-            vec![
-                ("PATH".to_string(), "/opt/homebrew/bin:/usr/bin".to_string()),
-                ("MULTI".to_string(), "line1\nline2".to_string()),
-                ("JAVA_HOME".to_string(), "/opt/jdk".to_string()),
-            ]
-        );
+        let mut expected = vec![
+            ("PATH".to_string(), "/opt/homebrew/bin:/usr/bin".to_string()),
+            ("MULTI".to_string(), "line1\nline2".to_string()),
+        ];
+        // Windows allows spaces in variable names; POSIX shells do not.
+        if cfg!(windows) {
+            expected.push(("BAD NAME".to_string(), "x".to_string()));
+        }
+        expected.push(("JAVA_HOME".to_string(), "/opt/jdk".to_string()));
+        assert_eq!(vars, expected);
         assert!(parse_records(b"no marker here").is_none());
     }
 
