@@ -286,13 +286,15 @@ impl ShellSpawner for TokioSpawner {
     }
 }
 
-/// SIGKILL to the shell's group and, on macOS, to every descendant of the
-/// shell found by parent pid first: a command that started a new session
-/// or group (`setsid`, `perl -e 'POSIX::setsid()'`) left the group but is
-/// still the shell's descendant while the shell runs.
+/// SIGKILL to every descendant of the shell found by parent pid, then to
+/// the shell's group: a command that started a new session or group
+/// (`setsid`, `perl -e 'POSIX::setsid()'`) left the group but is still the
+/// shell's descendant while the shell runs. Descendants come from
+/// `libproc` on macOS and `/proc` on Linux; elsewhere only the group is
+/// killed.
 #[cfg(unix)]
 fn kill_process_tree(pgid: libc::pid_t) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     for pid in descendants(pgid) {
         // SAFETY: plain signal delivery to a pid we just listed.
         unsafe {
@@ -305,28 +307,111 @@ fn kill_process_tree(pgid: libc::pid_t) {
     }
 }
 
-/// Every descendant of `root`, by parent pid (macOS `libproc`).
-#[cfg(target_os = "macos")]
-fn descendants(root: libc::pid_t) -> Vec<libc::pid_t> {
-    const CAPACITY: usize = 1024;
+/// At most this many descendants are collected.
+#[cfg(any(target_os = "macos", target_os = "linux", all(unix, test)))]
+const MAX_DESCENDANTS: usize = 4096;
+
+/// Every descendant of `root`, breadth first, given each pid's children.
+#[cfg(any(target_os = "macos", target_os = "linux", all(unix, test)))]
+fn walk_descendants(
+    root: libc::pid_t,
+    mut children: impl FnMut(libc::pid_t) -> Vec<libc::pid_t>,
+) -> Vec<libc::pid_t> {
     let mut found = Vec::new();
-    let mut queue = vec![root];
-    while let Some(parent) = queue.pop() {
-        let mut buffer = vec![0 as libc::pid_t; CAPACITY];
-        let bytes = (CAPACITY * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
-        // SAFETY: the buffer is writable for `bytes` bytes.
-        let n = unsafe { libc::proc_listchildpids(parent, buffer.as_mut_ptr().cast(), bytes) };
-        if n <= 0 {
-            continue;
-        }
-        for &pid in buffer.iter().take((n as usize).min(CAPACITY)) {
-            if pid > 0 && pid != root && !found.contains(&pid) && found.len() < 4096 {
+    let mut queue = std::collections::VecDeque::from([root]);
+    while let Some(parent) = queue.pop_front() {
+        for pid in children(parent) {
+            if pid > 0 && pid != root && !found.contains(&pid) && found.len() < MAX_DESCENDANTS {
                 found.push(pid);
-                queue.push(pid);
+                queue.push_back(pid);
             }
         }
     }
     found
+}
+
+/// Every descendant of `root`, by parent pid (macOS `libproc`).
+#[cfg(target_os = "macos")]
+fn descendants(root: libc::pid_t) -> Vec<libc::pid_t> {
+    const CAPACITY: usize = 1024;
+    walk_descendants(root, |parent| {
+        let mut buffer = vec![0 as libc::pid_t; CAPACITY];
+        let bytes = (CAPACITY * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        // SAFETY: the buffer is writable for `bytes` bytes.
+        let n = unsafe { libc::proc_listchildpids(parent, buffer.as_mut_ptr().cast(), bytes) };
+        let n = if n <= 0 {
+            0
+        } else {
+            (n as usize).min(CAPACITY)
+        };
+        buffer.truncate(n);
+        buffer
+    })
+}
+
+/// Every descendant of `root`, by parent pid (one pass over `/proc/*/stat`).
+#[cfg(target_os = "linux")]
+fn descendants(root: libc::pid_t) -> Vec<libc::pid_t> {
+    let mut parents: Vec<(libc::pid_t, libc::pid_t)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<libc::pid_t>().ok())
+            else {
+                continue;
+            };
+            if let Some(ppid) = std::fs::read_to_string(entry.path().join("stat"))
+                .ok()
+                .as_deref()
+                .and_then(stat_parent_pid)
+            {
+                parents.push((pid, ppid));
+            }
+        }
+    }
+    walk_descendants(root, |parent| {
+        parents
+            .iter()
+            .filter(|(_, ppid)| *ppid == parent)
+            .map(|(pid, _)| *pid)
+            .collect()
+    })
+}
+
+/// The parent pid in a `/proc/<pid>/stat` line: `pid (comm) state ppid …`.
+/// `comm` may hold spaces and parentheses, so fields are counted from the
+/// last `)`.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn stat_parent_pid(stat: &str) -> Option<libc::pid_t> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(all(test, unix))]
+mod descendant_tests {
+    use super::*;
+
+    #[test]
+    fn stat_parent_pid_skips_odd_command_names() {
+        assert_eq!(stat_parent_pid("42 (sleep) S 7 42 42 0"), Some(7));
+        assert_eq!(stat_parent_pid("42 (a) b (c) R 9 1 1"), Some(9));
+        assert_eq!(stat_parent_pid("42 (x y)) Z 13"), Some(13));
+        assert_eq!(stat_parent_pid("garbage"), None);
+    }
+
+    #[test]
+    fn walk_descendants_finds_grandchildren_once() {
+        // 1 -> 2, 3; 2 -> 4; 4 -> 2 (a cycle must not loop).
+        let tree = |p: libc::pid_t| match p {
+            1 => vec![2, 3],
+            2 => vec![4],
+            4 => vec![2, 1],
+            _ => vec![],
+        };
+        assert_eq!(walk_descendants(1, tree), vec![2, 3, 4]);
+    }
 }
 
 impl ShellProcess for TokioShell {

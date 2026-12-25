@@ -1838,22 +1838,18 @@ mod tests {
     }
 
     /// A timeout ends what the command started, not only the shell: the
-    /// shell leads its own process group, and on macOS descendants that
-    /// left the group (`setsid`) are found by parent pid.
+    /// shell leads its own process group, and descendants that left the
+    /// group (`setsid`) are found by parent pid (macOS and Linux).
     #[cfg(unix)]
     #[tokio::test]
     async fn a_timeout_kills_the_commands_children() {
         let dir = tempfile::tempdir().unwrap();
         let tool =
             BashTool::<TokioSpawner>::with_working_directory(dir.path().display().to_string());
-        let mut command = "sh -c 'echo $$ > child.pid; exec sleep 60' & ".to_string();
-        if cfg!(target_os = "macos") {
-            command.push_str(
-                "perl -e 'use POSIX; POSIX::setsid(); open my $f, \">\", \"sid.pid\"; \
-                 print $f $$; close $f; exec \"sleep\", \"60\"' & ",
-            );
-        }
-        command.push_str("sleep 60");
+        let command = "sh -c 'echo $$ > child.pid; exec sleep 60' & \
+                       perl -e 'use POSIX; POSIX::setsid(); open my $f, \">\", \"sid.pid\"; \
+                       print $f $$; close $f; exec \"sleep\", \"60\"' & \
+                       sleep 60";
         let args: BashArgs =
             serde_json::from_value(serde_json::json!({ "command": command, "timeout": 2 }))
                 .unwrap();
@@ -1865,13 +1861,8 @@ mod tests {
         assert!(out.contains("its processes were stopped"), "{out}");
         std::thread::sleep(Duration::from_millis(500));
         for file in ["child.pid", "sid.pid"] {
-            let Ok(text) = std::fs::read_to_string(dir.path().join(file)) else {
-                assert!(
-                    file == "sid.pid" && !cfg!(target_os = "macos"),
-                    "{file} missing"
-                );
-                continue;
-            };
+            let text = std::fs::read_to_string(dir.path().join(file))
+                .unwrap_or_else(|e| panic!("{file}: {e}"));
             let pid: i32 = text.trim().parse().unwrap();
             let alive = unsafe { libc::kill(pid, 0) == 0 };
             if alive {
