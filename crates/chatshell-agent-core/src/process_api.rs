@@ -192,6 +192,10 @@ fn process_exe_and_cwd(_pid: u32) -> Option<(PathBuf, PathBuf)> {
 /// tokio-backed [`ShellProcess`] over a real child process.
 pub struct TokioShell {
     child: Child,
+    /// The shell's process group (Unix): it leads a group of its own, so
+    /// the commands it runs can be killed with it.
+    #[cfg(unix)]
+    pgid: Option<libc::pid_t>,
     stdin: ChildStdin,
     reader: BufReader<ChildStdout>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
@@ -247,8 +251,16 @@ impl ShellSpawner for TokioSpawner {
             // what arrives here before that is kept for `exit_report`.
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // A group of its own, led by the shell: killing only the shell
+        // would leave the command it runs (and that command's children)
+        // running, reparented to init. bubblewrap's pid namespace covers
+        // this on Linux; nothing does on macOS.
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = cmd.spawn()?;
+        #[cfg(unix)]
+        let pgid = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok());
         let stdin = child
             .stdin
             .take()
@@ -264,12 +276,57 @@ impl ShellSpawner for TokioSpawner {
             .map(|stderr| tokio::spawn(drain_stderr(stderr, stderr_tail.clone())));
         Ok(TokioShell {
             child,
+            #[cfg(unix)]
+            pgid,
             stdin,
             reader: BufReader::new(stdout),
             stderr_tail,
             stderr_drain,
         })
     }
+}
+
+/// SIGKILL to the shell's group and, on macOS, to every descendant of the
+/// shell found by parent pid first: a command that started a new session
+/// or group (`setsid`, `perl -e 'POSIX::setsid()'`) left the group but is
+/// still the shell's descendant while the shell runs.
+#[cfg(unix)]
+fn kill_process_tree(pgid: libc::pid_t) {
+    #[cfg(target_os = "macos")]
+    for pid in descendants(pgid) {
+        // SAFETY: plain signal delivery to a pid we just listed.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+    // SAFETY: plain signal delivery to the shell's own group.
+    unsafe {
+        libc::killpg(pgid, libc::SIGKILL);
+    }
+}
+
+/// Every descendant of `root`, by parent pid (macOS `libproc`).
+#[cfg(target_os = "macos")]
+fn descendants(root: libc::pid_t) -> Vec<libc::pid_t> {
+    const CAPACITY: usize = 1024;
+    let mut found = Vec::new();
+    let mut queue = vec![root];
+    while let Some(parent) = queue.pop() {
+        let mut buffer = vec![0 as libc::pid_t; CAPACITY];
+        let bytes = (CAPACITY * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        // SAFETY: the buffer is writable for `bytes` bytes.
+        let n = unsafe { libc::proc_listchildpids(parent, buffer.as_mut_ptr().cast(), bytes) };
+        if n <= 0 {
+            continue;
+        }
+        for &pid in buffer.iter().take((n as usize).min(CAPACITY)) {
+            if pid > 0 && pid != root && !found.contains(&pid) && found.len() < 4096 {
+                found.push(pid);
+                queue.push(pid);
+            }
+        }
+    }
+    found
 }
 
 impl ShellProcess for TokioShell {
@@ -294,6 +351,10 @@ impl ShellProcess for TokioShell {
     }
 
     fn start_kill(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            kill_process_tree(pgid);
+        }
         let _ = self.child.start_kill();
     }
 
@@ -334,6 +395,11 @@ impl ShellProcess for TokioShell {
 
 impl Drop for TokioShell {
     fn drop(&mut self) {
+        // `kill_on_drop` ends only the shell; the rest of its group goes too.
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            kill_process_tree(pgid);
+        }
         if let Some(drain) = self.stderr_drain.take() {
             drain.abort();
         }
