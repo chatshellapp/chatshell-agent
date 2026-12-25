@@ -1842,6 +1842,19 @@ fn classify(command: &str, edition: PsEdition, analysis: &PsAnalysis) -> Command
             "[security notice] Command contains Unicode dashes or quotes, which PowerShell treats as parameter markers and quotes",
         );
     }
+    // `#requires` is read before the script runs (module loads, elevation
+    // with `-RunAsAdministrator`, edition checks) and the analysis does not
+    // model it: the script is not understood.
+    if command.lines().any(|line| {
+        line.trim_start()
+            .get(..9)
+            .is_some_and(|head| head.eq_ignore_ascii_case("#requires"))
+    }) {
+        warn(
+            WarningKind::Other,
+            "[security notice] Script uses #requires, which loads modules or demands elevation before it runs",
+        );
+    }
     for redirect in &analysis.redirects {
         if redirect.shape != RedirectShape::FdDup {
             warn(
@@ -1934,7 +1947,7 @@ fn classify(command: &str, edition: PsEdition, analysis: &PsAnalysis) -> Command
     let (_, delete_uncertain) = delete_operands(analysis);
     if write_uncertain || delete_uncertain {
         warn(
-            WarningKind::Other,
+            WarningKind::Contained,
             "[security notice] Command writes or deletes paths the analysis could not determine",
         );
     }
@@ -2284,11 +2297,15 @@ pub fn effective_warning(
         .then(|| scope.cwd.as_str())
         .flatten();
     let redirects_ok = bash_security::redirects_absorbable(analysis, &scope.roots, cwd);
+    // Writes and deletions the analysis cannot place stay inside the jail's
+    // writable roots; a computed command name is never contained.
+    let contained_ok = !classification.unreadable_command_name;
     let remaining: Vec<&str> = classification
         .warnings
         .iter()
         .filter(|warning| match warning.kind {
             WarningKind::Redirection => !redirects_ok,
+            WarningKind::Contained => !contained_ok,
             WarningKind::Newline | WarningKind::Other => true,
         })
         .map(|warning| warning.message.as_str())
@@ -2506,6 +2523,36 @@ pub fn detect_egress(command: &str, edition: PsEdition) -> Option<String> {
 /// bash (`git push`). `None` when any command name is not provable, any
 /// .NET method is called, or the parse failed: such commands are never
 /// grant-coverable.
+/// The words of every command in `command`, name first (canonical,
+/// lowercase), for matching saved rules. `None` when any command cannot be
+/// read as literal words: a dynamic name or argument, a splat, `--%`, a
+/// .NET method call, or a parse failure. Script blocks contribute their
+/// commands.
+pub fn segment_words(command: &str, edition: PsEdition) -> Option<Vec<Vec<String>>> {
+    let analysis = analysis(command, edition);
+    if !analysis.ast_available || !analysis.calls.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for command in &analysis.commands {
+        match &command.name {
+            CommandName::Dynamic(_) => return None,
+            CommandName::ScriptBlock => continue,
+            CommandName::Literal { canonical, .. } => {
+                if command.stop_parsing || command.invocation != Invocation::Plain {
+                    return None;
+                }
+                let mut words = vec![canonical.clone()];
+                for word in command.native_words() {
+                    words.push(word?);
+                }
+                segments.push(words);
+            }
+        }
+    }
+    (!segments.is_empty()).then_some(segments)
+}
+
 pub fn grant_keys(command: &str, edition: PsEdition) -> Option<Vec<String>> {
     let analysis = analysis(command, edition);
     if !analysis.ast_available || !analysis.calls.is_empty() {
@@ -2785,6 +2832,51 @@ mod tests {
     #[test]
     fn unicode_dashes_warn() {
         assert!(warned("Remove-Item \u{2013}Recurse x"));
+    }
+
+    /// Every typographic quote and dash PowerShell reads as a quote or a
+    /// parameter marker makes the script not understood, and a jail never
+    /// absorbs it.
+    #[test]
+    fn each_typographic_quote_and_dash_is_never_understood() {
+        let ws = tempfile::tempdir().unwrap();
+        let jailed = AbsorbScope {
+            sandboxed: true,
+            roots: vec![ws.path().to_path_buf()],
+            cwd: bash_security::BashCwd {
+                path: Some(ws.path().to_path_buf()),
+                trusted: true,
+            },
+        };
+        for c in [
+            '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2013}', '\u{2014}', '\u{2015}',
+        ] {
+            let command = format!("Write-Output {c}x{c}");
+            let classification = classify_command(&command, PsEdition::Core);
+            assert!(
+                matches!(classification.verdict, SecurityVerdict::Warn(_)),
+                "U+{:04X}",
+                c as u32
+            );
+            assert!(
+                effective_warning(&command, PsEdition::Core, &classification, &jailed).is_some(),
+                "U+{:04X} absorbed",
+                c as u32
+            );
+        }
+    }
+
+    #[test]
+    fn requires_statements_are_never_understood() {
+        for script in [
+            "#requires -RunAsAdministrator\nGet-ChildItem",
+            "#Requires -Modules Az\nGet-AzContext",
+            "  #REQUIRES -Version 7\nGet-Date",
+        ] {
+            assert!(warned(script), "{script:?}");
+        }
+        assert!(!warned("# requires nothing, a comment\nGet-Date"));
+        assert!(!warned("Get-Date # not #requires at line start"));
     }
 
     // ---- write and deletion targets ----------------------------------------
@@ -3078,5 +3170,59 @@ mod tests {
             k("cargo build && cargo test"),
             Some(vec!["cargo build".into(), "cargo test".into()])
         );
+    }
+
+    /// PowerShell's own parser as an oracle (`windows11`, `--ignored`):
+    /// whenever our analysis reports a parsed script, PowerShell parses it
+    /// without errors too.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn powershell_parser_agrees_on_parsed_scripts() {
+        let scripts = [
+            "Get-ChildItem -Recurse | Where-Object { $_.Length -gt 1kb }",
+            "$x = 1; if ($x -eq 1) { 'one' } else { 'other' }",
+            "Set-Content -Path out.txt -Value 'x'",
+            "& 'C:\\Program Files\\Git\\cmd\\git.exe' status",
+            "Get-Process | Sort-Object CPU -Descending | Select-Object -First 5",
+            "@'\nhere\n'@ | Out-File notes.txt",
+            "foreach ($f in Get-ChildItem *.txt) { $f.Name }",
+        ];
+        let program = crate::shell_resolver::platform_shell()
+            .and_then(|profile| match profile {
+                crate::shell_resolver::ShellProfile::PowerShell { program, .. } => Some(program),
+                _ => None,
+            })
+            .expect("PowerShell");
+        for script in scripts {
+            let ours = classify_command(script, crate::shell_resolver::edition_of(&program));
+            if !ours.ast_available {
+                continue;
+            }
+            let probe = "$e = $null; [void][System.Management.Automation.Language.Parser]::\
+                 ParseInput([Console]::In.ReadToEnd(), [ref]$null, [ref]$e); $e.Count";
+            let mut child = std::process::Command::new(&program)
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    probe,
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            let errors = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            assert_eq!(errors, "0", "{script}");
+        }
     }
 }

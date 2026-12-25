@@ -155,6 +155,11 @@ impl Tool for WriteTool {
     type Args = WriteArgs;
     type Output = String;
 
+    /// The message reaches the model, with guidance for permission denials.
+    fn map_error(&self, error: Self::Error) -> rig::tool::ToolExecutionError {
+        super::classify_tool_error(error.0)
+    }
+
     fn description(&self) -> String {
         "Create a new file or overwrite an existing file with the given content. \
                 Parent directories are created automatically if they don't exist. \

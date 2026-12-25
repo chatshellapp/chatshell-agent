@@ -50,6 +50,9 @@ pub enum EscalationDecision {
     /// Restart the session with network access for the rest of it, then
     /// run the command again.
     AllowNetworkSession,
+    /// Run this command once more inside the sandbox with network (the
+    /// user saved a network rule for it); before a run, run it so.
+    RetryWithNetwork,
     /// Keep the sandboxed result.
     Deny,
     /// Keep the sandboxed result; the host reported the denial to the
@@ -208,6 +211,11 @@ const NETWORK_MARKERS: &[&str] = &[
     "getaddrinfo enotfound",
     "eai_again",
     "no route to host",
+    // Go clients (`dial tcp: lookup api.example.com: no such host`) and
+    // the AWS CLI.
+    "no such host",
+    "dial tcp",
+    "could not connect to the endpoint url",
     // Windows (WinSock and .NET spellings).
     "no such host is known",
     "the remote name could not be resolved",
@@ -237,9 +245,81 @@ const MASK_MARKER: &str = "permission denied";
 /// interactive prompt, which a non-interactive session cannot answer).
 const CREDENTIAL_MARKERS: &[&str] = &["could not read username for", "could not read password for"];
 
+/// macOS's own errors for a keychain lookup the sandbox refused (the
+/// keychain opens only with network): `security` cannot set up the
+/// search, and the Security framework refuses the interaction.
+const KEYCHAIN_MARKERS: &[&str] = &[
+    "one or more parameters passed to a function were not valid",
+    "errsecinteractionnotallowed",
+    "user interaction is not allowed",
+];
+
+/// Words a CLI tool uses for its stored login. Tools word a failure
+/// their own way ("token is invalid", "not logged in"), so no tool is
+/// named.
+const LOGIN_WORDS: &[&str] = &[
+    "token",
+    "keychain",
+    "keyring",
+    "credential",
+    "login",
+    "logged in",
+    "authenticat",
+];
+
+/// Words that make a login line a failure. A login word alone is not
+/// enough: a config dump (`oauth_token: …`) or a tool's own progress
+/// line ("sent the token") mentions one without anything failing.
+const FAILURE_WORDS: &[&str] = &[
+    "invalid",
+    "not found",
+    "no credential",
+    "failed",
+    "error",
+    "unable",
+    "could not",
+    "cannot",
+    "can't",
+    "denied",
+    "missing",
+    "expired",
+    "required",
+    "unauthorized",
+    "not logged in",
+    "not authenticated",
+];
+
+/// The first line of a failed command's output where a Windows
+/// credential lookup was refused: PSEC keeps the Credential Manager
+/// closed, and the refusal reads like any access denial ("Windows
+/// Credential Manager: Access is denied. (os error 5)"), so it counts
+/// only next to a login word. A refused path ("Access to the path ... is
+/// denied") stays a filesystem denial.
+fn credential_store_refused(output: &str) -> Option<&str> {
+    output.lines().find(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("access is denied")
+            && !lower.contains(ACCESS_TO_PATH_MARKER)
+            && LOGIN_WORDS.iter().any(|word| lower.contains(word))
+    })
+}
+
+/// The first line of a failed command's output that points at the closed
+/// keychain: one of macOS's errors, or a login word next to a failure
+/// word.
+fn keychain_closed(output: &str) -> Option<&str> {
+    output.lines().find(|line| {
+        let lower = line.to_ascii_lowercase();
+        let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+        has(KEYCHAIN_MARKERS) || (has(LOGIN_WORDS) && has(FAILURE_WORDS))
+    })
+}
+
 /// Classify a failed sandboxed command's output. Network markers win
-/// when network is still blocked; then filesystem markers (including a
-/// permission error on a policy-blocked path); then credential markers.
+/// when network is still blocked; then, on Windows, a refused credential
+/// store; then filesystem markers (including a permission error on a
+/// policy-blocked path); then credential markers, and on macOS, while
+/// network is blocked, signs of the closed keychain.
 pub fn detect_denial(output: &str, network_allowed: bool) -> Option<(EscalationKind, String)> {
     let detail = |line: &str| line.trim().chars().take(240).collect::<String>();
     let find = |markers: &[&str]| {
@@ -254,6 +334,11 @@ pub fn detect_denial(output: &str, network_allowed: bool) -> Option<(EscalationK
     if !network_allowed && let Some(line) = find(NETWORK_MARKERS) {
         return Some((EscalationKind::Network, line));
     }
+    if cfg!(windows)
+        && let Some(line) = credential_store_refused(output)
+    {
+        return Some((EscalationKind::Credentials, detail(line)));
+    }
     if let Some(line) = find(FILESYSTEM_MARKERS) {
         return Some((EscalationKind::Filesystem, line));
     }
@@ -263,13 +348,19 @@ pub fn detect_denial(output: &str, network_allowed: bool) -> Option<(EscalationK
     }) {
         return Some((EscalationKind::Filesystem, detail(line)));
     }
-    let policy = ReadClassifier::new();
+    let policy = ReadClassifier::jail();
     if let Some(line) = output.lines().find(|line| {
         line.to_ascii_lowercase().contains(MASK_MARKER) && names_blocked_path(line, &policy)
     }) {
         return Some((EscalationKind::Filesystem, detail(line)));
     }
-    find(CREDENTIAL_MARKERS).map(|line| (EscalationKind::Credentials, line))
+    if let Some(line) = find(CREDENTIAL_MARKERS) {
+        return Some((EscalationKind::Credentials, line));
+    }
+    if network_allowed || !cfg!(target_os = "macos") {
+        return None;
+    }
+    keychain_closed(output).map(|line| (EscalationKind::Credentials, detail(line)))
 }
 
 /// `STATUS_DLL_INIT_FAILED` and `STATUS_ACCESS_DENIED` as process exit
@@ -432,16 +523,18 @@ fn names_blocked_path(line: &str, policy: &ReadClassifier) -> bool {
 pub const NOTE_RETRIED_UNSANDBOXED: &str = "[sandbox escalation: the OS sandbox blocked this command; \
 the user approved running it once outside the sandbox. Result below is from that run.]";
 
-/// Result annotation: run once outside the sandbox after the user tapped
-/// run-anyway on an auto-mode sandbox denial.
-pub const NOTE_RUN_ANYWAY_UNSANDBOXED: &str = "[auto mode: the user chose to run this command \
-once outside the sandbox after the sandbox blocked it. Result below is from that run.]";
+/// Result annotation: one approved run outside the sandbox. The user
+/// (run-anyway on a denial) or the reviewer (a declared
+/// `sandbox: "outside"`) may have approved it, so the note names neither.
+pub const NOTE_RAN_ONCE_OUTSIDE: &str = "[auto mode: this command was approved to run once \
+outside the sandbox. Result below is from that run.]";
 
 /// Result annotation: the command ran with a per-execution delta.
 pub fn note_delta(delta: &ExecutionDelta) -> String {
     format!(
-        "[auto mode: this command ran with {} for this one execution. The shell was restarted \
-         for it and again after, so earlier cd/export state is gone.]",
+        "[auto mode: this command ran with {} for this one execution, in a separate shell that \
+         started from the session's directory and exported variables and handed its changes \
+         back.]",
         delta.describe()
     )
 }
@@ -450,10 +543,27 @@ pub fn note_delta(delta: &ExecutionDelta) -> String {
 pub fn note_reported(kind: EscalationKind) -> String {
     format!(
         "[sandbox: the OS sandbox blocked {}. Auto mode reported this to the user, who can run \
-         the command outside the sandbox once. Do not work around the sandbox; use a different \
-         approach or ask the user.]",
-        blocked_what(kind)
+         the command outside the sandbox once. If the command needs this access, {}; the \
+         reviewer decides. Do not work around the sandbox in any other way.]",
+        blocked_what(kind),
+        rerun_hint(kind)
     )
+}
+
+/// How the model asks for the access a denial of `kind` names (the
+/// declared-request parameters, [`crate::shell_request`]).
+fn rerun_hint(kind: EscalationKind) -> &'static str {
+    const NETWORK: &str = "rerun it with `network: true` and a one-sentence justification";
+    const OUTSIDE: &str = "rerun it with `sandbox: \"outside\"` and a one-sentence justification";
+    match kind {
+        EscalationKind::Network => NETWORK,
+        // Windows keeps the Credential Manager closed in the sandbox
+        // whatever the network; the macOS keychain opens with network,
+        // and credential helpers that need it also talk to their service.
+        EscalationKind::Credentials if cfg!(windows) => OUTSIDE,
+        EscalationKind::Credentials => NETWORK,
+        EscalationKind::Filesystem | EscalationKind::Startup => OUTSIDE,
+    }
 }
 
 fn blocked_what(kind: EscalationKind) -> &'static str {
@@ -461,6 +571,9 @@ fn blocked_what(kind: EscalationKind) -> &'static str {
         EscalationKind::Network => "network access",
         EscalationKind::Filesystem => {
             "a filesystem operation (a write outside the workspace, or a protected path)"
+        }
+        EscalationKind::Credentials if cfg!(windows) => {
+            "access to stored credentials (Windows Credential Manager or a credential helper)"
         }
         EscalationKind::Credentials => {
             "access to stored credentials (keychain or credential helper)"
@@ -476,6 +589,17 @@ fn blocked_what(kind: EscalationKind) -> &'static str {
 pub const NOTE_NETWORK_ALLOWED: &str = "[sandbox escalation: the user allowed network access for \
 the rest of this session. The shell was restarted, so earlier cd/export state is gone.]";
 
+/// Result annotation: the user allowed network for the session; the
+/// restarted shell kept its directory and exports.
+pub const NOTE_NETWORK_ALLOWED_KEPT: &str = "[sandbox escalation: the user allowed network access \
+for the rest of this session. The shell was restarted with its directory and exported variables \
+carried over.]";
+
+/// Result annotation: the user saved a network rule; the command ran once
+/// more with network.
+pub const NOTE_NETWORK_RULE_SAVED: &str = "[sandbox escalation: the user saved a rule allowing \
+network for this command; it ran again with network. Result below is from that run.]";
+
 /// Result annotation: the sandbox blocked the command and nobody approved
 /// an escape.
 pub fn note_denied(kind: EscalationKind, answered: bool) -> String {
@@ -486,7 +610,10 @@ pub fn note_denied(kind: EscalationKind, answered: bool) -> String {
              sandbox. Do not retry the same command; ask the user how to proceed.]"
         )
     } else {
-        format!("[sandbox: the OS sandbox blocked {what}.]")
+        format!(
+            "[sandbox: the OS sandbox blocked {what}. If the command needs this access, {}.]",
+            rerun_hint(kind)
+        )
     }
 }
 
@@ -645,7 +772,10 @@ mod tests {
     #[test]
     fn permission_denied_counts_only_on_blocked_paths() {
         let home = dirs::home_dir().unwrap();
-        let masked = format!("cat: {}: Permission denied", home.join(".zshrc").display());
+        let masked = format!(
+            "cat: {}: Permission denied",
+            home.join(".bash_history").display()
+        );
         assert_eq!(
             detect_denial(&masked, false).map(|(k, _)| k),
             Some(EscalationKind::Filesystem)
@@ -658,10 +788,14 @@ mod tests {
             detect_denial(&dir, false).map(|(k, _)| k),
             Some(EscalationKind::Filesystem)
         );
+        // Only the jail's protected list counts: programs may read `.env`
+        // and shell startup files, so a refusal there is the host's own.
         assert_eq!(
-            detect_denial("cat: app/.env: Permission denied", false).map(|(k, _)| k),
-            Some(EscalationKind::Filesystem)
+            detect_denial("cat: app/.env: Permission denied", false),
+            None
         );
+        let zshrc = format!("cat: {}: Permission denied", home.join(".zshrc").display());
+        assert_eq!(detect_denial(&zshrc, false), None);
         assert_eq!(
             detect_denial("cat: /var/log/system.log: Permission denied", false),
             None
@@ -676,6 +810,85 @@ mod tests {
         assert_eq!(kind, EscalationKind::Credentials);
         assert!(detail.contains("github.com"));
         assert!(note_denied(kind, true).contains("stored credentials"));
+    }
+
+    /// Without network the keychain is closed (macOS). macOS's errors and
+    /// a tool's own words for a missing login both point at it; other
+    /// failures do not.
+    #[test]
+    fn closed_keychain_signs_name_no_tool() {
+        for out in [
+            "  - The token in default is invalid.",
+            "ERROR: Please run 'az login' to setup account. No credentials found.",
+            "[ERROR] You are not logged in.",
+            "Error: authentication required",
+            "Error saving credentials: error storing credentials in keyring",
+            "security: SecKeychainSearchCopyNext: One or more parameters passed to a function \
+             were not valid.",
+        ] {
+            assert!(keychain_closed(out).is_some(), "{out}");
+        }
+        // Mentions of a login with nothing failing, and failures with no
+        // login in them.
+        for out in [
+            "    oauth_token: sbp_FAKE_b75dbf9ad7b21fe0ce39b6bf0e701132",
+            "sbprobe: sent the token from file; echoed back by the server: yes",
+            "Logged in as probe-user (token from file).",
+            "grep: no match",
+            "test failed: expected 3, got 4",
+            "make: *** [all] Error 2",
+        ] {
+            assert!(keychain_closed(out).is_none(), "{out}");
+        }
+    }
+
+    /// PSEC refuses the Credential Manager with a bare access denial; next
+    /// to a login word it is a credentials denial, a refused path is not.
+    #[test]
+    fn a_refused_windows_credential_store_is_recognized() {
+        let out = "You are not logged in: no token found.\n  - Windows Credential Manager: \
+                   Access is denied. (os error 5)\nRun `sbprobe login` first.";
+        assert!(
+            credential_store_refused(out).is_some_and(|line| line.contains("Credential Manager"))
+        );
+        for out in [
+            "Set-Content : Access to the path 'C:\\Users\\me\\token.txt' is denied.",
+            "Access is denied.",
+            "Logged in as probe-user (token from file).",
+        ] {
+            assert!(credential_store_refused(out).is_none(), "{out}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_credential_store_escalates_as_credentials_on_windows() {
+        let out = "  - Windows Credential Manager: Access is denied. (os error 5)";
+        for network in [false, true] {
+            let (kind, detail) = detect_denial(out, network).unwrap();
+            assert_eq!(kind, EscalationKind::Credentials);
+            assert!(detail.contains("Credential Manager"), "{detail}");
+        }
+        let note = note_reported(EscalationKind::Credentials);
+        assert!(note.contains("Windows Credential Manager"), "{note}");
+        assert!(note.contains("`sandbox: \"outside\"`"), "{note}");
+        // A plain access denial stays a filesystem denial.
+        let (kind, _) = detect_denial("Access is denied.", false).unwrap();
+        assert_eq!(kind, EscalationKind::Filesystem);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_closed_keychain_escalates_as_credentials_without_network() {
+        let gh = "github.com\n  X Failed to log in to github.com account octo (default)\n  \
+                  - The token in default is invalid.";
+        let (kind, detail) = detect_denial(gh, false).unwrap();
+        assert_eq!(kind, EscalationKind::Credentials);
+        assert!(detail.contains("token in default is invalid"), "{detail}");
+        assert!(note_reported(kind).contains("`network: true`"));
+        // With network the keychain answers: the same words are the host's.
+        assert_eq!(detect_denial(gh, true), None);
+        assert_eq!(detect_denial("grep: no match", false), None);
     }
 
     #[test]
@@ -814,8 +1027,14 @@ mod os_sandbox_integration {
         let network = Arc::new(AtomicBool::new(false));
         let deltas = ExecutionDeltas::default();
         let drifted = Arc::new(AtomicBool::new(false));
+        // `CHATSHELL_TEST_SHELL=zsh` runs the whole suite in zsh (CX-25).
+        let shell = match std::env::var("CHATSHELL_TEST_SHELL").as_deref() {
+            Ok("zsh") => crate::shell_resolver::ShellProfile::Zsh,
+            _ => crate::shell_resolver::ShellProfile::Bash,
+        };
         let tool = BashTool::with_working_directory(root.display().to_string())
             .with_env_passthrough(Vec::new())
+            .with_shell(shell)
             .with_sandbox(BashSandbox {
                 backend: Some(backend),
                 scratch_dir: base.join("scratch"),
@@ -837,6 +1056,34 @@ mod os_sandbox_integration {
         })
     }
 
+    /// zsh runs jailed like bash: confined writes, kept state, blocked
+    /// network (the suite runs fully in zsh with `CHATSHELL_TEST_SHELL=zsh`).
+    #[tokio::test]
+    async fn zsh_sessions_run_in_the_jail() {
+        if !std::path::Path::new("/bin/zsh").exists()
+            && !std::path::Path::new("/usr/bin/zsh").exists()
+        {
+            eprintln!("skipping: zsh not installed");
+            return;
+        }
+        let Some(mut f) = fixture(EscalationDecision::Deny).await else {
+            return;
+        };
+        f.tool = std::mem::take(&mut f.tool).with_shell(crate::shell_resolver::ShellProfile::Zsh);
+        let out = run(&f.tool, "echo \"zsh:$ZSH_VERSION\"").await;
+        assert!(out.contains("zsh:5"), "{out}");
+        run(&f.tool, "cd /tmp && export KEEP=1").await;
+        let out = run(&f.tool, "echo \"$PWD $KEEP\"").await;
+        assert!(
+            out.contains("/tmp 1") || out.contains("/private/tmp 1"),
+            "{out}"
+        );
+        let out = run(&f.tool, &format!("echo x > {}", f.outside.display())).await;
+        assert!(!f.outside.exists(), "{out}");
+        let out = run(&f.tool, "exit_code() { return 7; }; exit_code").await;
+        assert!(out.contains('7'), "{out}");
+    }
+
     async fn run(tool: &BashTool, command: &str) -> String {
         tool.call(
             &mut ToolContext::new(),
@@ -845,6 +1092,7 @@ mod os_sandbox_integration {
                 timeout: Some(30),
                 description: None,
                 workdir: None,
+                ..BashArgs::default()
             },
         )
         .await
@@ -1031,13 +1279,21 @@ mod os_sandbox_integration {
     }
 
     #[tokio::test]
-    async fn blocked_file_names_are_unreadable() {
+    async fn project_env_files_are_readable_in_the_jail() {
         let Some(f) = fixture(EscalationDecision::Deny).await else {
             return;
         };
-        std::fs::write(f.root.join(".env"), "SECRET=1").unwrap();
+        // Dev servers load the project `.env`; its secret values are
+        // masked in the result instead.
+        std::fs::write(
+            f.root.join(".env"),
+            "PORT=1\nAPI_KEY=sk-live-0123456789abcdef\n",
+        )
+        .unwrap();
         let out = run(&f.tool, "cat .env").await;
-        assert!(!out.contains("SECRET=1"), "{out}");
+        assert!(out.contains("PORT=1"), "{out}");
+        assert!(!out.contains("sk-live-0123456789abcdef"), "{out}");
+        assert!(requests(&f).is_empty(), "{out}");
     }
 
     #[tokio::test]
@@ -1046,20 +1302,12 @@ mod os_sandbox_integration {
             return;
         };
         // A registered private directory (as the desktop registers its
-        // data directory) and project secrets by name pattern.
+        // data directory).
         let private = f.outside.with_file_name("app-data");
         std::fs::create_dir_all(&private).unwrap();
         std::fs::write(private.join("data.db"), "OTHER-CONVERSATION").unwrap();
         // Registered before the first command, which spawns the session.
         crate::path_policy::register_private_dir(&private);
-        std::fs::write(f.root.join(".env.test"), "SECRET=env-test").unwrap();
-        std::fs::write(f.root.join(".env.example"), "SECRET=template").unwrap();
-        let out = run(&f.tool, "cat .env.example; cat .env.test").await;
-        assert!(out.contains("SECRET=template"), "{out}");
-        assert!(!out.contains("env-test"), "{out}");
-        let reqs = requests(&f);
-        assert_eq!(reqs.len(), 1, "{out}");
-        assert_eq!(reqs[0].kind, EscalationKind::Filesystem, "{out}");
         let out = run(
             &f.tool,
             &format!(
@@ -1071,7 +1319,9 @@ mod os_sandbox_integration {
         .await;
         assert!(!out.contains("OTHER-CONVERSATION"), "{out}");
         assert!(!out.contains("data.db\n"), "{out}");
-        assert_eq!(requests(&f).len(), 2, "{out}");
+        let reqs = requests(&f);
+        assert_eq!(reqs.len(), 1, "{out}");
+        assert_eq!(reqs[0].kind, EscalationKind::Filesystem, "{out}");
     }
 
     #[tokio::test]
@@ -1192,6 +1442,87 @@ mod os_sandbox_integration {
         assert!(out.contains("unsignalable"), "{out}");
     }
 
+    /// The runtime directory holds the session bus, which runs
+    /// `systemd-run --user` outside the jail, and the keyring and agent
+    /// sockets. With or without network, none of it is reachable.
+    #[tokio::test]
+    async fn the_session_bus_and_runtime_sockets_are_hidden() {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
+            return;
+        };
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_dir())
+        else {
+            eprintln!("skipping: no XDG_RUNTIME_DIR");
+            return;
+        };
+        let probe = runtime.join(format!("chatshell-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&probe);
+        let _listener = std::os::unix::net::UnixListener::bind(&probe).unwrap();
+        let script = format!(
+            "test -S '{}' && echo probe-visible || echo probe-hidden; \
+             test -S \"$XDG_RUNTIME_DIR/bus\" && echo bus-visible || echo bus-hidden; \
+             echo \"addr=${{DBUS_SESSION_BUS_ADDRESS:-unset}}\"; \
+             if command -v systemd-run >/dev/null; then \
+               systemd-run --user --wait --quiet --collect true >/dev/null 2>&1; \
+               echo \"systemd-run=$?\"; \
+             fi",
+            probe.display()
+        );
+        for network in [false, true] {
+            f.network.store(network, Ordering::SeqCst);
+            let out = run(&f.tool, &script).await;
+            assert!(out.contains("probe-hidden"), "network {network}: {out}");
+            assert!(out.contains("bus-hidden"), "network {network}: {out}");
+            assert!(out.contains("addr=unset"), "network {network}: {out}");
+            assert!(!out.contains("systemd-run=0"), "network {network}: {out}");
+        }
+        let _ = std::fs::remove_file(&probe);
+    }
+
+    /// macOS: launchd's per-user sockets (the SSH agent) stay closed with
+    /// and without network, as does launchd itself; a socket outside the
+    /// known locations (a database's) is reachable with network only.
+    #[tokio::test]
+    async fn host_ipc_sockets_are_closed_on_macos() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
+            return;
+        };
+        let local = PathBuf::from(format!("/tmp/chatshell-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&local);
+        let _listener = std::os::unix::net::UnixListener::bind(&local).unwrap();
+        let script = format!(
+            "nc -U -w1 '{}' </dev/null >/dev/null 2>&1; echo \"local=$?\"; \
+             for s in $(find /var/run/ /private/tmp/ -maxdepth 2 -type s \
+                          -path '*/com.apple.launchd.*/Listeners' 2>/dev/null); do \
+               SSH_AUTH_SOCK=$s ssh-add -l >/dev/null 2>&1; echo \"agent=$?\"; \
+             done; \
+             echo \"var=${{SSH_AUTH_SOCK:-unset}}\"; \
+             launchctl list >/dev/null 2>&1; echo \"launchctl=$?\"",
+            local.display()
+        );
+        for network in [false, true] {
+            f.network.store(network, Ordering::SeqCst);
+            let out = run(&f.tool, &script).await;
+            // `ssh-add -l` exits 2 when it cannot reach an agent, 0 or 1
+            // when it did.
+            assert!(!out.contains("agent=0"), "network {network}: {out}");
+            assert!(!out.contains("agent=1"), "network {network}: {out}");
+            assert!(out.contains("var=unset"), "network {network}: {out}");
+            assert!(!out.contains("launchctl=0"), "network {network}: {out}");
+            let local_reached = out.contains("local=0");
+            assert_eq!(local_reached, network, "network {network}: {out}");
+        }
+        let _ = std::fs::remove_file(&local);
+    }
+
     /// Reads another process's argv and environment through
     /// `sysctl(KERN_PROCARGS2)`, the call behind `ps eww`.
     const PROCARGS_PROBE: &str = r#"
@@ -1258,6 +1589,78 @@ else:
         assert!(out.contains("curl-ok"), "{out}");
         assert!(out.contains("git-ok"), "{out}");
         assert!(requests(&f).is_empty(), "{out}");
+    }
+
+    /// The keychain answers only a run with network (macOS). A lookup of a
+    /// missing item behaves as on the host with network; without it the
+    /// search cannot be set up ("parameters ... were not valid").
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_keychain_is_reachable_only_with_network() {
+        const LOOKUP: &str = "security find-generic-password -s chatshell-sandbox-probe-item 2>&1; \
+                              echo exit=$?";
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
+            return;
+        };
+        let out = run(&f.tool, LOOKUP).await;
+        assert!(out.contains("were not valid"), "{out}");
+        drop(f);
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
+            return;
+        };
+        f.network.store(true, Ordering::SeqCst);
+        let out = run(&f.tool, LOOKUP).await;
+        assert!(!out.contains("were not valid"), "{out}");
+        assert!(out.contains("could not be found"), "{out}");
+    }
+
+    /// A failed keychain lookup without network escalates as credentials,
+    /// so the model is told to rerun with network rather than trusting
+    /// the tool's "invalid token" reading.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_keychain_lookup_without_network_escalates_as_credentials() {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
+            return;
+        };
+        let out = run(
+            &f.tool,
+            "security find-generic-password -s chatshell-sandbox-probe-item",
+        )
+        .await;
+        let reqs = requests(&f);
+        assert_eq!(reqs.len(), 1, "{out}");
+        assert_eq!(reqs[0].kind, EscalationKind::Credentials, "{out}");
+        assert!(!f.network.load(Ordering::SeqCst));
+    }
+
+    /// CX-19: an approved delta runs in a one-off jailed shell that
+    /// starts with the session's directory and exports and hands its own
+    /// back.
+    #[tokio::test]
+    async fn a_delta_run_keeps_the_session_directory_and_exports() {
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
+            return;
+        };
+        std::fs::create_dir_all(f.root.join("sub")).unwrap();
+        run(&f.tool, "cd sub && export KEEP=kept-value").await;
+        let command = "echo \"in:$KEEP:$PWD\"; export ADDED=added-value; cd ..";
+        f.deltas.authorize(
+            command,
+            None,
+            ExecutionDelta {
+                network: true,
+                ..ExecutionDelta::default()
+            },
+        );
+        let out = run(&f.tool, command).await;
+        assert!(out.contains("in:kept-value:"), "{out}");
+        assert!(out.contains("/sub"), "{out}");
+        let out = run(&f.tool, "echo \"after:$KEEP:$ADDED:$PWD\"").await;
+        assert!(out.contains("after:kept-value:added-value:"), "{out}");
+        assert!(!out.contains("/sub"), "{out}");
+        // The session itself never had network.
+        assert!(!f.network.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -1336,6 +1739,7 @@ else:
                 timeout: Some(30),
                 description: None,
                 workdir: workdir.map(str::to_string),
+                ..BashArgs::default()
             },
         )
         .await

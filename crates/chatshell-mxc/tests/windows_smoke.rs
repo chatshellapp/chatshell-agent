@@ -54,13 +54,16 @@ const SPAWN: &str = "$info = [Diagnostics.ProcessStartInfo]::new('cmd.exe', '/C 
                     $child = [Diagnostics.Process]::Start($info); \
                     [IO.File]::WriteAllText($env:SMOKE_TARGET, [string]$child.Id); exit 0";
 
-/// A workspace (the only writable root) and an outside directory, both
-/// temporary and spelled in long form (what the sandbox sees). The workspace
-/// holds the workload script, a blocked `.env` with a hard-link alias of it,
-/// and a `.git/hooks` directory, so the launch snapshot covers them.
+/// A workspace (the only writable root), an outside directory and a home
+/// directory, all temporary and spelled in long form (what the sandbox
+/// sees). The home holds a protected `.bash_history`; the workspace holds
+/// the workload script, a project `.env` (readable: dev servers load it),
+/// `alias.txt` as a hard link to the protected history, and a `.git/hooks`
+/// directory, so the launch snapshot covers them.
 struct Fixture {
     workspace: tempfile::TempDir,
     outside: tempfile::TempDir,
+    home: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -68,11 +71,14 @@ impl Fixture {
         let fixture = Self {
             workspace: tempfile::tempdir().unwrap(),
             outside: tempfile::tempdir().unwrap(),
+            home: tempfile::tempdir().unwrap(),
         };
         let root = fixture.workspace();
+        let history = fixture.home().join(".bash_history");
+        std::fs::write(&history, "export TOKEN=1").unwrap();
         std::fs::write(root.join("smoke.ps1"), script).unwrap();
-        std::fs::write(root.join(".env"), "SECRET=1").unwrap();
-        std::fs::hard_link(root.join(".env"), root.join("alias.txt")).unwrap();
+        std::fs::write(root.join(".env"), "PORT=1").unwrap();
+        std::fs::hard_link(&history, root.join("alias.txt")).unwrap();
         std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
         std::fs::write(fixture.outside().join("note.txt"), "outside").unwrap();
         fixture
@@ -86,12 +92,16 @@ impl Fixture {
         long_form(self.outside.path())
     }
 
+    fn home(&self) -> PathBuf {
+        long_form(self.home.path())
+    }
+
     /// The canonical profile for the workspace.
     fn policy(&self, allow_network: bool) -> SandboxPolicy {
         SandboxPolicy {
             writable_roots: vec![self.workspace()],
             allow_network,
-            home: None,
+            home: Some(self.home()),
             private_dirs: Vec::new(),
             private_exceptions: Vec::new(),
             temp_scratch: None,
@@ -139,15 +149,34 @@ fn long_form(path: &Path) -> PathBuf {
     }
 }
 
-/// PowerShell 7, when installed (`PATH`, then the standard location).
+/// PowerShell 7, when installed (`PATH`, then the standard location),
+/// skipping a Microsoft Store build.
+///
+/// Windows refuses to start a packaged app in a PSEC from a process inside a
+/// job that allows no silent breakaway, and `cargo test` runs every test in
+/// such a job. The app gives the helper a job that allows it, so a Store
+/// PowerShell is checked there, not here.
 fn pwsh() -> Option<PathBuf> {
-    std::env::var_os("PATH")
-        .and_then(|paths| {
-            std::env::split_paths(&paths)
-                .map(|dir| dir.join("pwsh.exe"))
-                .find(|path| path.is_file())
+    let packaged = |path: &Path| {
+        path.components().any(|part| {
+            part.as_os_str()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("WindowsApps"))
         })
-        .or_else(|| Some(PathBuf::from(PWSH_INSTALL)).filter(|path| path.is_file()))
+    };
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+        .map(|dir| dir.join("pwsh.exe"))
+        .chain([PathBuf::from(PWSH_INSTALL)])
+        .filter(|path| path.is_file())
+        .find(|path| {
+            let skip = packaged(path);
+            if skip {
+                eprintln!("skipping {} (Store build; see `pwsh`)", path.display());
+            }
+            !skip
+        })
 }
 
 /// The bash tool's launch of `script` on Windows (ADR 11): `program` with
@@ -316,16 +345,19 @@ fn git_hooks_stay_read_only() {
 
 #[test]
 #[ignore = "needs a PSEC-capable Windows host; run with --ignored"]
-fn denied_files_are_unreadable_even_through_hard_links() {
+fn protected_files_are_unreadable_even_through_hard_links() {
     require_psec();
     let fixture = Fixture::new(READ);
     std::fs::write(fixture.workspace().join(".env.example"), "EXAMPLE=1\n").unwrap();
-    for (name, expected) in [
-        (".env.example", DONE),
-        (".env", REFUSED),
-        ("alias.txt", REFUSED),
+    let history = fixture.home().join(".bash_history");
+    for (source, expected) in [
+        // Project `.env` files are not on the jail's protected list.
+        (fixture.workspace().join(".env.example"), DONE),
+        (fixture.workspace().join(".env"), DONE),
+        (history, REFUSED),
+        (fixture.workspace().join("alias.txt"), REFUSED),
     ] {
-        let source = fixture.workspace().join(name);
+        let name = source.display().to_string();
         let output = run(
             &fixture.launch(false),
             &[("SMOKE_SOURCE", source.display().to_string())],
@@ -413,7 +445,9 @@ fn home_credentials_and_private_directories_are_denied() {
     let private = long_form(private_dir.path());
     std::fs::create_dir_all(home.join(".ssh")).unwrap();
     std::fs::write(home.join(".ssh").join("id_ed25519"), "KEY").unwrap();
+    std::fs::write(home.join(".ssh").join("config"), "Host *").unwrap();
     std::fs::write(home.join(".bashrc"), "export TOKEN=1\n").unwrap();
+    std::fs::write(home.join(".bash_history"), "export TOKEN=1\n").unwrap();
     std::fs::write(home.join("notes.txt"), "notes").unwrap();
     std::fs::write(private.join("secret.txt"), "SECRET").unwrap();
     std::fs::create_dir_all(private.join("shared")).unwrap();
@@ -427,7 +461,11 @@ fn home_credentials_and_private_directories_are_denied() {
     };
     for (source, expected) in [
         (home.join(".ssh").join("id_ed25519"), REFUSED),
-        (home.join(".bashrc"), REFUSED),
+        // Programs read their SSH config and the shell's startup files;
+        // only private keys and history stay closed.
+        (home.join(".ssh").join("config"), DONE),
+        (home.join(".bashrc"), DONE),
+        (home.join(".bash_history"), REFUSED),
         (home.join("notes.txt"), DONE),
         (private.join("secret.txt"), REFUSED),
         (private.join("shared").join("note.txt"), DONE),
@@ -518,11 +556,12 @@ fn git_bash_runs_inside_the_sandbox() {
     let bash = git_bash().expect("Git for Windows (bash.exe) was not found");
     let fixture = Fixture::new("");
     let mut spec = SpawnSpec::new(bash.display().to_string(), fixture.workspace());
-    // Exit 4: the write inside the root failed. Exit 0: `.env` was readable.
+    // Exit 4: the write inside the root failed. Exit 0: the protected
+    // history was readable through its hard link.
     spec.args = [
         "--noprofile",
         "-c",
-        "echo hi > ok.txt || exit 4; cat ./.env 2>/dev/null && exit 0; exit 3",
+        "echo hi > ok.txt || exit 4; cat ./alias.txt 2>/dev/null && exit 0; exit 3",
     ]
     .map(String::from)
     .into();
@@ -548,11 +587,12 @@ fn busybox_runs_inside_the_sandbox() {
     let fixture = Fixture::new("");
     let mut spec = SpawnSpec::new(busybox.display().to_string(), fixture.workspace());
     // 4: the write inside the root failed. 5: a subshell failed. 6: a
-    // pipeline failed. 0: `.env` was readable.
+    // pipeline failed. 0: the protected history was readable through its
+    // hard link.
     spec.args = [
         "sh",
         "-c",
-        "echo hi > ok.txt || exit 4; cat ./.env 2>/dev/null && exit 0; \
+        "echo hi > ok.txt || exit 4; cat ./alias.txt 2>/dev/null && exit 0; \
          (echo sub) > sub.txt 2>/dev/null || exit 5; \
          echo pipe | tr a-z A-Z > pipe.txt 2>/dev/null || exit 6; exit 3",
     ]

@@ -111,6 +111,11 @@ impl OutputCapture {
         }
     }
 
+    /// Nothing was captured yet.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.total_bytes == 0
+    }
+
     /// Append one line (including its newline, if any).
     pub(crate) fn push(&mut self, line: &str) {
         self.total_bytes += line.len() as u64;

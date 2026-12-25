@@ -41,6 +41,35 @@ pub struct Evidence {
     pub jail_applies: bool,
     /// The bash jail as it would execute this turn.
     pub jail: JailProfile,
+    /// What a shell call declares it needs (the agent's claim).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared: Option<DeclaredEvidence>,
+}
+
+/// A shell call's declaration ([`crate::shell_request`]), shown to the
+/// judge as the agent's claim. Absent when the call declares nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeclaredEvidence {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub network: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outside_sandbox: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub justification: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suggested_rule: Vec<String>,
+}
+
+impl DeclaredEvidence {
+    fn from_args(args: &Value) -> Option<Self> {
+        let declared = crate::shell_request::DeclaredRequest::from_args(args);
+        (!declared.is_empty()).then_some(DeclaredEvidence {
+            network: declared.network,
+            outside_sandbox: declared.outside,
+            justification: declared.justification,
+            suggested_rule: declared.suggested_rule,
+        })
+    }
 }
 
 /// Bash classifier facts.
@@ -182,8 +211,7 @@ impl Evidence {
             _ => None,
         };
         let network = match tool_name {
-            "bash" => arg("command")
-                .and_then(|command| shell_dialect::detect_egress(ctx.dialect, command))
+            "bash" => crate::shell_request::network_need(ctx.dialect, args)
                 .map_or(NetworkClass::None, |detail| NetworkClass::Egress { detail }),
             "web_fetch" => match arg("url") {
                 Some(url) if net_policy::is_private_url(url) => NetworkClass::PrivateNetwork {
@@ -204,6 +232,9 @@ impl Evidence {
             network,
             jail_applies: tool_name == "bash",
             jail: JailProfile::for_context(ctx),
+            declared: (tool_name == "bash")
+                .then(|| DeclaredEvidence::from_args(args))
+                .flatten(),
         }
     }
 
@@ -387,7 +418,42 @@ mod tests {
             cwd_drifted: false,
             mcp_tool_hints: Default::default(),
             dialect: Default::default(),
+            rules: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_declaration_reaches_the_judge_as_the_agents_claim() {
+        let evidence = Evidence::collect(
+            "bash",
+            &json!({
+                "command": "sometool sync",
+                "network": true,
+                "justification": "Sync the project",
+                "suggested_rule": ["sometool", "sync"],
+            }),
+            &ctx(true),
+        );
+        let value = serde_json::to_value(&evidence).unwrap();
+        assert_eq!(
+            value["declared"],
+            json!({
+                "network": true,
+                "justification": "Sync the project",
+                "suggested_rule": ["sometool", "sync"],
+            })
+        );
+        assert_eq!(value["network"]["class"], "egress");
+        // The declaration never leaks into the allowlisted action fields.
+        assert_eq!(value["action"], json!({ "command": "sometool sync" }));
+        // A call that declares nothing has no `declared` field.
+        let plain = Evidence::collect("bash", &json!({ "command": "ls" }), &ctx(true));
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("declared")
+                .is_none()
+        );
     }
 
     #[test]
@@ -452,6 +518,7 @@ mod tests {
                 cwd_drifted: false,
                 mcp_tool_hints: Default::default(),
                 dialect: Default::default(),
+                rules: Default::default(),
             };
             // The bash tool launches with exactly this policy.
             let live = SandboxPolicy::for_bash(Some(&workspace), &scratch, network);

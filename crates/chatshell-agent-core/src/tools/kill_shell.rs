@@ -55,6 +55,11 @@ impl Tool for KillShellTool {
     type Args = KillShellArgs;
     type Output = String;
 
+    /// The message reaches the model, not rig's generic "the tool failed".
+    fn map_error(&self, error: Self::Error) -> rig::tool::ToolExecutionError {
+        rig::tool::ToolExecutionError::other(error.0)
+    }
+
     fn description(&self) -> String {
         if self.powershell {
             return "Reset the PowerShell session: stop background processes started by earlier \
@@ -127,6 +132,7 @@ mod tests {
                 timeout: None,
                 description: None,
                 workdir: None,
+                ..BashArgs::default()
             },
         )
         .await

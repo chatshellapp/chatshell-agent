@@ -381,7 +381,8 @@ pub struct LocalTools {
     pub bash_session: Option<crate::tools::SharedBashSession>,
     pub bash_abort_notify: Option<Arc<tokio::sync::Notify>>,
     pub bash_temp_files: Option<crate::tools::TempFileList>,
-    pub bash_env_passthrough: Option<Vec<String>>,
+    /// Environment policy of the shell tool (`None`: inherit the host).
+    pub bash_env_policy: Option<crate::shell_env::EnvPolicy>,
     pub bash_spill_target: Option<crate::tools::SpillTarget>,
     pub bash_sandbox: Option<crate::tools::bash_sandbox::BashSandbox>,
     pub bash_shell: Option<crate::shell_resolver::ShellProfile>,
@@ -425,8 +426,8 @@ pub fn local_tools(config: &LocalTools) -> Vec<DynamicTool> {
         if let Some(root) = &config.project_root {
             bash = bash.with_project_root(root.clone());
         }
-        if let Some(passthrough) = &config.bash_env_passthrough {
-            bash = bash.with_env_passthrough(passthrough.clone());
+        if let Some(policy) = &config.bash_env_policy {
+            bash = bash.with_env_policy(policy.clone());
         }
         if let Some(sandbox) = &config.bash_sandbox {
             bash = bash.with_sandbox(sandbox.clone());

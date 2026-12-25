@@ -30,6 +30,10 @@ pub enum PsEdition {
 pub enum ShellDialect {
     #[default]
     Bash,
+    /// zsh (`zsh -f`): the bash analyzer, plus zsh-only constructs the
+    /// analysis does not model, which are never silent
+    /// ([`bash_security::zsh_warnings`]).
+    Zsh,
     PowerShell(PsEdition),
 }
 
@@ -43,6 +47,7 @@ impl ShellDialect {
 pub fn classify_command(dialect: ShellDialect, command: &str) -> CommandClassification {
     match dialect {
         ShellDialect::Bash => bash_security::classify_command(command),
+        ShellDialect::Zsh => bash_security::classify_zsh_command(command),
         ShellDialect::PowerShell(edition) => {
             powershell_security::classify_command(command, edition)
         }
@@ -57,7 +62,7 @@ pub fn check_write_targets(
     cwds: &[PathBuf],
 ) -> Result<(), String> {
     match dialect {
-        ShellDialect::Bash => bash_security::check_write_targets(command, cwds),
+        ShellDialect::Bash | ShellDialect::Zsh => bash_security::check_write_targets(command, cwds),
         ShellDialect::PowerShell(edition) => {
             powershell_security::check_write_targets(command, edition, cwds)
         }
@@ -71,7 +76,7 @@ pub fn write_ask_target(
     cwd: Option<&str>,
 ) -> Option<WriteBlock> {
     match dialect {
-        ShellDialect::Bash => bash_security::write_ask_target(command, cwd),
+        ShellDialect::Bash | ShellDialect::Zsh => bash_security::write_ask_target(command, cwd),
         ShellDialect::PowerShell(edition) => {
             powershell_security::write_ask_target(command, edition, cwd)
         }
@@ -81,7 +86,7 @@ pub fn write_ask_target(
 /// Operands of the command's deletions, as spelled.
 pub fn extract_deletion_targets(dialect: ShellDialect, command: &str) -> Vec<String> {
     match dialect {
-        ShellDialect::Bash => bash_security::extract_deletion_targets(command),
+        ShellDialect::Bash | ShellDialect::Zsh => bash_security::extract_deletion_targets(command),
         ShellDialect::PowerShell(edition) => {
             powershell_security::extract_deletion_targets(command, edition)
         }
@@ -97,7 +102,7 @@ pub fn outside_deletion_target(
     extra_roots: &[PathBuf],
 ) -> Option<PathBuf> {
     match dialect {
-        ShellDialect::Bash => {
+        ShellDialect::Bash | ShellDialect::Zsh => {
             bash_security::outside_deletion_target(command, workspace, cwd, extra_roots)
         }
         ShellDialect::PowerShell(edition) => powershell_security::outside_deletion_target(
@@ -119,7 +124,7 @@ pub fn outside_write_targets(
     extra_roots: &[PathBuf],
 ) -> Vec<PathBuf> {
     match dialect {
-        ShellDialect::Bash => {
+        ShellDialect::Bash | ShellDialect::Zsh => {
             bash_security::outside_write_targets(command, workspace, cwd, extra_roots)
         }
         ShellDialect::PowerShell(edition) => powershell_security::outside_write_targets(
@@ -135,7 +140,7 @@ pub fn outside_write_targets(
 /// Whether the command may change its working directory.
 pub fn changes_directory(dialect: ShellDialect, command: &str) -> bool {
     match dialect {
-        ShellDialect::Bash => bash_security::changes_directory(command),
+        ShellDialect::Bash | ShellDialect::Zsh => bash_security::changes_directory(command),
         ShellDialect::PowerShell(edition) => {
             powershell_security::changes_directory(command, edition)
         }
@@ -151,7 +156,9 @@ pub fn effective_warning(
     scope: &AbsorbScope,
 ) -> Option<String> {
     match dialect {
-        ShellDialect::Bash => bash_security::effective_warning(command, classification, scope),
+        ShellDialect::Bash | ShellDialect::Zsh => {
+            bash_security::effective_warning(command, classification, scope)
+        }
         ShellDialect::PowerShell(edition) => {
             powershell_security::effective_warning(command, edition, classification, scope)
         }
@@ -161,8 +168,18 @@ pub fn effective_warning(
 /// Network clients in the command that contact a non-loopback host.
 pub fn detect_egress(dialect: ShellDialect, command: &str) -> Option<String> {
     match dialect {
-        ShellDialect::Bash => net_policy::detect_egress(command),
+        ShellDialect::Bash | ShellDialect::Zsh => net_policy::detect_egress(command),
         ShellDialect::PowerShell(edition) => powershell_security::detect_egress(command, edition),
+    }
+}
+
+/// The words of every command segment, for matching saved rules (see
+/// [`crate::cli_rules`]); `None` when the command cannot be read as plain
+/// words.
+pub fn segment_words(dialect: ShellDialect, command: &str) -> Option<Vec<Vec<String>>> {
+    match dialect {
+        ShellDialect::Bash | ShellDialect::Zsh => crate::cli_rules::bash_segment_words(command),
+        ShellDialect::PowerShell(edition) => powershell_security::segment_words(command, edition),
     }
 }
 
@@ -170,7 +187,7 @@ pub fn detect_egress(dialect: ShellDialect, command: &str) -> Option<String> {
 /// cannot be keyed.
 pub fn grant_keys(dialect: ShellDialect, command: &str) -> Option<Vec<String>> {
     match dialect {
-        ShellDialect::Bash => grant_keys::bash_grant_keys(command),
+        ShellDialect::Bash | ShellDialect::Zsh => grant_keys::bash_grant_keys(command),
         ShellDialect::PowerShell(edition) => powershell_security::grant_keys(command, edition),
     }
 }

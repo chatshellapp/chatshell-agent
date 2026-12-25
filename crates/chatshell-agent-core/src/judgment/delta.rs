@@ -41,7 +41,8 @@ pub fn execution_delta(
 /// What approving a bash call's escapes authorizes (ADR 08 §1): the
 /// per-execution delta, the egress it opens the network for (so a card
 /// can disclose it), and the outside write targets no bounded delta can
-/// open (they run jailed and surface a denial).
+/// open (they run jailed and surface a denial). A declared
+/// `sandbox: "outside"` makes the delta a single unsandboxed run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EscapePlan {
     pub delta: Option<ExecutionDelta>,
@@ -66,6 +67,20 @@ pub fn escape_delta(args: &Value, ctx: &GateContext, egress: Option<&str>) -> Es
     let cwd = bash_cwd.as_str();
     let root = ctx.analysis_root();
     let scratch: Vec<PathBuf> = ctx.scratch_dir.iter().cloned().collect();
+
+    // A declared `sandbox: "outside"`: approving it runs this one
+    // execution unsandboxed, which carries network and every write, so
+    // nothing else needs widening.
+    if crate::shell_request::DeclaredRequest::from_args(args).outside {
+        return EscapePlan {
+            delta: Some(ExecutionDelta {
+                unsandboxed: true,
+                ..ExecutionDelta::default()
+            }),
+            network: None,
+            unbounded: Vec::new(),
+        };
+    }
 
     let network = egress.filter(|_| !ctx.network_allowed);
 
@@ -169,6 +184,7 @@ mod tests {
             cwd_drifted: false,
             mcp_tool_hints: Default::default(),
             dialect: Default::default(),
+            rules: Default::default(),
         };
         (dir, ctx, outside)
     }
@@ -194,6 +210,36 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_declared_network_need_gets_network_for_one_execution() {
+        let (_dir, ctx, _) = fixture();
+        let args = json!({ "command": "sometool sync", "network": true });
+        let delta =
+            execution_delta(&request(&args, &ctx, JudgmentSource::Network), &args, &ctx).unwrap();
+        assert!(delta.network);
+        assert!(!delta.unsandboxed);
+    }
+
+    #[test]
+    fn a_declared_outside_request_runs_once_unsandboxed() {
+        let (_dir, ctx, outside) = fixture();
+        let args = json!({
+            "command": format!("touch {}/a && curl https://example.com", outside.display()),
+            "sandbox": "outside",
+        });
+        let plan = escape_delta(&args, &ctx, Some("curl -> example.com"));
+        let delta = plan.delta.unwrap();
+        assert!(delta.unsandboxed);
+        assert!(!delta.network && delta.writable_roots.is_empty());
+        assert!(plan.network.is_none() && plan.unbounded.is_empty());
+        // Without a sandbox there is nothing to escape.
+        let bare = GateContext {
+            sandbox_available: false,
+            ..ctx
+        };
+        assert_eq!(escape_delta(&args, &bare, None), EscapePlan::default());
     }
 
     // Bash syntax with POSIX paths: a Windows path is not a bash word.

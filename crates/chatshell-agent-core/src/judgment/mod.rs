@@ -49,7 +49,8 @@ pub enum JudgmentSource {
     Network,
     /// Fetch into a private or local network.
     PrivateNetwork,
-    /// File-tool read of an ask-tier path.
+    /// File-tool read of an ask-tier path, or a jailed command naming a
+    /// credential file in its text.
     SensitiveRead,
     /// Write into a write ask-tier path (credential store, persistence
     /// location, agent settings, host data).
@@ -68,6 +69,8 @@ pub enum JudgmentSource {
     UnknownTool,
     /// Bash in `auto` with no sandbox backend.
     UnsandboxedBash,
+    /// Jailed bash declared `sandbox: "outside"`.
+    OutsideSandbox,
 }
 
 impl From<ForcedPromptKind> for JudgmentSource {
@@ -81,6 +84,7 @@ impl From<ForcedPromptKind> for JudgmentSource {
             ForcedPromptKind::SensitiveWrite => JudgmentSource::SensitiveWrite,
             ForcedPromptKind::OutsideDeletion => JudgmentSource::OutsideDeletion,
             ForcedPromptKind::McpDestructive => JudgmentSource::McpDestructive,
+            ForcedPromptKind::OutsideSandbox => JudgmentSource::OutsideSandbox,
         }
     }
 }

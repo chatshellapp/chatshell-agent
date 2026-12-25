@@ -235,6 +235,7 @@ mod tests {
                 timeout: None,
                 description: None,
                 workdir: None,
+                ..BashArgs::default()
             },
         )
         .await

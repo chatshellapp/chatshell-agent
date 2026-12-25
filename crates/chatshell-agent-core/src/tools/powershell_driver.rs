@@ -10,8 +10,12 @@
 //!   still reaches the trailer and its error record reaches the output.
 //! - The trailer writes the exit code and the final filesystem location to
 //!   a per-call status file. A user `exit N` ends the process before the
-//!   trailer: a missing status file is a normal outcome (the process exit
-//!   code counts and the carried directory is unchanged).
+//!   trailer: a status file without a status is a normal outcome (the
+//!   process exit code counts and the carried directory is unchanged).
+//! - The prelude creates that file empty first, so a missing file means
+//!   PowerShell ran none of the script. PowerShell 7 rejects an incomplete
+//!   script (an unclosed brace or quote) that way, exit 1 and no message;
+//!   the run then gets [`NOT_RUN_NOTE`].
 //!
 //! The host carries the directory between calls; variables do not persist.
 //! stdin is null; stdout and stderr share one pipe. The call completes on
@@ -245,6 +249,12 @@ pub(crate) fn build_script(user: &str, plan: &ScriptPlan) -> Result<String, Stri
         script.push_str(line);
         script.push('\n');
     }
+    // Created first: a missing file after the run means none of the
+    // script ran (see `NOT_RUN_NOTE`).
+    script.push_str(&format!(
+        "try {{ [System.IO.File]::WriteAllText({}, '') }} catch {{}}\n",
+        ps_quote(&plan.status.display().to_string())
+    ));
     script.push_str(PRELUDE);
     if plan.carried != plan.launch {
         let note = format!(
@@ -282,6 +292,19 @@ exit $__chatshell_code
         ps_quote(&plan.status.display().to_string())
     ));
     Ok(script)
+}
+
+/// Added to a run in which PowerShell ran none of the script and printed
+/// nothing.
+pub(crate) const NOT_RUN_NOTE: &str = "[PowerShell exited with code 1 without running the command \
+and printed no error. PowerShell 7 does this when the command is incomplete: check for an unclosed \
+brace, parenthesis, quote or here-string.]\n";
+
+/// Whether a finished run gets [`NOT_RUN_NOTE`]: the status file the
+/// prelude creates is missing, the process exited 1, and it printed
+/// nothing.
+fn ran_nothing_silently(status_file_exists: bool, process_code: Option<i32>, silent: bool) -> bool {
+    !status_file_exists && process_code == Some(1) && silent
 }
 
 /// Launch arguments for `script`: `-EncodedCommand` (UTF-16LE, base64),
@@ -357,11 +380,23 @@ pub(crate) fn parse_status(text: &str) -> Option<Status> {
     Some(Status { code, location })
 }
 
-/// Splits a byte stream into lines for [`OutputCapture`].
+/// Splits a byte stream into lines for [`OutputCapture`], and turns the
+/// CLIXML a PowerShell host writes for errors it reports itself (a script
+/// that does not parse, with `-EncodedCommand` and redirected output) back
+/// into text. `-OutputFormat Text` does not stop it in Windows PowerShell
+/// 5.1, and PowerShell 7 then colors the text instead.
 #[derive(Default)]
 struct LineBuffer {
     pending: Vec<u8>,
+    /// The `#< CLIXML` marker was seen; the next `<Objs` block is decoded.
+    clixml: Option<String>,
 }
+
+/// The line a PowerShell host writes before a CLIXML block.
+const CLIXML_MARKER: &str = "#< CLIXML";
+
+/// Largest CLIXML block decoded; a longer one is passed through as is.
+const CLIXML_LIMIT: usize = 1 << 20;
 
 impl LineBuffer {
     fn feed(&mut self, bytes: &[u8], capture: &mut OutputCapture) {
@@ -371,16 +406,94 @@ impl LineBuffer {
             if line.len() >= 2 && line[line.len() - 2] == b'\r' {
                 line.remove(line.len() - 2);
             }
-            capture.push(&String::from_utf8_lossy(&line));
+            self.line(&String::from_utf8_lossy(&line), capture);
+        }
+    }
+
+    fn line(&mut self, line: &str, capture: &mut OutputCapture) {
+        match self.clixml.as_mut() {
+            None if line.trim_end() == CLIXML_MARKER => self.clixml = Some(String::new()),
+            None => capture.push(line),
+            Some(block) if block.is_empty() && !line.starts_with("<Objs") => {
+                // A marker with no block after it: keep both as written.
+                capture.push(&format!("{CLIXML_MARKER}\n"));
+                self.clixml = None;
+                capture.push(line);
+            }
+            Some(block) => {
+                block.push_str(line);
+                if block.contains("</Objs>") || block.len() > CLIXML_LIMIT {
+                    let block = self.clixml.take().unwrap_or_default();
+                    capture.push(&decode_clixml(&block).unwrap_or(block));
+                }
+            }
         }
     }
 
     fn finish(&mut self, capture: &mut OutputCapture) {
+        // The host writes the CLIXML block without a final newline, so it
+        // is usually still pending here.
         if !self.pending.is_empty() {
             let rest = std::mem::take(&mut self.pending);
-            capture.push(&String::from_utf8_lossy(&rest));
+            self.line(&String::from_utf8_lossy(&rest), capture);
+        }
+        if let Some(block) = self.clixml.take() {
+            capture.push(&format!("{CLIXML_MARKER}\n{block}"));
         }
     }
+}
+
+/// The text of a CLIXML block's stream records (`<S S="Error">...</S>`
+/// and the like), with XML entities and `_xHHHH_` escapes undone and
+/// color codes removed. `None` when it holds no record.
+fn decode_clixml(block: &str) -> Option<String> {
+    let mut text = String::new();
+    let mut rest = block;
+    let mut found = false;
+    while let Some(start) = rest.find("<S S=\"") {
+        let after = &rest[start..];
+        let open_end = after.find('>')?;
+        let body = &after[open_end + 1..];
+        let close = body.find("</S>")?;
+        text.push_str(&unescape_clixml(&unescape_xml(&body[..close])));
+        found = true;
+        rest = &body[close + 4..];
+    }
+    if !found {
+        return None;
+    }
+    let text = crate::snapcompact::normalize::strip_ansi(&text).replace('\r', "");
+    Some(format!("{}\n", text.trim_end()))
+}
+
+fn unescape_xml(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Undo PowerShell's `_xHHHH_` escapes (UTF-16 code units).
+fn unescape_clixml(text: &str) -> String {
+    let mut units: Vec<u16> = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let escaped = rest
+            .strip_prefix("_x")
+            .filter(|tail| tail.len() >= 5 && tail.as_bytes()[4] == b'_')
+            .and_then(|tail| u16::from_str_radix(&tail[..4], 16).ok());
+        if let Some(unit) = escaped {
+            units.push(unit);
+            rest = &rest[7..];
+            continue;
+        }
+        let ch = rest.chars().next().unwrap_or_default();
+        let mut buf = [0u16; 2];
+        units.extend_from_slice(ch.encode_utf16(&mut buf));
+        rest = &rest[ch.len_utf8()..];
+    }
+    String::from_utf16_lossy(&units)
 }
 
 enum Outcome {
@@ -423,7 +536,7 @@ pub(crate) async fn run(
     // sees EOF once the command's tree is gone.
     drop(command);
     let mut child = spawned.map_err(spawn_error)?;
-    let tree = ProcessTree::attach(&child);
+    let tree = ProcessTree::attach(&child, launches_mxc_helper(spec));
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     std::thread::Builder::new()
@@ -502,11 +615,18 @@ pub(crate) async fn run(
             ))
         }
         Outcome::Exited(process_code) => {
+            // `child` still holds the root's handle here.
+            let mut tree = tree;
+            if let Some(tree) = tree.as_mut() {
+                tree.adopt_strays();
+            }
             drain(&mut rx, eof, &mut lines, &mut capture).await;
             lines.finish(&mut capture);
-            let status = std::fs::read_to_string(status_path)
-                .ok()
-                .and_then(|text| parse_status(&text));
+            let status_text = std::fs::read_to_string(status_path).ok();
+            if ran_nothing_silently(status_text.is_some(), process_code, capture.is_empty()) {
+                capture.push(NOT_RUN_NOTE);
+            }
+            let status = status_text.and_then(|text| parse_status(&text));
             let _ = std::fs::remove_file(status_path);
             let exit_code = status
                 .as_ref()
@@ -551,6 +671,11 @@ async fn drain(
     }
 }
 
+/// `spec` starts the MXC sandbox helper rather than a shell.
+fn launches_mxc_helper(spec: &SpawnSpec) -> bool {
+    spec.args.first().map(String::as_str) == Some(crate::mxc_launch::MXC_HELPER_FLAG)
+}
+
 // ===========================================================================
 // Process trees
 // ===========================================================================
@@ -559,6 +684,15 @@ async fn drain(
 pub(crate) struct ProcessTree {
     #[cfg(windows)]
     job: JobHandle,
+    /// The direct child: pid and creation time (FILETIME ticks), so a
+    /// reused pid is never taken for it.
+    #[cfg(windows)]
+    root: (u32, u64),
+    /// Descendants recorded when the root exited (pid, creation time):
+    /// the ones a Store PowerShell started outside every job would
+    /// otherwise be lost once the job is empty.
+    #[cfg(windows)]
+    strays: Vec<(u32, u64)>,
     #[cfg(unix)]
     pgid: i32,
 }
@@ -586,12 +720,19 @@ impl Drop for JobHandle {
 impl ProcessTree {
     /// Contain `child`'s tree. `None` when the platform refuses (the run
     /// proceeds; timeout then kills only the direct child).
+    ///
+    /// `helper_only`: `child` is the MXC sandbox helper. Its descendants
+    /// then leave this job silently: Windows refuses to start a packaged
+    /// (Store) app inside the sandbox from a process in a job that keeps its
+    /// children (access denied), and the helper holds MXC's own kill-on-close
+    /// job around the jailed tree, so killing the helper still kills that
+    /// tree.
     #[cfg(windows)]
-    fn attach(child: &tokio::process::Child) -> Option<Self> {
+    fn attach(child: &tokio::process::Child, helper_only: bool) -> Option<Self> {
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
+            JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
         };
         let process = child.raw_handle()?;
         // SAFETY: plain Win32 calls on handles this function owns; the
@@ -603,7 +744,11 @@ impl ProcessTree {
             }
             let job = JobHandle(job);
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            info.BasicLimitInformation.LimitFlags = if helper_only {
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+            } else {
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            };
             let ok = SetInformationJobObject(
                 job.0,
                 JobObjectExtendedLimitInformation,
@@ -613,27 +758,54 @@ impl ProcessTree {
             if ok == 0 || AssignProcessToJobObject(job.0, process as _) == 0 {
                 return None;
             }
-            Some(ProcessTree { job })
+            let root = (child.id()?, win_process::creation_time(process as _)?);
+            Some(ProcessTree {
+                job,
+                root,
+                strays: Vec::new(),
+            })
         }
     }
 
     #[cfg(unix)]
-    fn attach(child: &tokio::process::Child) -> Option<Self> {
+    fn attach(child: &tokio::process::Child, _helper_only: bool) -> Option<Self> {
         // `process_group(0)`: the child leads a new group with its pid.
         let pgid = i32::try_from(child.id()?).ok()?;
         Some(ProcessTree { pgid })
     }
 
     #[cfg(not(any(windows, unix)))]
-    fn attach(_child: &tokio::process::Child) -> Option<Self> {
+    fn attach(_child: &tokio::process::Child, _helper_only: bool) -> Option<Self> {
         None
     }
 
+    /// Remember the root's descendants after it exited. Call while the
+    /// root's process handle is still open: Windows does not reuse a pid
+    /// that a handle still refers to, so parent pids still point at it.
+    pub(crate) fn adopt_strays(&mut self) {
+        #[cfg(windows)]
+        {
+            self.strays = win_process::descendants_with_times(self.root);
+        }
+    }
+
     /// Kill every process in the tree.
+    ///
+    /// On Windows the job holds the tree, except where a process starts its
+    /// children outside every job: the Store (MSIX) PowerShell does, so a
+    /// command's own child processes would outlive a timeout. While the root
+    /// still runs, its descendants are therefore also found by parent pid
+    /// (as `taskkill /T` does) and killed after the job.
     pub(crate) fn terminate(&self) {
         #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job.0, 1);
+        {
+            let mut strays = win_process::descendants_of_live_root(self.root);
+            strays.extend(win_process::still_running(&self.strays));
+            // SAFETY: the job handle is owned by this tree.
+            unsafe {
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job.0, 1);
+            }
+            win_process::kill_all(&strays);
         }
         #[cfg(unix)]
         unsafe {
@@ -659,7 +831,9 @@ impl ProcessTree {
                     std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
                     std::ptr::null_mut(),
                 );
-                ok != 0 && info.ActiveProcesses == 0
+                ok != 0
+                    && info.ActiveProcesses == 0
+                    && win_process::still_running(&self.strays).is_empty()
             }
         }
         #[cfg(unix)]
@@ -683,6 +857,168 @@ impl Drop for ProcessTree {
     }
 }
 
+/// One process from a system snapshot: pid, parent pid, creation time.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcEntry {
+    pid: u32,
+    parent: u32,
+    created: u64,
+}
+
+/// Pids of every descendant of `root` in `procs`. A process counts as a
+/// child only when it started after its parent, so an entry whose parent
+/// pid was reused by an unrelated, younger process is not followed.
+#[cfg(any(windows, test))]
+fn descendants(root: (u32, u64), procs: &[ProcEntry]) -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut frontier = vec![root];
+    while let Some((pid, created)) = frontier.pop() {
+        for entry in procs {
+            if entry.parent == pid
+                && entry.pid != pid
+                && entry.created >= created
+                && !found.contains(&entry.pid)
+                && entry.pid != root.0
+            {
+                found.push(entry.pid);
+                frontier.push((entry.pid, entry.created));
+            }
+        }
+    }
+    found
+}
+
+#[cfg(windows)]
+mod win_process {
+    use super::{ProcEntry, descendants};
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        TerminateProcess,
+    };
+
+    /// Creation time of `process` in FILETIME ticks.
+    pub(super) fn creation_time(process: HANDLE) -> Option<u64> {
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: `process` is a valid handle; the out-params are plain data.
+        let ok =
+            unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+        (ok != 0)
+            .then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
+
+    fn creation_time_of(pid: u32) -> Option<u64> {
+        // SAFETY: the handle is closed before returning.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let created = creation_time(handle);
+            CloseHandle(handle);
+            created
+        }
+    }
+
+    /// Every running process with a readable creation time.
+    fn snapshot() -> Vec<ProcEntry> {
+        let mut procs = Vec::new();
+        // SAFETY: the snapshot handle is closed before returning; the entry
+        // struct is plain data with its size set as the API requires.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return procs;
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(snap, &mut entry) != 0;
+            while more {
+                if let Some(created) = creation_time_of(entry.th32ProcessID) {
+                    procs.push(ProcEntry {
+                        pid: entry.th32ProcessID,
+                        parent: entry.th32ParentProcessID,
+                        created,
+                    });
+                }
+                more = Process32NextW(snap, &mut entry) != 0;
+            }
+            CloseHandle(snap);
+        }
+        procs
+    }
+
+    /// Descendants of `root`, or none when `root` no longer runs (its pid
+    /// may then belong to another process).
+    pub(super) fn descendants_of_live_root(root: (u32, u64)) -> Vec<u32> {
+        let procs = snapshot();
+        let alive = procs
+            .iter()
+            .any(|entry| entry.pid == root.0 && entry.created == root.1);
+        if alive {
+            descendants(root, &procs)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Descendants of `root` with their creation times, whether or not
+    /// `root` still runs (see [`super::ProcessTree::adopt_strays`]).
+    pub(super) fn descendants_with_times(root: (u32, u64)) -> Vec<(u32, u64)> {
+        let procs = snapshot();
+        descendants(root, &procs)
+            .into_iter()
+            .filter_map(|pid| {
+                procs
+                    .iter()
+                    .find(|entry| entry.pid == pid)
+                    .map(|entry| (pid, entry.created))
+            })
+            .collect()
+    }
+
+    /// The recorded processes that still run (same pid and creation time),
+    /// with every descendant they started since.
+    pub(super) fn still_running(recorded: &[(u32, u64)]) -> Vec<u32> {
+        if recorded.is_empty() {
+            return Vec::new();
+        }
+        let procs = snapshot();
+        let mut pids = Vec::new();
+        for &(pid, created) in recorded {
+            if procs.iter().any(|e| e.pid == pid && e.created == created) {
+                pids.push(pid);
+                pids.extend(descendants((pid, created), &procs));
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    pub(super) fn kill_all(pids: &[u32]) {
+        for &pid in pids {
+            // SAFETY: the handle is closed right after use.
+            unsafe {
+                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !handle.is_null() {
+                    TerminateProcess(handle, 1);
+                    CloseHandle(handle);
+                }
+            }
+        }
+    }
+}
+
 // ===========================================================================
 // Tests
 // ===========================================================================
@@ -701,6 +1037,59 @@ mod tests {
     }
 
     #[test]
+    fn descendants_follow_parent_pids_but_not_reused_ones() {
+        let e = |pid, parent, created| ProcEntry {
+            pid,
+            parent,
+            created,
+        };
+        let procs = [
+            e(10, 1, 100), // root
+            e(11, 10, 110),
+            e(12, 11, 120), // grandchild
+            e(13, 12, 90),  // older than its "parent" 12: pid 12 was reused
+            e(20, 1, 105),  // unrelated
+        ];
+        let mut found = descendants((10, 100), &procs);
+        found.sort();
+        assert_eq!(found, vec![11, 12]);
+        assert!(descendants((20, 105), &procs).is_empty());
+    }
+
+    #[test]
+    fn only_the_mxc_helper_launch_gets_a_breakaway_job() {
+        let mut spec = SpawnSpec::new(r"C:\app\chatshell-desktop.exe", r"C:\work");
+        spec.args = vec![crate::mxc_launch::MXC_HELPER_FLAG.to_string()];
+        assert!(launches_mxc_helper(&spec));
+        let mut shell = SpawnSpec::new(r"C:\Program Files\PowerShell\7\pwsh.exe", r"C:\work");
+        shell.args = vec!["-NoProfile".to_string()];
+        assert!(!launches_mxc_helper(&shell));
+        assert!(!launches_mxc_helper(&SpawnSpec::new(
+            "pwsh.exe", r"C:\work"
+        )));
+    }
+
+    #[test]
+    fn only_a_silent_exit_1_without_a_status_file_gets_the_not_run_note() {
+        assert!(ran_nothing_silently(false, Some(1), true));
+        // The prelude ran, so the script was parsed: a user `exit 1`.
+        assert!(!ran_nothing_silently(true, Some(1), true));
+        // PowerShell said why (5.1's parse error, a startup failure).
+        assert!(!ran_nothing_silently(false, Some(1), false));
+        assert!(!ran_nothing_silently(false, Some(0), true));
+        assert!(!ran_nothing_silently(false, None, true));
+    }
+
+    #[test]
+    fn the_status_file_is_created_before_anything_else_runs() {
+        let script =
+            build_script("Write-Output x", &plan(Path::new("/s"), Path::new("/w"))).unwrap();
+        let create = script.find("WriteAllText(").unwrap();
+        assert!(create < script.find("$ProgressPreference").unwrap());
+        assert!(script[create..].starts_with("WriteAllText('"), "{script}");
+    }
+
+    #[test]
     fn quoting_doubles_every_single_quote_form() {
         assert_eq!(ps_quote("a'b"), "'a''b'");
         assert_eq!(ps_quote("a\u{2019}b"), "'a\u{2019}\u{2019}b'");
@@ -714,9 +1103,9 @@ mod tests {
             &plan(Path::new("/s"), Path::new("/w")),
         )
         .unwrap();
-        assert!(
-            script.starts_with("using namespace System.IO\nusing module Foo\n$ProgressPreference")
-        );
+        assert!(script.starts_with(
+            "using namespace System.IO\nusing module Foo\ntry { [System.IO.File]::WriteAllText("
+        ));
         assert!(script.contains("try {\n# setup\n[Path]::GetTempPath()\n$__chatshell_ok = $?"));
     }
 
@@ -749,6 +1138,47 @@ mod tests {
         assert!(script.contains("Set-Location -LiteralPath 'x''y' -ErrorAction Stop"));
         assert!(script.contains("WriteAllText('/s/status.txt'"));
         assert!(script.trim_end().ends_with("exit $__chatshell_code"));
+    }
+
+    /// What PowerShell 7.6 wrote for a script that did not parse
+    /// (Windows 11 VM, 2026-12-24), shortened. The block ends without a
+    /// newline.
+    const PARSE_ERROR_CLIXML: &str = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" \
+        xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><S S=\"Error\">\
+        _x001B_[31;1mParserError: _x001B_[0m_x000D__x000A_</S><S S=\"Error\">\
+        _x001B_[31;1m_x001B_[36;1mLine |_x001B_[0m_x000D__x000A_</S><S S=\"Error\">\
+        _x001B_[31;1m   1 | $($a) $($b) &amp; &lt;x&gt;_x001B_[0m_x000D__x000A_</S>\
+        <S S=\"Error\">_x001B_[31;1mUnexpected token '$(' in expression or statement.\
+        _x001B_[0m_x000D__x000A_</S></Objs>";
+
+    fn captured(chunks: &[&str]) -> String {
+        let mut capture = OutputCapture::new(None);
+        let mut lines = LineBuffer::default();
+        for chunk in chunks {
+            lines.feed(chunk.as_bytes(), &mut capture);
+        }
+        lines.finish(&mut capture);
+        capture.finish().scan_text
+    }
+
+    #[test]
+    fn host_clixml_becomes_plain_text() {
+        let text = captured(&["before\r\n", PARSE_ERROR_CLIXML]);
+        assert_eq!(
+            text,
+            "before\nParserError: \nLine |\n   1 | $($a) $($b) & <x>\n\
+             Unexpected token '$(' in expression or statement.\n"
+        );
+        // Split across reads, or followed by a newline, the same.
+        let (a, b) = PARSE_ERROR_CLIXML.split_at(40);
+        assert_eq!(captured(&["before\r\n", a, b]), text);
+        assert_eq!(captured(&["before\r\n", PARSE_ERROR_CLIXML, "\r\n"]), text);
+    }
+
+    #[test]
+    fn a_clixml_marker_without_a_block_is_kept() {
+        assert_eq!(captured(&["#< CLIXML\n", "plain\n"]), "#< CLIXML\nplain\n");
+        assert_eq!(captured(&["#< CLIXML\n"]), "#< CLIXML\n");
     }
 
     #[test]

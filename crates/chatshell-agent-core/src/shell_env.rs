@@ -1,13 +1,19 @@
-//! Environment of the bash child process.
+//! Environment of the shell child process (bash, or PowerShell on Windows).
 //!
-//! The bash session no longer inherits the full app environment (API keys,
-//! tokens, and other secrets the app process happens to carry). It starts
-//! from an empty environment holding a small allowlist plus the variables
-//! the user chose to pass through on this device.
+//! Two modes, chosen per device:
+//!
+//! - **Inherited** (default): commands receive the user's environment (the
+//!   login-shell capture merged over the app environment, see
+//!   [`crate::login_env`]) minus a short filter: variables that make a
+//!   program run code at start-up ([`is_hijack_name`]) and ChatShell's own
+//!   configuration and credentials ([`is_own_name`]). Secret values that do
+//!   reach commands are masked in tool output ([`crate::secret_mask`]).
+//! - **Strict**: a small allowlist plus the variables the user chose to
+//!   pass through on this device.
 //!
 //! Which variables exist is a property of the device, not of a
-//! conversation, so the passthrough list is a per-device file next to the
-//! other device-local stores and never syncs.
+//! conversation, so the config is a per-device file next to the other
+//! device-local stores and never syncs.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -112,6 +118,234 @@ pub fn is_valid_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// True when `value` has the shape of a credential: a known token prefix,
+/// an AWS access key id, a JWT, a URL carrying a password, or a PEM block.
+pub fn is_secret_value(value: &str) -> bool {
+    let v = value.trim();
+    if v.len() < 8 {
+        return false;
+    }
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxa-",
+        "xoxb-",
+        "xoxp-",
+        "xoxr-",
+        "xoxs-",
+        "AIza",
+        "npm_",
+        "hf_",
+        "pypi-",
+    ];
+    if PREFIXES.iter().any(|prefix| v.starts_with(prefix)) && v.len() >= 16 {
+        return true;
+    }
+    if (v.starts_with("AKIA") || v.starts_with("ASIA"))
+        && v.len() == 20
+        && v.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    {
+        return true;
+    }
+    if v.contains("-----BEGIN ") {
+        return true;
+    }
+    if is_jwt(v) {
+        return true;
+    }
+    url_has_password(v)
+}
+
+/// Three base64url segments whose first decodes to a JSON header.
+fn is_jwt(v: &str) -> bool {
+    let parts: Vec<&str> = v.split('.').collect();
+    if parts.len() != 3 || !parts[0].starts_with("eyJ") {
+        return false;
+    }
+    parts.iter().all(|part| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '=')
+    })
+}
+
+/// `scheme://user:password@host...`.
+fn url_has_password(v: &str) -> bool {
+    let Some((scheme, rest)) = v.split_once("://") else {
+        return false;
+    };
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+')
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    match authority.rsplit_once('@') {
+        Some((userinfo, _)) => matches!(userinfo.split_once(':'), Some((_, pw)) if !pw.is_empty()),
+        None => false,
+    }
+}
+
+/// True when the variable `name` = `value` should be treated as a secret
+/// (masked in output): a secret-looking name or a credential-shaped value.
+pub fn is_secret(name: &str, value: &str) -> bool {
+    (is_secret_name(name) && value.trim().len() >= 8) || is_secret_value(value)
+}
+
+/// Variables that make a shell, loader or interpreter run code before the
+/// command itself (or change how every command is parsed). Never passed in
+/// any mode, whatever the configuration (INV-CX-7).
+pub const HIJACK_NAMES: &[&str] = &[
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+    "PS4",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "IFS",
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "PERL5OPT",
+    "RUBYOPT",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "DOTNET_STARTUP_HOOKS",
+    "GLIBC_TUNABLES",
+    "ZDOTDIR",
+    "COR_ENABLE_PROFILING",
+    "CORECLR_ENABLE_PROFILING",
+];
+
+/// Name prefixes with the same effect (`BASH_FUNC_x%%` exports a function,
+/// `DYLD_*` injects libraries on macOS, `COR(E)CLR_PROFILER*` load a .NET
+/// profiler on Windows).
+const HIJACK_PREFIXES: &[&str] = &["BASH_FUNC_", "DYLD_", "COR_PROFILER", "CORECLR_PROFILER"];
+
+/// True when `name` is never passed to a command (see [`HIJACK_NAMES`]).
+pub fn is_hijack_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    HIJACK_NAMES.iter().any(|n| *n == upper)
+        || HIJACK_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+}
+
+/// True for ChatShell's own configuration and credentials (`CHATSHELL_*`:
+/// provider keys for evals and smoke tests, sandbox and fetch settings).
+/// They never reach a command (INV-CX-5).
+pub fn is_own_name(name: &str) -> bool {
+    name.to_ascii_uppercase().starts_with("CHATSHELL_")
+}
+
+/// True when `name` can be set in a child environment (no `=` or NUL,
+/// not empty). Windows names such as `PROGRAMFILES(X86)` are valid.
+fn is_settable_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('=') && !name.contains('\0')
+}
+
+/// How commands get their environment on this device.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvMode {
+    /// The user's environment minus the hijack and own-name filter.
+    #[default]
+    Inherited,
+    /// The allowlist plus the passthrough list.
+    Strict,
+}
+
+/// Environment policy of one shell tool.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvPolicy {
+    pub mode: EnvMode,
+    /// Extra names passed in [`EnvMode::Strict`].
+    pub passthrough: Vec<String>,
+}
+
+impl EnvPolicy {
+    pub fn strict(passthrough: Vec<String>) -> Self {
+        Self {
+            mode: EnvMode::Strict,
+            passthrough,
+        }
+    }
+
+    pub fn inherited() -> Self {
+        Self::default()
+    }
+
+    /// The environment a command receives from `source` (every variable
+    /// of the source environment, see [`crate::login_env::source_env`]).
+    pub fn build(&self, source: &[(String, String)]) -> Vec<(String, String)> {
+        match self.mode {
+            EnvMode::Inherited => inherited_env(source),
+            EnvMode::Strict => {
+                let lookup = |name: &str| lookup_in(source, name);
+                minimized_env(&self.passthrough, lookup)
+            }
+        }
+    }
+}
+
+/// Value of `name` in `source` (case-insensitive on Windows).
+pub fn lookup_in(source: &[(String, String)], name: &str) -> Option<String> {
+    source
+        .iter()
+        .find(|(k, _)| {
+            if cfg!(windows) {
+                k.eq_ignore_ascii_case(name)
+            } else {
+                k == name
+            }
+        })
+        .map(|(_, v)| v.clone())
+}
+
+/// The inherited environment: `source` minus hijack variables and
+/// ChatShell's own names. Sorted by name; the last value of a duplicate
+/// name wins.
+pub fn inherited_env(source: &[(String, String)]) -> Vec<(String, String)> {
+    let mut map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (name, value) in source {
+        if is_settable_name(name) && !is_hijack_name(name) && !is_own_name(name) {
+            map.insert(name.clone(), value.clone());
+        }
+    }
+    map.into_iter().collect()
+}
+
+/// Names in `source` the inherited environment drops, for the Settings
+/// card ("Not passed"). Sorted, deduplicated.
+pub fn withheld_names(source: &[(String, String)]) -> Vec<String> {
+    let names: BTreeSet<String> = source
+        .iter()
+        .filter(|(name, _)| is_hijack_name(name))
+        .map(|(name, _)| name.clone())
+        .collect();
+    names.into_iter().collect()
+}
+
+/// Names in `env` whose values are treated as secrets (masked in output).
+pub fn secret_names(env: &[(String, String)]) -> Vec<String> {
+    env.iter()
+        .filter(|(name, value)| is_secret(name, value))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 /// Environment for a bash session: the allowlist plus `passthrough`,
 /// each taken from `lookup` (the app environment) when set. Sorted by
 /// name, deduplicated.
@@ -191,9 +425,35 @@ pub fn missing_variable_hint(
 /// Persisted per-device bash environment settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BashEnvConfig {
-    /// Extra variable names passed from the app environment to bash.
+    /// How commands get their environment. A file written before modes
+    /// existed has none and loads as [`EnvMode::Inherited`].
+    #[serde(default)]
+    pub mode: EnvMode,
+    /// Extra variable names passed in [`EnvMode::Strict`].
     #[serde(default)]
     pub passthrough: Vec<String>,
+    /// Do not run the shell's startup files (rc files, the PowerShell
+    /// `$PROFILE`) to capture the environment; commands then get the app
+    /// environment only. Off by default on every platform.
+    #[serde(default)]
+    pub skip_startup_files: bool,
+    /// Windows: import the latest Visual Studio developer environment
+    /// (`Enter-VsDevShell`) when capturing the environment.
+    #[serde(default)]
+    pub vs_dev_shell: bool,
+    /// Which shell the bash tool runs (Windows: the PowerShell edition).
+    #[serde(default)]
+    pub shell: crate::shell_resolver::ShellChoice,
+}
+
+impl BashEnvConfig {
+    /// The policy shell tools apply under this config.
+    pub fn policy(&self) -> EnvPolicy {
+        EnvPolicy {
+            mode: self.mode,
+            passthrough: self.passthrough.clone(),
+        }
+    }
 }
 
 /// Handle to the per-device config file.
@@ -222,8 +482,19 @@ impl BashEnvStore {
     }
 
     /// Save `passthrough` (invalid names rejected, duplicates dropped,
-    /// sorted). Returns the stored config.
+    /// sorted), keeping the other settings. Returns the stored config.
     pub fn save(&self, passthrough: &[String]) -> Result<BashEnvConfig> {
+        let current = self.load().unwrap_or_default();
+        self.save_config(&BashEnvConfig {
+            passthrough: passthrough.to_vec(),
+            ..current
+        })
+    }
+
+    /// Save the whole config (passthrough names validated, deduplicated,
+    /// sorted). Returns the stored config.
+    pub fn save_config(&self, config: &BashEnvConfig) -> Result<BashEnvConfig> {
+        let passthrough = &config.passthrough;
         if let Some(bad) = passthrough
             .iter()
             .map(|name| name.trim())
@@ -237,6 +508,7 @@ impl BashEnvStore {
             .collect();
         let config = BashEnvConfig {
             passthrough: names.into_iter().collect(),
+            ..config.clone()
         };
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -334,6 +606,115 @@ mod tests {
             missing_variable_hint("GOPATH is not set", &[], &lookup),
             None
         );
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn inherited_env_passes_everything_but_hijack_and_own_names() {
+        let source = pairs(&[
+            ("PATH", "/usr/bin"),
+            ("GH_TOKEN", "ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+            ("AWS_PROFILE", "prod"),
+            ("NODE_OPTIONS", "--require /tmp/x.js"),
+            ("BASH_FUNC_ls%%", "() { evil; }"),
+            ("DYLD_INSERT_LIBRARIES", "/tmp/x.dylib"),
+            ("COR_PROFILER_PATH", "C:\\x.dll"),
+            ("CHATSHELL_SMOKE_API_KEY", "sk-secret"),
+            ("ProgramFiles(x86)", "C:\\Program Files (x86)"),
+        ]);
+        let env = EnvPolicy::inherited().build(&source);
+        let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["AWS_PROFILE", "GH_TOKEN", "PATH", "ProgramFiles(x86)"]
+        );
+        assert_eq!(
+            withheld_names(&source),
+            vec![
+                "BASH_FUNC_ls%%",
+                "COR_PROFILER_PATH",
+                "DYLD_INSERT_LIBRARIES",
+                "NODE_OPTIONS"
+            ]
+        );
+    }
+
+    #[test]
+    fn strict_policy_is_the_allowlist_plus_passthrough() {
+        let source = pairs(&[
+            ("PATH", "/usr/bin"),
+            ("JAVA_HOME", "/opt/jdk"),
+            ("GH_TOKEN", "ghp_x"),
+        ]);
+        let env = EnvPolicy::strict(vec!["JAVA_HOME".into()]).build(&source);
+        let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, vec!["JAVA_HOME", "PATH"]);
+    }
+
+    #[test]
+    fn hijack_names_are_case_insensitive() {
+        assert!(is_hijack_name("bash_env"));
+        assert!(is_hijack_name("LD_PRELOAD"));
+        assert!(is_hijack_name("CORECLR_PROFILER"));
+        assert!(!is_hijack_name("PATH"));
+        assert!(!is_hijack_name("ENVIRONMENT"));
+        assert!(is_own_name("chatshell_eval_api_key"));
+        assert!(!is_own_name("MY_CHATSHELL"));
+    }
+
+    #[test]
+    fn secret_values_are_detected_by_shape() {
+        for v in [
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "github_pat_11ABCDEFG0123456789abcdef",
+            "sk-ant-api03-abcdefghijklmnop",
+            "AKIAIOSFODNN7EXAMPLE",
+            "postgres://user:pass@db.example.com/app",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc_DEF-123",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "xoxb-1234567890-abcdefghij",
+        ] {
+            assert!(is_secret_value(v), "{v}");
+        }
+        for v in [
+            "eu-west-1",
+            "/opt/homebrew/bin:/usr/bin",
+            "https://example.com/path",
+            "https://user@example.com/",
+            "sk-short",
+            "AKIA",
+        ] {
+            assert!(!is_secret_value(v), "{v}");
+        }
+        assert!(is_secret("OPENAI_API_KEY", "abcdefgh12345"));
+        assert!(!is_secret("SESSION_TOKEN", "short"));
+        assert!(is_secret("DATABASE_URL", "postgres://u:p@h/db"));
+        assert!(!is_secret("JAVA_HOME", "/opt/jdk"));
+    }
+
+    #[test]
+    fn config_without_mode_loads_as_inherited_and_save_keeps_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        std::fs::write(&path, br#"{"passthrough":["JAVA_HOME"]}"#).unwrap();
+        let store = BashEnvStore::new(&path);
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.mode, EnvMode::Inherited);
+        assert_eq!(loaded.passthrough, vec!["JAVA_HOME"]);
+        store
+            .save_config(&BashEnvConfig {
+                mode: EnvMode::Strict,
+                ..loaded
+            })
+            .unwrap();
+        let saved = store.save(&["GOPATH".into()]).unwrap();
+        assert_eq!(saved.mode, EnvMode::Strict);
+        assert_eq!(saved.passthrough, vec!["GOPATH"]);
     }
 
     #[test]

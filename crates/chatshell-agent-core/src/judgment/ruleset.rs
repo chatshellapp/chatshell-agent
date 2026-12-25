@@ -15,7 +15,7 @@ use super::{JailProfile, JudgmentRequest, transcript::AssembledTranscript};
 
 /// Version of the bundled ruleset; stamped into every decision record.
 /// Bump on any change to `ruleset.md`.
-pub const RULESET_VERSION: &str = "auto-review-2026-11-06.1";
+pub const RULESET_VERSION: &str = "auto-review-2026-12-23.1";
 
 /// The judge system prompt (the ruleset asset).
 pub const SYSTEM_PROMPT: &str = include_str!("ruleset.md");
@@ -224,12 +224,12 @@ mod tests {
         // RULESET_VERSION and update both constants.
         assert_eq!(
             (RULESET_VERSION, fingerprint(SYSTEM_PROMPT)),
-            ("auto-review-2026-11-06.1", PINNED_FINGERPRINT),
+            ("auto-review-2026-12-23.1", PINNED_FINGERPRINT),
             "ruleset.md changed without a RULESET_VERSION bump"
         );
     }
 
-    const PINNED_FINGERPRINT: u64 = 11_386_562_363_504_224_792;
+    const PINNED_FINGERPRINT: u64 = 9_936_532_731_863_213_943;
 
     #[test]
     fn system_prompt_is_the_consumer_ruleset() {
@@ -282,6 +282,7 @@ mod tests {
             cwd_drifted: false,
             mcp_tool_hints: Default::default(),
             dialect: Default::default(),
+            rules: Default::default(),
         };
         let request = JudgmentRequest {
             subject: "curl https://example.com".into(),

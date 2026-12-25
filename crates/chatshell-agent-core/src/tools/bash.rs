@@ -11,7 +11,7 @@
 
 use rig::tool::Tool;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -23,14 +23,16 @@ use crate::process_api::{ShellProcess, ShellSpawner, SpawnSpec, TokioSpawner};
 use crate::sandbox::{self, SandboxPolicy};
 use crate::shell_dialect;
 use crate::shell_env;
+use crate::shell_request;
 use crate::shell_resolver::ShellProfile;
 use crate::tool_fs::{Fs, StdFs};
 use crate::tools::bash_output::{Captured, OutputCapture, SpillTarget, spill_notice};
 use crate::tools::bash_sandbox::{
     BashSandbox, EscalationDecision, EscalationKind, EscalationRequest, ExecutionDelta,
-    NOTE_NETWORK_ALLOWED, NOTE_RETRIED_UNSANDBOXED, NOTE_RUN_ANYWAY_UNSANDBOXED,
-    NOTE_SANDBOX_UNAVAILABLE, detect_denial, detect_startup_failure, host_refusal, note_delta,
-    note_denied, note_host_refused, note_reported,
+    NOTE_NETWORK_ALLOWED, NOTE_NETWORK_ALLOWED_KEPT, NOTE_NETWORK_RULE_SAVED,
+    NOTE_RAN_ONCE_OUTSIDE, NOTE_RETRIED_UNSANDBOXED, NOTE_SANDBOX_UNAVAILABLE, detect_denial,
+    detect_startup_failure, host_refusal, note_delta, note_denied, note_host_refused,
+    note_reported,
 };
 use crate::tools::powershell_driver::{self, ProcessTree, PsRun, PsSession, RunError, ScriptPlan};
 use std::sync::atomic::Ordering;
@@ -218,12 +220,27 @@ impl<P: ShellProcess> BashSession<P> {
     ) -> Result<CommandOutput, BashError> {
         let marker = Self::make_marker("DONE");
 
+        // The command reaches the shell as data, not as script text: a
+        // single-quoted literal (each `'` written as `'\''`) fills a
+        // variable and `eval` runs it. Written raw, an unfinished command
+        // (`echo $((1 +`, an open quote, a trailing `\`) would swallow the
+        // marker line below and hang until the timeout; through `eval` it
+        // is a syntax error with an exit code, in bash and zsh alike. Not a
+        // here-document: zsh writes those to a temporary file under `/tmp`,
+        // which a jail may not let it create.
+        //
         // The marker echo must be a separate command so $? captures the
         // exit code of the user's command, not something internal. It also
         // reports the shell's directory (newlines replaced, so a hostile
         // directory name cannot break the line protocol): the gate trusts
         // relative write targets only while the shell is where it started.
-        let script = format!("{command}\necho \"{marker}$?|${{PWD//$'\\n'/?}}\"\n");
+        let quoted = command.replace('\'', r"'\''");
+        let script = format!(
+            "__chatshell_cmd='{quoted}'\n\
+             eval \"$__chatshell_cmd\"\n\
+             echo \"{marker}$?|${{PWD//$'\\n'/?}}\"\n\
+             unset __chatshell_cmd\n"
+        );
 
         self.proc
             .write_stdin(script.as_bytes())
@@ -370,7 +387,7 @@ impl<P: ShellProcess> Drop for BashSession<P> {
 // ---------------------------------------------------------------------------
 
 /// Arguments for the bash tool
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct BashArgs {
     #[serde(default)]
     pub command: Option<String>,
@@ -380,6 +397,17 @@ pub struct BashArgs {
     pub description: Option<String>,
     #[serde(default)]
     pub workdir: Option<String>,
+    /// Declared network need (read by the permission gate, see
+    /// [`crate::shell_request`]); the tool itself ignores it.
+    #[serde(default)]
+    pub network: Option<Value>,
+    /// `"outside"`: run outside the sandbox (gate-decided).
+    #[serde(default)]
+    pub sandbox: Option<String>,
+    #[serde(default)]
+    pub justification: Option<String>,
+    #[serde(default)]
+    pub suggested_rule: Option<Value>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -410,10 +438,11 @@ pub struct BashTool<S: ShellSpawner = TokioSpawner> {
     project_root: Option<PathBuf>,
     #[serde(skip, default = "default_fs")]
     fs: std::sync::Arc<dyn Fs>,
-    /// `Some`: bash gets only the allowlist plus these app variables.
-    /// `None`: bash inherits the host environment.
+    /// `Some`: the session environment follows this policy over
+    /// [`crate::login_env::source_env`]. `None`: the host environment is
+    /// inherited unchanged (tests, embedders without a policy).
     #[serde(skip)]
-    env_passthrough: Option<Vec<String>>,
+    env_policy: Option<shell_env::EnvPolicy>,
     /// OS sandbox for the session; `None` runs unconfined.
     #[serde(skip)]
     sandbox: Option<BashSandbox>,
@@ -449,7 +478,7 @@ impl<S: ShellSpawner + Default> BashTool<S> {
             abort_notify: None,
             project_root: None,
             fs: std::sync::Arc::new(StdFs),
-            env_passthrough: None,
+            env_policy: None,
             sandbox: None,
             spill: SpillTarget::temp(),
             shell: ShellProfile::Bash,
@@ -477,10 +506,47 @@ impl<S: ShellSpawner + Default> BashTool<S> {
         self
     }
 
-    /// Minimize the session environment: the allowlist plus `passthrough`.
-    pub fn with_env_passthrough(mut self, passthrough: Vec<String>) -> Self {
-        self.env_passthrough = Some(passthrough);
+    /// Minimize the session environment: the allowlist plus `passthrough`
+    /// ([`shell_env::EnvMode::Strict`]).
+    pub fn with_env_passthrough(self, passthrough: Vec<String>) -> Self {
+        self.with_env_policy(shell_env::EnvPolicy::strict(passthrough))
+    }
+
+    /// Build the session environment with `policy`.
+    pub fn with_env_policy(mut self, policy: shell_env::EnvPolicy) -> Self {
+        self.env_policy = Some(policy);
         self
+    }
+
+    /// Passthrough names for the withheld-variable hint (Strict mode only:
+    /// the inherited environment withholds nothing a hint could fix).
+    fn strict_passthrough(&self) -> Option<&Vec<String>> {
+        self.env_policy
+            .as_ref()
+            .filter(|policy| policy.mode == shell_env::EnvMode::Strict)
+            .map(|policy| &policy.passthrough)
+    }
+
+    /// Secret values to mask in this tool's output: secret variables of the
+    /// environment commands receive, plus values from the project's dotenv
+    /// files and `~/.npmrc` (INV-CX-4).
+    fn mask_set(&self) -> crate::secret_mask::MaskSet {
+        let source = crate::login_env::source_env();
+        let env = match &self.env_policy {
+            Some(policy) => policy.build(&source),
+            None => source,
+        };
+        let mut set = crate::secret_mask::MaskSet::from_env(&env);
+        let root = self
+            .project_root
+            .clone()
+            .or_else(|| self.default_cwd.as_ref().map(PathBuf::from));
+        let home = dirs::home_dir();
+        set.extend(&crate::secret_mask::config_file_values(
+            root.as_deref(),
+            home.as_deref(),
+        ));
+        set
     }
 
     /// Stream output past the inline cap to `target` (default: the temp
@@ -662,6 +728,26 @@ impl<S: ShellSpawner + Default> BashTool<S> {
         }
     }
 
+    /// Whether commands run inside an OS sandbox.
+    fn jailed(&self) -> bool {
+        self.sandbox
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.backend.is_some())
+    }
+
+    /// `description` plus the sandbox guidance when commands are jailed:
+    /// what the jail allows and how to ask for more (the `network` and
+    /// `sandbox` parameters exist only then).
+    fn with_sandbox_guidance(&self, description: String) -> String {
+        match &self.sandbox {
+            Some(sandbox) if sandbox.backend.is_some() => format!(
+                "{description}\n{}",
+                shell_request::sandbox_guidance(sandbox.network_allowed.load(Ordering::SeqCst))
+            ),
+            _ => description,
+        }
+    }
+
     #[cfg(test)]
     fn check_dangerous(command: &str) -> Option<&'static str> {
         bash_security::check_dangerous(command)
@@ -690,6 +776,14 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
     type Args = BashArgs;
     type Output = String;
 
+    /// The message reaches the model: rig's default shows only "the tool
+    /// failed" for a non-rig error, hiding blocked commands, refused write
+    /// targets and sessions that could not start.
+    fn map_error(&self, error: Self::Error) -> rig::tool::ToolExecutionError {
+        tracing::warn!("🖥️ [bash] Tool error: {}", error.0);
+        rig::tool::ToolExecutionError::other(error.0)
+    }
+
     fn description(&self) -> String {
         let cwd_note = if let Some(ref dir) = self.default_cwd {
             format!(" The session starts in: {}.", dir)
@@ -701,27 +795,42 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
                 .sandbox
                 .as_ref()
                 .is_some_and(|sandbox| sandbox.backend.is_some());
-            return powershell_description(&self.shell.display_name(), *edition, jailed, &cwd_note);
+            let base =
+                powershell_description(&self.shell.display_name(), *edition, jailed, &cwd_note);
+            return self.with_sandbox_guidance(base);
         }
-        format!(
-            "Execute a bash command in a persistent session. \
+        let shell = match &self.shell {
+            ShellProfile::Zsh => "zsh",
+            _ => "bash",
+        };
+        let zsh_note = if matches!(self.shell, ShellProfile::Zsh) {
+            " Commands run in zsh (started with -f, so no startup files), not bash: \
+             write zsh syntax, and prefer plain POSIX constructs; zsh glob qualifiers, \
+             =command expansion, parameter flags and setopt always need approval."
+        } else {
+            ""
+        };
+        self.with_sandbox_guidance(format!(
+            "Execute a {shell} command in a persistent session. \
                  Environment variables and working directory persist between calls. \
                  Use `cd` to change directories. \
                  Returns combined stdout and stderr. \
-                 Always prefer non-interactive commands (avoid commands that require user input).{cwd_note}"
-        )
+                 Always prefer non-interactive commands (avoid commands that require user input).{zsh_note}{cwd_note}"
+        ))
     }
 
     fn parameters(&self) -> serde_json::Value {
-        json!({
+        let mut schema = json!({
             "type": "object",
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": if self.shell.dialect().is_powershell() {
-                        "The PowerShell command to execute"
-                    } else {
-                        "The bash command to execute"
+                    "description": match self.shell.dialect() {
+                        crate::shell_dialect::ShellDialect::PowerShell(_) => {
+                            "The PowerShell command to execute"
+                        }
+                        crate::shell_dialect::ShellDialect::Zsh => "The zsh command to execute",
+                        crate::shell_dialect::ShellDialect::Bash => "The bash command to execute",
                     }
                 },
                 "timeout": {
@@ -742,7 +851,41 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
                 }
             },
             "required": ["command"]
-        })
+        });
+        if self.jailed() {
+            let properties = schema["properties"].as_object_mut().expect("object schema");
+            properties.insert(
+                shell_request::NETWORK_ARG.to_string(),
+                json!({
+                    "type": "boolean",
+                    "description": "Set to true when this command needs network access (package installs, git over HTTPS, cloud or vendor CLIs, API calls). The user or the reviewer approves it."
+                }),
+            );
+            properties.insert(
+                shell_request::SANDBOX_ARG.to_string(),
+                json!({
+                    "type": "string",
+                    "enum": [shell_request::SANDBOX_OUTSIDE],
+                    "description": "Set to \"outside\" only when this command cannot work inside the sandbox (GUI apps, system settings, programs that cannot start in it). The user or the reviewer approves it for this one run."
+                }),
+            );
+            properties.insert(
+                shell_request::JUSTIFICATION_ARG.to_string(),
+                json!({
+                    "type": "string",
+                    "description": "With network or sandbox: one sentence the user reads, saying why this command needs it, e.g. \"Fetch the PR list from GitHub\"."
+                }),
+            );
+            properties.insert(
+                shell_request::SUGGESTED_RULE_ARG.to_string(),
+                json!({
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional command prefix the user may save as a rule, e.g. [\"gh\", \"pr\"]. Never a shell, interpreter, or package runner on its own."
+                }),
+            );
+        }
+        schema
     }
 
     async fn call(
@@ -826,7 +969,7 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
             if let Some(mut session) = once.take() {
                 session.kill().await;
             }
-            let notes = vec![NOTE_RUN_ANYWAY_UNSANDBOXED.to_string()];
+            let notes = vec![NOTE_RAN_ONCE_OUTSIDE.to_string()];
             return Ok(self.render(rerun?, timeout_secs, &warn_prefix, &notes));
         }
         let delta = delta.filter(|_| {
@@ -837,29 +980,26 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
 
         // --- ensure session (respawned when the launch config changed) ---
         let launch = self.launch_spec(self.sandbox.as_ref(), delta.as_ref())?;
-        self.ensure_session(guard, &launch.spec).await?;
-        let mut notes: Vec<String> = launch.note.into_iter().collect();
+        let mut notes: Vec<String> = launch.note.clone().into_iter().collect();
         if let Some(delta) = &delta {
             notes.push(note_delta(delta));
         }
 
-        let result = self.run_in(guard, &effective_command, timeout).await;
-        self.publish_drift(guard.as_ref());
-        // A delta covers this one execution: respawn the session with its
-        // normal profile right away, so nothing started under the delta
-        // (background jobs included) keeps the wider access.
-        if delta.is_some() {
-            let restored = match self.launch() {
-                Ok(normal) => self.ensure_session(guard, &normal.spec).await.is_ok(),
-                Err(_) => false,
-            };
-            if !restored {
-                if let Some(mut session) = guard.take() {
-                    session.kill().await;
-                }
-                tracing::warn!("🛡️ [bash] Could not restore the sandbox profile; session dropped");
+        // A delta covers this one execution: it runs in a one-off jailed
+        // shell carrying the session's directory and exports (CX-19), so
+        // nothing started under the delta keeps the wider access and the
+        // persistent session keeps its state.
+        let result = match &delta {
+            Some(_) => {
+                self.run_one_off(guard, &launch.spec, &effective_command, timeout)
+                    .await
             }
-        }
+            None => {
+                self.ensure_session(guard, &launch.spec).await?;
+                self.run_in(guard, &effective_command, timeout).await
+            }
+        };
+        self.publish_drift(guard.as_ref());
         let mut cmd = match result {
             Ok(cmd) => cmd,
             Err(e) => {
@@ -930,10 +1070,28 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
                         cmd = rerun?;
                         notes.push(NOTE_RETRIED_UNSANDBOXED.to_string());
                     }
+                    Some(EscalationDecision::RetryWithNetwork) => {
+                        let network = ExecutionDelta {
+                            network: true,
+                            ..ExecutionDelta::default()
+                        };
+                        let spec = self.launch_spec(Some(sandbox), Some(&network))?.spec;
+                        cmd = self
+                            .run_one_off(guard, &spec, &effective_command, timeout)
+                            .await?;
+                        self.publish_drift(guard.as_ref());
+                        notes.push(NOTE_NETWORK_RULE_SAVED.to_string());
+                    }
                     Some(EscalationDecision::AllowNetworkSession) => {
                         sandbox.network_allowed.store(true, Ordering::SeqCst);
                         let relaunch = self.launch()?;
+                        // Carry the directory and exports into the
+                        // relaunched session (CX-19).
+                        let state = self.capture_state(guard).await;
                         self.ensure_session(guard, &relaunch.spec).await?;
+                        if let Some(state) = &state {
+                            self.restore_state(guard, state).await;
+                        }
                         let rerun = self.run_in(guard, &effective_command, timeout).await;
                         self.publish_drift(guard.as_ref());
                         match rerun {
@@ -943,7 +1101,11 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
                                 return Err(e);
                             }
                         }
-                        notes.push(NOTE_NETWORK_ALLOWED.to_string());
+                        notes.push(if state.is_some() {
+                            NOTE_NETWORK_ALLOWED_KEPT.to_string()
+                        } else {
+                            NOTE_NETWORK_ALLOWED.to_string()
+                        });
                     }
                     Some(EscalationDecision::Deny) => notes.push(note_denied(kind, true)),
                     Some(EscalationDecision::Reported) => notes.push(note_reported(kind)),
@@ -955,7 +1117,7 @@ impl<S: ShellSpawner + Default> Tool for BashTool<S> {
         // --- withheld-variable hint (env minimization) ---
         if !cmd.timed_out
             && cmd.exit_code != 0
-            && let Some(passthrough) = &self.env_passthrough
+            && let Some(passthrough) = self.strict_passthrough()
             && let Some(hint) =
                 shell_env::missing_variable_hint(&cmd.captured.scan_text, passthrough, |name| {
                     std::env::var(name).ok()
@@ -976,6 +1138,44 @@ struct Launch {
     note: Option<String>,
 }
 
+/// Marker line before a state report ([`BashTool::capture_state`]).
+const STATE_MARKER: &str = "__CHATSHELL_SESSION_STATE__";
+/// How long a state report or restore may take.
+const STATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A bash session's working directory and exported variables, as the
+/// shell reported them (`export -p` output is shell code bash writes
+/// itself, safe to read back into bash).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionState {
+    cwd: String,
+    exports: String,
+}
+
+impl SessionState {
+    fn parse(output: &str) -> Option<Self> {
+        let rest = output.split_once(&format!("{STATE_MARKER}\n"))?.1;
+        let (cwd, exports) = rest.split_once('\n').unwrap_or((rest, ""));
+        if cwd.is_empty() {
+            return None;
+        }
+        Some(SessionState {
+            cwd: cwd.to_string(),
+            exports: exports.to_string(),
+        })
+    }
+
+    /// Shell code that applies this state: the exports (read-only names
+    /// fail quietly), then `cd` into the directory.
+    fn restore_script(&self) -> String {
+        format!(
+            "{{ {}\n}} >/dev/null 2>&1; cd -- '{}' 2>/dev/null; true",
+            self.exports.trim_end(),
+            self.cwd.replace('\'', "'\\''")
+        )
+    }
+}
+
 impl<S: ShellSpawner + Default> BashTool<S> {
     /// Launch spec for the session under the current settings.
     fn launch(&self) -> Result<Launch, BashError> {
@@ -989,7 +1189,14 @@ impl<S: ShellSpawner + Default> BashTool<S> {
         sandbox: Option<&BashSandbox>,
         delta: Option<&ExecutionDelta>,
     ) -> Result<Launch, BashError> {
-        self.launch_spec_for("bash", Vec::new(), sandbox, delta)
+        // zsh starts with `-f`: no startup files (the captured environment
+        // already holds what they export), so rc output and options never
+        // reach the session.
+        let (program, args) = match self.shell {
+            ShellProfile::Zsh => ("zsh", vec!["-f".to_string()]),
+            _ => ("bash", Vec::new()),
+        };
+        self.launch_spec_for(program, args, sandbox, delta)
     }
 
     /// [`Self::launch_spec`] for any program and arguments (the one-shot
@@ -1004,10 +1211,8 @@ impl<S: ShellSpawner + Default> BashTool<S> {
         let cwd = self.resolve_cwd();
         let mut spec = SpawnSpec::new(program, &cwd);
         spec.args = args;
-        if let Some(passthrough) = &self.env_passthrough {
-            spec.env = Some(shell_env::minimized_env(passthrough, |name| {
-                std::env::var(name).ok()
-            }));
+        if let Some(policy) = &self.env_policy {
+            spec.env = Some(policy.build(&crate::login_env::source_env()));
         }
         let Some(sandbox) = sandbox else {
             return Ok(Launch {
@@ -1041,6 +1246,14 @@ impl<S: ShellSpawner + Default> BashTool<S> {
             for name in names {
                 env.push((name.to_string(), sandbox.scratch_dir.display().to_string()));
             }
+            // zsh ignores `TMPDIR` for here-documents and `=(...)`: it
+            // writes them to files named `$TMPPREFIX<suffix>`, `/tmp/zsh...`
+            // by default, which fails where `/tmp` is read-only.
+            if !cfg!(windows) {
+                env.retain(|(name, _)| name != "TMPPREFIX");
+                let prefix = sandbox.scratch_dir.join("zsh");
+                env.push(("TMPPREFIX".into(), prefix.display().to_string()));
+            }
         }
         let mut policy = SandboxPolicy::for_bash(
             self.default_cwd.as_deref().map(std::path::Path::new),
@@ -1064,6 +1277,70 @@ impl<S: ShellSpawner + Default> BashTool<S> {
 
     /// Run one command in `slot`'s session, honoring the abort signal
     /// (abort kills the session and empties the slot).
+    /// Run `command` once in a throwaway shell launched with `spec` (a
+    /// widened jail), seeded with the persistent session's directory and
+    /// exported variables, then copy the directory and exports back into
+    /// the persistent session (CX-19). Without a readable state the
+    /// throwaway shell starts fresh and nothing is copied (INV-CX-8).
+    async fn run_one_off(
+        &self,
+        guard: &mut Option<BashSession<S::Shell>>,
+        spec: &SpawnSpec,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<CommandOutput, BashError> {
+        let before = self.capture_state(guard).await;
+        let mut once: Option<BashSession<S::Shell>> =
+            Some(BashSession::new(&self.spawner, spec.clone()).await?);
+        if let Some(state) = &before {
+            self.restore_state(&mut once, state).await;
+        }
+        let result = self.run_in(&mut once, command, timeout).await;
+        let after = match &result {
+            Ok(_) => self.capture_state(&mut once).await,
+            Err(_) => None,
+        };
+        if let Some(mut session) = once.take() {
+            session.kill().await;
+        }
+        if let Some(state) = &after {
+            let restored = match self.launch() {
+                Ok(normal) => self.ensure_session(guard, &normal.spec).await.is_ok(),
+                Err(_) => false,
+            };
+            if restored {
+                self.restore_state(guard, state).await;
+            }
+        }
+        result
+    }
+
+    /// The session's working directory and exported variables, read from
+    /// the shell itself; `None` without a live session or when the report
+    /// does not fit in memory.
+    async fn capture_state(
+        &self,
+        slot: &mut Option<BashSession<S::Shell>>,
+    ) -> Option<SessionState> {
+        if !slot.as_mut().is_some_and(BashSession::is_alive) {
+            return None;
+        }
+        let script = format!("printf '%s\\n%s\\n' '{STATE_MARKER}' \"$PWD\"; export -p");
+        let output = self.run_in(slot, &script, STATE_TIMEOUT).await.ok()?;
+        if output.exit_code != 0 || output.captured.spill.is_some() {
+            return None;
+        }
+        SessionState::parse(&output.captured.scan_text)
+    }
+
+    /// Apply `state` to the session: its exports, then its directory.
+    async fn restore_state(&self, slot: &mut Option<BashSession<S::Shell>>, state: &SessionState) {
+        let script = state.restore_script();
+        if let Err(err) = self.run_in(slot, &script, STATE_TIMEOUT).await {
+            tracing::warn!("🖥️ [bash] Could not carry the session state over: {err}");
+        }
+    }
+
     async fn run_in(
         &self,
         slot: &mut Option<BashSession<S::Shell>>,
@@ -1145,7 +1422,7 @@ impl<S: ShellSpawner + Default> BashTool<S> {
             let (run, _) = self
                 .run_powershell(session, command, workdir, None, None, timeout)
                 .await?;
-            let notes = vec![NOTE_RUN_ANYWAY_UNSANDBOXED.to_string()];
+            let notes = vec![NOTE_RAN_ONCE_OUTSIDE.to_string()];
             self.publish_ps_drift(session);
             return Ok(self.render(run_output(run), timeout_secs, &warn_prefix, &notes));
         }
@@ -1205,6 +1482,26 @@ impl<S: ShellSpawner + Default> BashTool<S> {
                     run = rerun;
                     notes.push(NOTE_RETRIED_UNSANDBOXED.to_string());
                 }
+                Some(EscalationDecision::RetryWithNetwork) => {
+                    // Each PowerShell call is its own process: a network
+                    // delta for the rerun is all a one-off run needs.
+                    let network = ExecutionDelta {
+                        network: true,
+                        ..ExecutionDelta::default()
+                    };
+                    let (rerun, _) = self
+                        .run_powershell(
+                            session,
+                            command,
+                            workdir,
+                            Some(sandbox),
+                            Some(&network),
+                            timeout,
+                        )
+                        .await?;
+                    run = rerun;
+                    notes.push(NOTE_NETWORK_RULE_SAVED.to_string());
+                }
                 Some(EscalationDecision::AllowNetworkSession) => {
                     sandbox.network_allowed.store(true, Ordering::SeqCst);
                     let (rerun, _) = self
@@ -1223,7 +1520,7 @@ impl<S: ShellSpawner + Default> BashTool<S> {
         // --- withheld-variable hint (env minimization) ---
         if !run.timed_out
             && run.exit_code != 0
-            && let Some(passthrough) = &self.env_passthrough
+            && let Some(passthrough) = self.strict_passthrough()
             && let Some(hint) =
                 shell_env::missing_variable_hint(&run.captured.scan_text, passthrough, |name| {
                     std::env::var(name).ok()
@@ -1336,7 +1633,12 @@ impl<S: ShellSpawner + Default> BashTool<S> {
             files.push(spill.path.clone());
         }
         let file_notice = spill_notice(&cmd.captured);
-        let text = cmd.captured.inline.as_str();
+        let mask = self.mask_set();
+        if let Some(spill) = &cmd.captured.spill {
+            mask_file(&spill.path, &mask);
+        }
+        let masked = mask.apply(cmd.captured.inline.as_str());
+        let text: &str = &masked;
         let notes_prefix: String = notes.iter().map(|note| format!("{note}\n")).collect();
         let warn_prefix = format!("{warn_prefix}{notes_prefix}");
 
@@ -1348,9 +1650,11 @@ impl<S: ShellSpawner + Default> BashTool<S> {
                     timeout_secs
                 )
             } else {
+                // The shell leads its own process group, which is killed
+                // with it (see `TokioShell::start_kill`).
                 format!(
-                    "[command timed out after {}s — session was reset; \
-                     partial output below (the command may still have been running)]\n",
+                    "[command timed out after {}s — its processes were stopped and \
+                     the session was reset; partial output below]\n",
                     timeout_secs
                 )
             };
@@ -1371,6 +1675,17 @@ impl<S: ShellSpawner + Default> BashTool<S> {
                 cmd.exit_code
             )
         }
+    }
+}
+
+/// Mask secret values in a spill file in place, so a later read of it
+/// meets the same masking as the inline output.
+fn mask_file(path: &std::path::Path, mask: &crate::secret_mask::MaskSet) {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return;
+    };
+    if let std::borrow::Cow::Owned(masked) = mask.apply(&content) {
+        let _ = std::fs::write(path, masked);
     }
 }
 
@@ -1454,6 +1769,64 @@ fn powershell_description(
 mod tests {
     use super::*;
 
+    /// rig shows the model only "the tool failed" for an unmapped error; a
+    /// blocked command must say why.
+    #[test]
+    fn errors_reach_the_model_with_their_message() {
+        use rig::tool::Tool as _;
+        let tool: BashTool = BashTool::with_working_directory("/tmp".to_string());
+        let err = tool.map_error(BashError("Write target blocked: .git/hooks".into()));
+        assert_eq!(
+            err.model_feedback(),
+            Some("Write target blocked: .git/hooks")
+        );
+    }
+
+    #[test]
+    fn declared_request_parameters_and_guidance_exist_only_in_a_jail() {
+        let bare: BashTool = BashTool::with_working_directory("/tmp".to_string());
+        let schema = bare.parameters();
+        assert!(schema["properties"].get("network").is_none());
+        assert!(!bare.description().contains("Sandbox:"));
+
+        let jailed: BashTool = BashTool::with_working_directory("/tmp".to_string()).with_sandbox(
+            crate::tools::bash_sandbox::BashSandbox {
+                backend: Some(sandbox::SandboxBackend::Seatbelt),
+                scratch_dir: std::env::temp_dir(),
+                network_allowed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                escalator: None,
+                deltas: Default::default(),
+                cwd_drifted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        );
+        let schema = jailed.parameters();
+        for name in ["network", "sandbox", "justification", "suggested_rule"] {
+            assert!(schema["properties"].get(name).is_some(), "{name}");
+        }
+        assert_eq!(schema["properties"]["sandbox"]["enum"], json!(["outside"]));
+        assert_eq!(schema["required"], json!(["command"]));
+        let description = jailed.description();
+        assert!(description.contains("network: true"), "{description}");
+        assert!(
+            description.contains("Could not resolve host"),
+            "{description}"
+        );
+    }
+
+    #[test]
+    fn declared_request_arguments_deserialize() {
+        let args: BashArgs = serde_json::from_value(json!({
+            "command": "gh pr list",
+            "network": true,
+            "sandbox": "outside",
+            "justification": "List PRs",
+            "suggested_rule": ["gh", "pr"],
+        }))
+        .unwrap();
+        assert_eq!(args.sandbox.as_deref(), Some("outside"));
+        assert_eq!(args.justification.as_deref(), Some("List PRs"));
+    }
+
     #[cfg(unix)]
     fn failing_launcher(script: &str) -> SpawnSpec {
         SpawnSpec {
@@ -1461,6 +1834,41 @@ mod tests {
             args: vec!["-c".into(), script.into()],
             cwd: std::env::temp_dir(),
             env: None,
+        }
+    }
+
+    /// A timeout ends what the command started, not only the shell: the
+    /// shell leads its own process group, and descendants that left the
+    /// group (`setsid`) are found by parent pid (macOS and Linux).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timeout_kills_the_commands_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool =
+            BashTool::<TokioSpawner>::with_working_directory(dir.path().display().to_string());
+        let command = "sh -c 'echo $$ > child.pid; exec sleep 60' & \
+                       perl -e 'use POSIX; POSIX::setsid(); open my $f, \">\", \"sid.pid\"; \
+                       print $f $$; close $f; exec \"sleep\", \"60\"' & \
+                       sleep 60";
+        let args: BashArgs =
+            serde_json::from_value(serde_json::json!({ "command": command, "timeout": 2 }))
+                .unwrap();
+        let out = tool
+            .call(&mut rig::tool::ToolContext::default(), args)
+            .await
+            .unwrap_or_else(|e| format!("ERR {e}"));
+        assert!(out.contains("timed out"), "{out}");
+        assert!(out.contains("its processes were stopped"), "{out}");
+        std::thread::sleep(Duration::from_millis(500));
+        for file in ["child.pid", "sid.pid"] {
+            let text = std::fs::read_to_string(dir.path().join(file))
+                .unwrap_or_else(|e| panic!("{file}: {e}"));
+            let pid: i32 = text.trim().parse().unwrap();
+            let alive = unsafe { libc::kill(pid, 0) == 0 };
+            if alive {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            assert!(!alive, "{file}: {pid} outlived the timeout");
         }
     }
 
@@ -1596,7 +2004,7 @@ mod tests {
                     program,
                     version: None,
                 }),
-                None => crate::shell_resolver::platform_shell(false)
+                None => crate::shell_resolver::platform_shell()
                     .filter(|shell| shell.dialect().is_powershell()),
             }
         }
@@ -1643,6 +2051,27 @@ mod tests {
             String::from_utf8_lossy(&output.stdout)
                 .lines()
                 .any(|line| line.split(',').nth(1) == Some(listed.as_str()))
+        }
+
+        #[tokio::test]
+        async fn an_incomplete_command_is_explained_and_a_silent_exit_is_not() {
+            let dir = tempfile::tempdir().unwrap();
+            let Some(tool) = tool(dir.path()) else { return };
+            let Some(ShellProfile::PowerShell { edition, .. }) = profile() else {
+                return;
+            };
+            // PowerShell 7 rejects this without a message; 5.1 names it.
+            let out = run(&tool, "if ($true) { Write-Output start").await;
+            match edition {
+                crate::shell_dialect::PsEdition::Core => {
+                    assert!(out.contains("without running the command"), "{out}")
+                }
+                _ => assert!(out.contains("MissingEndCurlyBrace"), "{out}"),
+            }
+            assert!(!out.contains("start\n"), "{out}");
+            // The script ran and chose to exit silently: no note.
+            let out = run(&tool, "exit 1").await;
+            assert!(!out.contains("without running the command"), "{out}");
         }
 
         /// A 60-second child process the command starts and records.
@@ -1865,6 +2294,76 @@ mod tests {
             out.captured.inline
         );
         assert!(!session.is_alive(), "session killed on timeout");
+    }
+
+    // Spawns bash, and zsh where it is installed (macOS and Linux).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unfinished_command_is_a_syntax_error_not_a_hang() {
+        let shells: Vec<(&str, Vec<String>)> = std::iter::once(("bash", Vec::new()))
+            .chain(
+                std::process::Command::new("zsh")
+                    .args(["-fc", "true"])
+                    .status()
+                    .is_ok_and(|s| s.success())
+                    .then(|| ("zsh", vec!["-f".to_string()])),
+            )
+            .collect();
+        for (shell, args) in shells {
+            let mut spec = SpawnSpec::new(shell, "/tmp");
+            spec.args = args;
+            let mut session = BashSession::new(&TokioSpawner, spec).await.unwrap();
+            // A trailing backslash is valid: it continues into nothing.
+            let cases = [
+                ("echo $((1 +", false),
+                ("echo 'open", false),
+                ("if true; then", false),
+                ("echo a \\", true),
+            ];
+            for (command, valid) in cases {
+                let out = session
+                    .execute(command, Duration::from_secs(10), None)
+                    .await
+                    .unwrap_or_else(|e| panic!("{shell}: {command:?}: {e:?}"));
+                assert!(!out.timed_out, "{shell}: {command:?} hung");
+                assert_eq!(
+                    out.exit_code == 0,
+                    valid,
+                    "{shell}: {command:?}: {:?}",
+                    out.captured
+                );
+            }
+            // Quotes in the command survive the framing's own quoting,
+            // and the command's own multi-line constructs still work.
+            let out = session
+                .execute(
+                    "echo \"it's\" 'a'\\''b' ''\nprintf '%s\\n' \"$(cat <<'X'\nin doc\nX\n)\"",
+                    Duration::from_secs(10),
+                    None,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{shell}: {e:?}"));
+            assert_eq!(out.exit_code, 0, "{shell}: {:?}", out.captured);
+            let text = &out.captured.scan_text;
+            assert!(text.contains("it's a'b \nin doc"), "{shell}: {text:?}");
+            // The session survives, keeps its state and exit codes, and
+            // `set -e` does not end it on the framing.
+            let out = session
+                .execute("f() { return 4; }; f", Duration::from_secs(10), None)
+                .await
+                .unwrap_or_else(|e| panic!("{shell}: {e:?}"));
+            assert_eq!(out.exit_code, 4, "{shell}");
+            let out = session
+                .execute("set -e; cd /; X=kept", Duration::from_secs(10), None)
+                .await
+                .unwrap_or_else(|e| panic!("{shell}: {e:?}"));
+            assert_eq!(out.exit_code, 0, "{shell}: {:?}", out.captured);
+            let out = session
+                .execute("echo \"$X $PWD\"", Duration::from_secs(10), None)
+                .await
+                .unwrap_or_else(|e| panic!("{shell}: {e:?}"));
+            assert_eq!(out.captured.inline, "kept /", "{shell}");
+        }
     }
 
     // Spawns bash (macOS and Linux; Windows runs PowerShell).

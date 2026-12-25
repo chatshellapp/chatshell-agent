@@ -29,7 +29,8 @@ pub struct Environment<'a> {
     pub today: &'a str,
     /// The conversation's working directory (desktop).
     pub working_dir: Option<&'a str>,
-    /// The shell commands run in, when it is not bash (Windows PowerShell).
+    /// The shell commands run in (`bash 5.2.37 — /bin/bash — sandboxed`),
+    /// when the bash tool is on.
     pub shell: Option<&'a str>,
 }
 
