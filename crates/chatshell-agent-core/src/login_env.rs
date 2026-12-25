@@ -433,6 +433,30 @@ fn watched_files(options: &CaptureOptions) -> Vec<PathBuf> {
             .iter()
             .map(|f| home.join(f)),
     );
+    files.extend(fish_startup_files(&home));
+    files
+}
+
+/// fish reads `config.fish` and every `conf.d/*.fish` under
+/// `$XDG_CONFIG_HOME/fish` (default `~/.config/fish`). The `conf.d`
+/// directory itself is watched too, so adding or removing a snippet counts
+/// as a change.
+fn fish_startup_files(home: &Path) -> Vec<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".config"))
+        .join("fish");
+    let conf_d = config.join("conf.d");
+    let mut files = vec![config.join("config.fish"), conf_d.clone()];
+    if let Ok(entries) = std::fs::read_dir(&conf_d) {
+        let mut snippets: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "fish"))
+            .collect();
+        snippets.sort();
+        files.extend(snippets);
+    }
     files
 }
 
@@ -586,6 +610,43 @@ mod tests {
         assert!(!watched_changed(&watched, before));
         std::fs::write(&file, "export X=1").unwrap();
         assert!(watched_changed(&watched, before));
+    }
+
+    #[test]
+    fn fish_startup_files_are_watched() {
+        // XDG_CONFIG_HOME comes from the process environment, which tests
+        // must not change; the default location is checked when it is unset.
+        if std::env::var_os("XDG_CONFIG_HOME").is_some() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let fish = home.path().join(".config/fish");
+        std::fs::create_dir_all(fish.join("conf.d")).unwrap();
+        std::fs::write(fish.join("conf.d/b.fish"), "set -gx B 1").unwrap();
+        std::fs::write(fish.join("conf.d/a.fish"), "set -gx A 1").unwrap();
+        std::fs::write(fish.join("conf.d/notes.txt"), "").unwrap();
+        let files = fish_startup_files(home.path());
+        assert_eq!(
+            files,
+            vec![
+                fish.join("config.fish"),
+                fish.join("conf.d"),
+                fish.join("conf.d/a.fish"),
+                fish.join("conf.d/b.fish"),
+            ]
+        );
+        // The capture watches them.
+        assert!(
+            watched_files(&CaptureOptions::default())
+                .iter()
+                .any(|p| p.ends_with("fish/config.fish"))
+        );
+        // Creating config.fish after the capture counts as a change.
+        let at = SystemTime::now();
+        let watched: Vec<_> = files.into_iter().map(|p| (p.clone(), mtime(&p))).collect();
+        assert!(!watched_changed(&watched, at));
+        std::fs::write(fish.join("config.fish"), "set -gx C 1").unwrap();
+        assert!(watched_changed(&watched, at));
     }
 
     #[test]
