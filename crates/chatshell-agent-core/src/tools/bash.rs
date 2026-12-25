@@ -219,23 +219,24 @@ impl<P: ShellProcess> BashSession<P> {
         spill: Option<SpillTarget>,
     ) -> Result<CommandOutput, BashError> {
         let marker = Self::make_marker("DONE");
-        let delimiter = Self::make_marker("CMD");
 
-        // The command reaches the shell as data, not as script text: a quoted
-        // here-document fills a variable and `eval` runs it. Written raw, an
-        // unfinished command (`echo $((1 +`, an open quote, a trailing `\`)
-        // would swallow the marker line below and hang until the timeout;
-        // through `eval` it is a syntax error with an exit code, in bash and
-        // zsh alike. `read` returns 1 at the end of its input, hence
-        // `|| true` for a session that ran `set -e`.
+        // The command reaches the shell as data, not as script text: a
+        // single-quoted literal (each `'` written as `'\''`) fills a
+        // variable and `eval` runs it. Written raw, an unfinished command
+        // (`echo $((1 +`, an open quote, a trailing `\`) would swallow the
+        // marker line below and hang until the timeout; through `eval` it
+        // is a syntax error with an exit code, in bash and zsh alike. Not a
+        // here-document: zsh writes those to a temporary file under `/tmp`,
+        // which a jail may not let it create.
         //
         // The marker echo must be a separate command so $? captures the
         // exit code of the user's command, not something internal. It also
         // reports the shell's directory (newlines replaced, so a hostile
         // directory name cannot break the line protocol): the gate trusts
         // relative write targets only while the shell is where it started.
+        let quoted = command.replace('\'', r"'\''");
         let script = format!(
-            "IFS= read -r -d '' __chatshell_cmd <<'{delimiter}' || true\n{command}\n{delimiter}\n\
+            "__chatshell_cmd='{quoted}'\n\
              eval \"$__chatshell_cmd\"\n\
              echo \"{marker}$?|${{PWD//$'\\n'/?}}\"\n\
              unset __chatshell_cmd\n"
@@ -2266,8 +2267,21 @@ mod tests {
                     out.captured
                 );
             }
+            // Quotes in the command survive the framing's own quoting,
+            // and the command's own multi-line constructs still work.
+            let out = session
+                .execute(
+                    "echo \"it's\" 'a'\\''b' ''\nprintf '%s\\n' \"$(cat <<'X'\nin doc\nX\n)\"",
+                    Duration::from_secs(10),
+                    None,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{shell}: {e:?}"));
+            assert_eq!(out.exit_code, 0, "{shell}: {:?}", out.captured);
+            let text = &out.captured.scan_text;
+            assert!(text.contains("it's a'b \nin doc"), "{shell}: {text:?}");
             // The session survives, keeps its state and exit codes, and
-            // `set -e` does not end it on the framing's own `read`.
+            // `set -e` does not end it on the framing.
             let out = session
                 .execute("f() { return 4; }; f", Duration::from_secs(10), None)
                 .await
