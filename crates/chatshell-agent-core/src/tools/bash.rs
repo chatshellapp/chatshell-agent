@@ -1246,6 +1246,14 @@ impl<S: ShellSpawner + Default> BashTool<S> {
             for name in names {
                 env.push((name.to_string(), sandbox.scratch_dir.display().to_string()));
             }
+            // zsh ignores `TMPDIR` for here-documents and `=(...)`: it
+            // writes them to files named `$TMPPREFIX<suffix>`, `/tmp/zsh...`
+            // by default, which fails where `/tmp` is read-only.
+            if !cfg!(windows) {
+                env.retain(|(name, _)| name != "TMPPREFIX");
+                let prefix = sandbox.scratch_dir.join("zsh");
+                env.push(("TMPPREFIX".into(), prefix.display().to_string()));
+            }
         }
         let mut policy = SandboxPolicy::for_bash(
             self.default_cwd.as_deref().map(std::path::Path::new),
