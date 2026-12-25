@@ -634,12 +634,14 @@ pub fn split_compound_command(command: &str) -> Vec<&str> {
             start = i;
             continue;
         }
-        if command[i..].starts_with("<<<") {
+        // Byte comparisons: `i` steps through the bytes of multi-byte
+        // characters too, where slicing `command` would panic.
+        if bytes[i..].starts_with(b"<<<") {
             // A here-string: its word is on this line.
             i += 3;
             continue;
         }
-        if command[i..].starts_with("<<")
+        if bytes[i..].starts_with(b"<<")
             && let Some((heredoc, end)) = heredoc_header(command, i + 2)
         {
             pending.push(heredoc);
@@ -2809,6 +2811,23 @@ mod tests {
             split_compound_command("echo a \\\n  b\necho 'x\ny' && ls"),
             vec!["echo a \\\n  b", "echo 'x\ny'", "ls"]
         );
+    }
+
+    /// Multi-byte characters outside quotes (typographic quotes that macOS
+    /// substitutes in typed text, kana, hangul) used to panic the turn.
+    #[test]
+    fn non_ascii_outside_quotes_does_not_panic() {
+        let command = "echo \u{201c}a=${X:-none}\u{201d}; echo \u{30ca}\u{30a4}\u{30b9} \
+                       \u{d55c}\u{ad6d} caf\u{e9} && cat <<< \u{201c}x\u{201d}";
+        assert_eq!(split_compound_command(command).len(), 3);
+        let _ = classify_command(command);
+        let _ = check_dangerous(command);
+        for end in 0..command.len() {
+            if command.is_char_boundary(end) {
+                let _ = split_compound_command(&command[..end]);
+                let _ = classify_command(&command[..end]);
+            }
+        }
     }
 
     #[test]
