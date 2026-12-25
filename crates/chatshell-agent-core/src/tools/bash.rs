@@ -1650,9 +1650,11 @@ impl<S: ShellSpawner + Default> BashTool<S> {
                     timeout_secs
                 )
             } else {
+                // The shell leads its own process group, which is killed
+                // with it (see `TokioShell::start_kill`).
                 format!(
-                    "[command timed out after {}s — session was reset; \
-                     partial output below (the command may still have been running)]\n",
+                    "[command timed out after {}s — its processes were stopped and \
+                     the session was reset; partial output below]\n",
                     timeout_secs
                 )
             };
@@ -1860,6 +1862,7 @@ mod tests {
             .await
             .unwrap_or_else(|e| format!("ERR {e}"));
         assert!(out.contains("timed out"), "{out}");
+        assert!(out.contains("its processes were stopped"), "{out}");
         std::thread::sleep(Duration::from_millis(500));
         for file in ["child.pid", "sid.pid"] {
             let Ok(text) = std::fs::read_to_string(dir.path().join(file)) else {
