@@ -592,6 +592,11 @@ pub(crate) async fn run(
             ))
         }
         Outcome::Exited(process_code) => {
+            // `child` still holds the root's handle here.
+            let mut tree = tree;
+            if let Some(tree) = tree.as_mut() {
+                tree.adopt_strays();
+            }
             drain(&mut rx, eof, &mut lines, &mut capture).await;
             lines.finish(&mut capture);
             let status = std::fs::read_to_string(status_path)
@@ -658,6 +663,11 @@ pub(crate) struct ProcessTree {
     /// reused pid is never taken for it.
     #[cfg(windows)]
     root: (u32, u64),
+    /// Descendants recorded when the root exited (pid, creation time):
+    /// the ones a Store PowerShell started outside every job would
+    /// otherwise be lost once the job is empty.
+    #[cfg(windows)]
+    strays: Vec<(u32, u64)>,
     #[cfg(unix)]
     pgid: i32,
 }
@@ -724,7 +734,11 @@ impl ProcessTree {
                 return None;
             }
             let root = (child.id()?, win_process::creation_time(process as _)?);
-            Some(ProcessTree { job, root })
+            Some(ProcessTree {
+                job,
+                root,
+                strays: Vec::new(),
+            })
         }
     }
 
@@ -740,6 +754,16 @@ impl ProcessTree {
         None
     }
 
+    /// Remember the root's descendants after it exited. Call while the
+    /// root's process handle is still open: Windows does not reuse a pid
+    /// that a handle still refers to, so parent pids still point at it.
+    pub(crate) fn adopt_strays(&mut self) {
+        #[cfg(windows)]
+        {
+            self.strays = win_process::descendants_with_times(self.root);
+        }
+    }
+
     /// Kill every process in the tree.
     ///
     /// On Windows the job holds the tree, except where a process starts its
@@ -750,7 +774,8 @@ impl ProcessTree {
     pub(crate) fn terminate(&self) {
         #[cfg(windows)]
         {
-            let strays = win_process::descendants_of_live_root(self.root);
+            let mut strays = win_process::descendants_of_live_root(self.root);
+            strays.extend(win_process::still_running(&self.strays));
             // SAFETY: the job handle is owned by this tree.
             unsafe {
                 windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job.0, 1);
@@ -781,7 +806,9 @@ impl ProcessTree {
                     std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
                     std::ptr::null_mut(),
                 );
-                ok != 0 && info.ActiveProcesses == 0
+                ok != 0
+                    && info.ActiveProcesses == 0
+                    && win_process::still_running(&self.strays).is_empty()
             }
         }
         #[cfg(unix)]
@@ -917,6 +944,40 @@ mod win_process {
         } else {
             Vec::new()
         }
+    }
+
+    /// Descendants of `root` with their creation times, whether or not
+    /// `root` still runs (see [`super::ProcessTree::adopt_strays`]).
+    pub(super) fn descendants_with_times(root: (u32, u64)) -> Vec<(u32, u64)> {
+        let procs = snapshot();
+        descendants(root, &procs)
+            .into_iter()
+            .filter_map(|pid| {
+                procs
+                    .iter()
+                    .find(|entry| entry.pid == pid)
+                    .map(|entry| (pid, entry.created))
+            })
+            .collect()
+    }
+
+    /// The recorded processes that still run (same pid and creation time),
+    /// with every descendant they started since.
+    pub(super) fn still_running(recorded: &[(u32, u64)]) -> Vec<u32> {
+        if recorded.is_empty() {
+            return Vec::new();
+        }
+        let procs = snapshot();
+        let mut pids = Vec::new();
+        for &(pid, created) in recorded {
+            if procs.iter().any(|e| e.pid == pid && e.created == created) {
+                pids.push(pid);
+                pids.extend(descendants((pid, created), &procs));
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        pids
     }
 
     pub(super) fn kill_all(pids: &[u32]) {
