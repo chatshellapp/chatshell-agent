@@ -612,6 +612,8 @@ mod tests {
         assert!(watched_changed(&watched, before));
     }
 
+    // fish runs on macOS and Linux; Windows watches PowerShell profiles.
+    #[cfg(unix)]
     #[test]
     fn fish_startup_files_are_watched() {
         // XDG_CONFIG_HOME comes from the process environment, which tests

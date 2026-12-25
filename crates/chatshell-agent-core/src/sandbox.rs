@@ -1547,6 +1547,8 @@ mod tests {
         assert!(on.paths.iter().any(|p| p.ends_with("Library/Safari")));
     }
 
+    // Seatbelt socket list over POSIX paths.
+    #[cfg(unix)]
     #[test]
     fn ipc_sockets_named_only_by_the_login_shell_are_denied_too() {
         let vars = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
