@@ -2053,6 +2053,27 @@ mod tests {
                 .any(|line| line.split(',').nth(1) == Some(listed.as_str()))
         }
 
+        #[tokio::test]
+        async fn an_incomplete_command_is_explained_and_a_silent_exit_is_not() {
+            let dir = tempfile::tempdir().unwrap();
+            let Some(tool) = tool(dir.path()) else { return };
+            let Some(ShellProfile::PowerShell { edition, .. }) = profile() else {
+                return;
+            };
+            // PowerShell 7 rejects this without a message; 5.1 names it.
+            let out = run(&tool, "if ($true) { Write-Output start").await;
+            match edition {
+                crate::shell_dialect::PsEdition::Core => {
+                    assert!(out.contains("without running the command"), "{out}")
+                }
+                _ => assert!(out.contains("MissingEndCurlyBrace"), "{out}"),
+            }
+            assert!(!out.contains("start\n"), "{out}");
+            // The script ran and chose to exit silently: no note.
+            let out = run(&tool, "exit 1").await;
+            assert!(!out.contains("without running the command"), "{out}");
+        }
+
         /// A 60-second child process the command starts and records.
         #[cfg(windows)]
         const WINDOWS_CHILD: &str = "$p = Start-Process -FilePath ping.exe -ArgumentList '-n','60','127.0.0.1' -WindowStyle Hidden -PassThru; Set-Content -Path child.pid -Value $p.Id -Encoding ascii";

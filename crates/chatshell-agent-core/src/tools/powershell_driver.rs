@@ -10,8 +10,12 @@
 //!   still reaches the trailer and its error record reaches the output.
 //! - The trailer writes the exit code and the final filesystem location to
 //!   a per-call status file. A user `exit N` ends the process before the
-//!   trailer: a missing status file is a normal outcome (the process exit
-//!   code counts and the carried directory is unchanged).
+//!   trailer: a status file without a status is a normal outcome (the
+//!   process exit code counts and the carried directory is unchanged).
+//! - The prelude creates that file empty first, so a missing file means
+//!   PowerShell ran none of the script. PowerShell 7 rejects an incomplete
+//!   script (an unclosed brace or quote) that way, exit 1 and no message;
+//!   the run then gets [`NOT_RUN_NOTE`].
 //!
 //! The host carries the directory between calls; variables do not persist.
 //! stdin is null; stdout and stderr share one pipe. The call completes on
@@ -245,6 +249,12 @@ pub(crate) fn build_script(user: &str, plan: &ScriptPlan) -> Result<String, Stri
         script.push_str(line);
         script.push('\n');
     }
+    // Created first: a missing file after the run means none of the
+    // script ran (see `NOT_RUN_NOTE`).
+    script.push_str(&format!(
+        "try {{ [System.IO.File]::WriteAllText({}, '') }} catch {{}}\n",
+        ps_quote(&plan.status.display().to_string())
+    ));
     script.push_str(PRELUDE);
     if plan.carried != plan.launch {
         let note = format!(
@@ -282,6 +292,19 @@ exit $__chatshell_code
         ps_quote(&plan.status.display().to_string())
     ));
     Ok(script)
+}
+
+/// Added to a run in which PowerShell ran none of the script and printed
+/// nothing.
+pub(crate) const NOT_RUN_NOTE: &str = "[PowerShell exited with code 1 without running the command \
+and printed no error. PowerShell 7 does this when the command is incomplete: check for an unclosed \
+brace, parenthesis, quote or here-string.]\n";
+
+/// Whether a finished run gets [`NOT_RUN_NOTE`]: the status file the
+/// prelude creates is missing, the process exited 1, and it printed
+/// nothing.
+fn ran_nothing_silently(status_file_exists: bool, process_code: Option<i32>, silent: bool) -> bool {
+    !status_file_exists && process_code == Some(1) && silent
 }
 
 /// Launch arguments for `script`: `-EncodedCommand` (UTF-16LE, base64),
@@ -599,9 +622,11 @@ pub(crate) async fn run(
             }
             drain(&mut rx, eof, &mut lines, &mut capture).await;
             lines.finish(&mut capture);
-            let status = std::fs::read_to_string(status_path)
-                .ok()
-                .and_then(|text| parse_status(&text));
+            let status_text = std::fs::read_to_string(status_path).ok();
+            if ran_nothing_silently(status_text.is_some(), process_code, capture.is_empty()) {
+                capture.push(NOT_RUN_NOTE);
+            }
+            let status = status_text.and_then(|text| parse_status(&text));
             let _ = std::fs::remove_file(status_path);
             let exit_code = status
                 .as_ref()
@@ -1045,6 +1070,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_silent_exit_1_without_a_status_file_gets_the_not_run_note() {
+        assert!(ran_nothing_silently(false, Some(1), true));
+        // The prelude ran, so the script was parsed: a user `exit 1`.
+        assert!(!ran_nothing_silently(true, Some(1), true));
+        // PowerShell said why (5.1's parse error, a startup failure).
+        assert!(!ran_nothing_silently(false, Some(1), false));
+        assert!(!ran_nothing_silently(false, Some(0), true));
+        assert!(!ran_nothing_silently(false, None, true));
+    }
+
+    #[test]
+    fn the_status_file_is_created_before_anything_else_runs() {
+        let script =
+            build_script("Write-Output x", &plan(Path::new("/s"), Path::new("/w"))).unwrap();
+        let create = script.find("WriteAllText(").unwrap();
+        assert!(create < script.find("$ProgressPreference").unwrap());
+        assert!(script[create..].starts_with("WriteAllText('"), "{script}");
+    }
+
+    #[test]
     fn quoting_doubles_every_single_quote_form() {
         assert_eq!(ps_quote("a'b"), "'a''b'");
         assert_eq!(ps_quote("a\u{2019}b"), "'a\u{2019}\u{2019}b'");
@@ -1058,9 +1103,9 @@ mod tests {
             &plan(Path::new("/s"), Path::new("/w")),
         )
         .unwrap();
-        assert!(
-            script.starts_with("using namespace System.IO\nusing module Foo\n$ProgressPreference")
-        );
+        assert!(script.starts_with(
+            "using namespace System.IO\nusing module Foo\ntry { [System.IO.File]::WriteAllText("
+        ));
         assert!(script.contains("try {\n# setup\n[Path]::GetTempPath()\n$__chatshell_ok = $?"));
     }
 
