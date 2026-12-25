@@ -149,15 +149,34 @@ fn long_form(path: &Path) -> PathBuf {
     }
 }
 
-/// PowerShell 7, when installed (`PATH`, then the standard location).
+/// PowerShell 7, when installed (`PATH`, then the standard location),
+/// skipping a Microsoft Store build.
+///
+/// Windows refuses to start a packaged app in a PSEC from a process inside a
+/// job that allows no silent breakaway, and `cargo test` runs every test in
+/// such a job. The app gives the helper a job that allows it, so a Store
+/// PowerShell is checked there, not here.
 fn pwsh() -> Option<PathBuf> {
-    std::env::var_os("PATH")
-        .and_then(|paths| {
-            std::env::split_paths(&paths)
-                .map(|dir| dir.join("pwsh.exe"))
-                .find(|path| path.is_file())
+    let packaged = |path: &Path| {
+        path.components().any(|part| {
+            part.as_os_str()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("WindowsApps"))
         })
-        .or_else(|| Some(PathBuf::from(PWSH_INSTALL)).filter(|path| path.is_file()))
+    };
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+        .map(|dir| dir.join("pwsh.exe"))
+        .chain([PathBuf::from(PWSH_INSTALL)])
+        .filter(|path| path.is_file())
+        .find(|path| {
+            let skip = packaged(path);
+            if skip {
+                eprintln!("skipping {} (Store build; see `pwsh`)", path.display());
+            }
+            !skip
+        })
 }
 
 /// The bash tool's launch of `script` on Windows (ADR 11): `program` with
