@@ -284,9 +284,11 @@ impl Session {
         Fut: std::future::Future<Output = Result<TurnResult, AgentError>> + Send,
     {
         let finished = Arc::new(AtomicBool::new(false));
+        let system_stop = Arc::new(AtomicBool::new(false));
         let handle = TurnHandle {
             cancellation: cancellation.clone(),
             finished: finished.clone(),
+            system_stop: system_stop.clone(),
         };
         let session_gate = self.gate.clone();
         let row_ids = recorder.as_ref().map(TurnRecorder::row_ids);
@@ -358,7 +360,10 @@ impl Session {
             if let (Some(tx), Some(task)) = (record_tx, recording) {
                 let _ = tx.send(None);
                 match task.await {
-                    Ok(recorder) => {
+                    Ok(mut recorder) => {
+                        if system_stop.load(Ordering::SeqCst) {
+                            recorder.mark_system_stop();
+                        }
                         let end = match &result {
                             Ok(result) => TurnEnd::Settled(result),
                             Err(AgentError::Cancelled) => TurnEnd::Stopped,
@@ -433,11 +438,20 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 pub struct TurnHandle {
     cancellation: CancellationToken,
     finished: Arc<AtomicBool>,
+    system_stop: Arc<AtomicBool>,
 }
 
 impl TurnHandle {
     /// Stop the turn; it finishes with `cancelled` set and the output so far.
     pub fn cancel(&self) {
+        self.cancellation.cancel();
+    }
+
+    /// Stop the turn for the host's own reasons (background time ran out,
+    /// the app is going away), not the user's: like [`TurnHandle::cancel`],
+    /// but a recorded reply is saved as interrupted, so it can be continued.
+    pub fn interrupt(&self) {
+        self.system_stop.store(true, Ordering::SeqCst);
         self.cancellation.cancel();
     }
 

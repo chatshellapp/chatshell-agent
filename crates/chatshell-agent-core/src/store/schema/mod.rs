@@ -135,6 +135,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<()> {
     ensure_working_directory_column(pool).await?;
     ensure_permission_mode_column(pool).await?;
     ensure_reasoning_level_column(pool).await?;
+    ensure_message_outcome_column(pool).await?;
     ensure_api_style_column(pool).await?;
     ensure_auth_token_column(pool).await?;
     ensure_tool_call_id_column(pool).await?;
@@ -765,6 +766,23 @@ async fn ensure_reasoning_level_column(pool: &SqlitePool) -> Result<()> {
             .execute(pool)
             .await?;
         tracing::info!("Added reasoning_level column to conversation_settings table");
+    }
+    Ok(())
+}
+
+/// Ensure `messages.outcome` exists: how a reply's turn ended when it did
+/// not complete (`interrupted`, `output_limited`, `stopped`; NULL when it
+/// completed), so a cut-off reply can be continued after a restart and on
+/// other devices. Idempotent.
+async fn ensure_message_outcome_column(pool: &SqlitePool) -> Result<()> {
+    let columns: Vec<(String,)> = sqlx::query_as("SELECT name FROM pragma_table_info('messages')")
+        .fetch_all(pool)
+        .await?;
+    if !columns.iter().any(|(name,)| name == "outcome") {
+        sqlx::query("ALTER TABLE messages ADD COLUMN outcome TEXT")
+            .execute(pool)
+            .await?;
+        tracing::info!("Added outcome column to messages table");
     }
     Ok(())
 }

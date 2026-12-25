@@ -68,7 +68,11 @@ pub const SYNC_SCHEMA_SQL: &str = include_str!("sync_schema.sql");
 /// v8 added `conversation_settings.reasoning_level` (the conversation's
 /// reasoning level, see [`crate::reasoning_level`]). Older peers drop the
 /// column through intersection.
-pub const CANONICAL_SCHEMA_VERSION: i64 = 8;
+///
+/// v9 added `messages.outcome` (how a reply's turn ended when it did not
+/// complete, so a cut-off reply can be continued on any device). Older
+/// peers drop the column through intersection.
+pub const CANONICAL_SCHEMA_VERSION: i64 = 9;
 
 /// `meta` key holding [`CANONICAL_SCHEMA_VERSION`].
 pub const META_SCHEMA_VERSION: &str = "schema_version";
@@ -202,7 +206,7 @@ mod tests {
             seed_row(
                 &src,
                 "messages",
-                "('id','id',NULL,'user',NULL,'c',NULL,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL)",
+                "('id','id',NULL,'user',NULL,'c',NULL,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,NULL)",
             );
             seed_row(
                 &src,
@@ -256,7 +260,7 @@ mod tests {
             seed_row(
                 &src,
                 "messages",
-                "('id','id',NULL,'user',NULL,'secret content',NULL,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL)",
+                "('id','id',NULL,'user',NULL,'secret content',NULL,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,NULL)",
             );
             seed_row(
                 &src,

@@ -225,64 +225,7 @@ pub async fn build_request_history(
                 });
             }
             "model" | "assistant" => {
-                let calls = db
-                    .get_tool_calls_by_message(&msg.id)
-                    .await
-                    .unwrap_or_default();
-                let thinking = db
-                    .get_thinking_steps_by_message(&msg.id)
-                    .await
-                    .unwrap_or_default();
-                let reasoning = Some(
-                    thinking
-                        .iter()
-                        .map(|s| s.content.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                )
-                .filter(|joined| !joined.trim().is_empty());
-
-                let tool_calls: Vec<ToolCallRow> = calls
-                    .iter()
-                    .map(|tc| {
-                        tool_names.insert(tc.id.clone(), tc.tool_name.clone());
-                        if let Some(output) = &tc.tool_output {
-                            out.tool_outputs.insert(tc.id.clone(), output.clone());
-                        }
-                        ToolCallRow {
-                            id: tc.id.clone(),
-                            call_id: tc.call_id.clone(),
-                            name: tc.tool_name.clone(),
-                            arguments_json: tc.tool_input.clone().unwrap_or_default(),
-                            output: tc.tool_output.clone(),
-                        }
-                    })
-                    .collect();
-
-                // Text written before the first tool call, from the ordered
-                // content blocks.
-                let pre_tool_content = if tool_calls.is_empty() {
-                    String::new()
-                } else {
-                    let first_call = calls.iter().map(|tc| tc.display_order).min().unwrap_or(0);
-                    db.get_content_blocks_by_message(&msg.id)
-                        .await
-                        .unwrap_or_default()
-                        .iter()
-                        .filter(|block| block.display_order < first_call)
-                        .map(|block| block.content.as_str())
-                        .collect::<Vec<_>>()
-                        .join("")
-                };
-
-                rows.push(HistoryRow {
-                    role: HistoryRole::Assistant,
-                    content: msg.content.clone(),
-                    pre_tool_content,
-                    reasoning_content: reasoning,
-                    tool_calls,
-                    images: Vec::new(),
-                });
+                rows.push(assistant_row(db, msg, &mut tool_names, &mut out.tool_outputs).await);
             }
             _ => {}
         }
@@ -308,6 +251,155 @@ pub async fn build_request_history(
     }
     prune_tool_outputs(&mut out.messages, &records);
     out
+}
+
+/// What a continuation of a cut-off reply sends after the user message it
+/// answers: the reply as it was saved (its tool calls, their results or the
+/// interrupted placeholder, and its text), then, unless the reply ends on
+/// finished tool results, a note telling the model to carry on.
+#[derive(Debug, Clone, Default)]
+pub struct Continuation {
+    pub messages: Vec<ChatMessage>,
+    /// Stored output of each replayed tool call, by the call's row id.
+    pub tool_outputs: HashMap<String, String>,
+}
+
+/// The continuation of `reply_id` (see [`Continuation`]). The host builds
+/// the history before the user message ([`build_request_history`]), adds the
+/// user message as for any turn, then these messages, and records the turn
+/// with [`crate::conversation::recorder::TurnRecorder::continuing`].
+///
+/// The note is a user-role message sent with this request only: it is never
+/// saved, shown or synced.
+pub async fn continuation(db: &Database, reply_id: &str) -> anyhow::Result<Continuation> {
+    let reply = db
+        .get_message(reply_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Message {reply_id} is not a live message"))?;
+    if reply.sender_type == "user" {
+        anyhow::bail!("Message {reply_id} is a user message, not a reply");
+    }
+    let mut out = Continuation::default();
+    let mut tool_names = HashMap::new();
+    let row = assistant_row(db, &reply, &mut tool_names, &mut out.tool_outputs).await;
+    let ends_on_tool_results = !row.tool_calls.is_empty()
+        && row.tool_calls.iter().all(|call| call.output.is_some())
+        && row.content.trim().is_empty();
+    out.messages = pair_history(std::slice::from_ref(&row));
+    if !ends_on_tool_results {
+        let outcome = reply
+            .outcome
+            .as_deref()
+            .and_then(crate::conversation::recorder::ReplyOutcome::parse);
+        out.messages.push(ChatMessage {
+            role: MessageRole::User,
+            content: continuation_note(outcome),
+            reasoning_content: None,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_result_call_id: None,
+        });
+    }
+    Ok(out)
+}
+
+/// The note a continuation ends with: why the turn stopped, to continue
+/// where it stopped without repeating, and to check an interrupted tool
+/// call's effect before running it again.
+pub fn continuation_note(outcome: Option<crate::conversation::recorder::ReplyOutcome>) -> String {
+    use crate::conversation::recorder::ReplyOutcome;
+    let cause = match outcome {
+        Some(ReplyOutcome::OutputLimited) => {
+            "Your previous turn reached the output token limit before it finished."
+        }
+        Some(ReplyOutcome::Stopped) => {
+            "The user stopped your previous turn before it finished and now wants it to continue."
+        }
+        Some(ReplyOutcome::Interrupted) | None => {
+            "Your previous turn was cut off (the connection was lost or the app was interrupted) before it finished."
+        }
+    };
+    let mut note = format!(
+        "[ChatShell note, not a message from the user] {cause} The user already saw everything \
+         above. Continue exactly where it stopped, mid-sentence if that is where the cut \
+         happened. Do not repeat, restate or summarize what you already wrote. A tool call \
+         marked as interrupted may or may not have run: check its effect before running it \
+         again. If the request is already done, say so in one short line."
+    );
+    if outcome == Some(ReplyOutcome::OutputLimited) {
+        note.push_str(" Break the remaining work into smaller pieces.");
+    }
+    note
+}
+
+/// A saved reply as a history row: its reasoning, its tool calls with their
+/// outputs, and the text it wrote before the first call. Call names and
+/// outputs are collected by row id.
+async fn assistant_row(
+    db: &Database,
+    msg: &crate::store::models::Message,
+    tool_names: &mut HashMap<String, String>,
+    tool_outputs: &mut HashMap<String, String>,
+) -> HistoryRow {
+    let calls = db
+        .get_tool_calls_by_message(&msg.id)
+        .await
+        .unwrap_or_default();
+    let thinking = db
+        .get_thinking_steps_by_message(&msg.id)
+        .await
+        .unwrap_or_default();
+    let reasoning = Some(
+        thinking
+            .iter()
+            .map(|s| s.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .filter(|joined| !joined.trim().is_empty());
+
+    let tool_calls: Vec<ToolCallRow> = calls
+        .iter()
+        .map(|tc| {
+            tool_names.insert(tc.id.clone(), tc.tool_name.clone());
+            if let Some(output) = &tc.tool_output {
+                tool_outputs.insert(tc.id.clone(), output.clone());
+            }
+            ToolCallRow {
+                id: tc.id.clone(),
+                call_id: tc.call_id.clone(),
+                name: tc.tool_name.clone(),
+                arguments_json: tc.tool_input.clone().unwrap_or_default(),
+                output: tc.tool_output.clone(),
+            }
+        })
+        .collect();
+
+    // Text written before the first tool call, from the ordered content
+    // blocks.
+    let pre_tool_content = if tool_calls.is_empty() {
+        String::new()
+    } else {
+        let first_call = calls.iter().map(|tc| tc.display_order).min().unwrap_or(0);
+        db.get_content_blocks_by_message(&msg.id)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|block| block.display_order < first_call)
+            .map(|block| block.content.as_str())
+            .collect::<Vec<_>>()
+            .join("")
+    };
+
+    HistoryRow {
+        role: HistoryRole::Assistant,
+        content: msg.content.clone(),
+        pre_tool_content,
+        reasoning_content: reasoning,
+        tool_calls,
+        images: Vec::new(),
+    }
 }
 
 /// Collapse old, individually large tool outputs (and old uneventful ones)
@@ -742,5 +834,97 @@ mod tests {
         assert!(manifest.contains("name=\"report.pdf\""), "{manifest}");
         assert!(manifest.contains(expected_path), "{manifest}");
         assert!(!manifest.contains("preview="), "{manifest}");
+    }
+
+    async fn tool_call(db: &Database, message_id: &str, id: &str, output: Option<&str>) {
+        db.create_tool_call(crate::store::models::CreateToolCallRequest {
+            id: Some(id.into()),
+            call_id: None,
+            message_id: message_id.into(),
+            tool_name: "web_search".into(),
+            tool_input: Some("{}".into()),
+            tool_output: output.map(str::to_string),
+            status: Some(if output.is_some() { "success" } else { "error" }.into()),
+            error: None,
+            duration_ms: None,
+            display_order: Some(0),
+            completed_at: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_text_reply_continues_with_the_note() {
+        let (db, _dir) = test_db().await;
+        let (_, ids) = conversation(&db, &[("user", "write"), ("model", "Once upon a")]).await;
+        db.set_message_outcome(&ids[1], Some("interrupted"))
+            .await
+            .unwrap();
+
+        let continuation = continuation(&db, &ids[1]).await.unwrap();
+
+        let roles: Vec<_> = continuation.messages.iter().map(|m| m.role).collect();
+        assert_eq!(roles, [MessageRole::Assistant, MessageRole::User]);
+        assert_eq!(continuation.messages[0].content, "Once upon a");
+        let note = &continuation.messages[1].content;
+        assert!(note.starts_with("[ChatShell note, not a message from the user]"));
+        assert!(note.contains("cut off"));
+        assert!(note.contains("Do not repeat"));
+    }
+
+    #[tokio::test]
+    async fn a_reply_ending_on_finished_tool_results_needs_no_note() {
+        let (db, _dir) = test_db().await;
+        let (_, ids) = conversation(&db, &[("user", "look"), ("model", "")]).await;
+        tool_call(&db, &ids[1], "tc1", Some("found")).await;
+
+        let continuation = continuation(&db, &ids[1]).await.unwrap();
+
+        let roles: Vec<_> = continuation.messages.iter().map(|m| m.role).collect();
+        assert_eq!(roles, [MessageRole::Assistant, MessageRole::Tool]);
+        assert_eq!(continuation.messages[1].content, "found");
+        assert_eq!(continuation.tool_outputs["tc1"], "found");
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_call_replays_its_placeholder_and_the_note() {
+        let (db, _dir) = test_db().await;
+        let (_, ids) = conversation(&db, &[("user", "run it"), ("model", "")]).await;
+        tool_call(&db, &ids[1], "tc1", None).await;
+
+        let continuation = continuation(&db, &ids[1]).await.unwrap();
+
+        let roles: Vec<_> = continuation.messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            [MessageRole::Assistant, MessageRole::Tool, MessageRole::User]
+        );
+        assert_eq!(
+            continuation.messages[1].content,
+            crate::history::INTERRUPTED_TOOL_RESULT
+        );
+        assert!(
+            continuation.messages[2]
+                .content
+                .contains("check its effect")
+        );
+    }
+
+    #[test]
+    fn the_note_names_the_cause() {
+        use crate::conversation::recorder::ReplyOutcome;
+        let limited = continuation_note(Some(ReplyOutcome::OutputLimited));
+        assert!(limited.contains("output token limit"));
+        assert!(limited.contains("smaller pieces"));
+        assert!(continuation_note(Some(ReplyOutcome::Stopped)).contains("stopped"));
+        assert!(!continuation_note(None).contains("smaller pieces"));
+    }
+
+    #[tokio::test]
+    async fn a_user_message_has_no_continuation() {
+        let (db, _dir) = test_db().await;
+        let (_, ids) = conversation(&db, &[("user", "hi")]).await;
+        assert!(continuation(&db, &ids[0]).await.is_err());
     }
 }

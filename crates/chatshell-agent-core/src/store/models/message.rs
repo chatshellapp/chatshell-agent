@@ -21,6 +21,15 @@ pub struct Message {
     #[cfg_attr(feature = "ts", ts(optional))]
     pub tokens: Option<i64>,
     pub created_at: String,
+    /// How the reply's turn ended when it did not complete:
+    /// `interrupted` (a connection or provider failure after output, or the
+    /// system ended the run), `output_limited` (the last model call stopped
+    /// at its output limit), `stopped` (the user stopped it). `None` for a
+    /// completed reply and for user messages. A cut-off reply can be
+    /// continued (see [`crate::request_history::continuation`]).
+    #[cfg_attr(feature = "ts", ts(optional))]
+    #[sqlx(default)]
+    pub outcome: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
