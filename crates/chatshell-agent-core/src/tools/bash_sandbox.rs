@@ -1500,9 +1500,8 @@ mod os_sandbox_integration {
         let _listener = std::os::unix::net::UnixListener::bind(&local).unwrap();
         let script = format!(
             "nc -U -w1 '{}' </dev/null >/dev/null 2>&1; echo \"local=$?\"; \
-             for s in /var/run/com.apple.launchd.*/Listeners \
-                      /private/tmp/com.apple.launchd.*/Listeners; do \
-               test -S \"$s\" || continue; \
+             for s in $(find /var/run/ /private/tmp/ -maxdepth 2 -type s \
+                          -path '*/com.apple.launchd.*/Listeners' 2>/dev/null); do \
                SSH_AUTH_SOCK=$s ssh-add -l >/dev/null 2>&1; echo \"agent=$?\"; \
              done; \
              echo \"var=${{SSH_AUTH_SOCK:-unset}}\"; \
