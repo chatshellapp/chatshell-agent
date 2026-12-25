@@ -1484,6 +1484,46 @@ mod os_sandbox_integration {
         let _ = std::fs::remove_file(&probe);
     }
 
+    /// macOS: launchd's per-user sockets (the SSH agent) stay closed with
+    /// and without network, as does launchd itself; a socket outside the
+    /// known locations (a database's) is reachable with network only.
+    #[tokio::test]
+    async fn host_ipc_sockets_are_closed_on_macos() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let Some(f) = fixture(EscalationDecision::Deny).await else {
+            return;
+        };
+        let local = PathBuf::from(format!("/tmp/chatshell-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&local);
+        let _listener = std::os::unix::net::UnixListener::bind(&local).unwrap();
+        let script = format!(
+            "nc -U -w1 '{}' </dev/null >/dev/null 2>&1; echo \"local=$?\"; \
+             for s in /var/run/com.apple.launchd.*/Listeners \
+                      /private/tmp/com.apple.launchd.*/Listeners; do \
+               test -S \"$s\" || continue; \
+               SSH_AUTH_SOCK=$s ssh-add -l >/dev/null 2>&1; echo \"agent=$?\"; \
+             done; \
+             echo \"var=${{SSH_AUTH_SOCK:-unset}}\"; \
+             launchctl list >/dev/null 2>&1; echo \"launchctl=$?\"",
+            local.display()
+        );
+        for network in [false, true] {
+            f.network.store(network, Ordering::SeqCst);
+            let out = run(&f.tool, &script).await;
+            // `ssh-add -l` exits 2 when it cannot reach an agent, 0 or 1
+            // when it did.
+            assert!(!out.contains("agent=0"), "network {network}: {out}");
+            assert!(!out.contains("agent=1"), "network {network}: {out}");
+            assert!(out.contains("var=unset"), "network {network}: {out}");
+            assert!(!out.contains("launchctl=0"), "network {network}: {out}");
+            let local_reached = out.contains("local=0");
+            assert_eq!(local_reached, network, "network {network}: {out}");
+        }
+        let _ = std::fs::remove_file(&local);
+    }
+
     /// Reads another process's argv and environment through
     /// `sysctl(KERN_PROCARGS2)`, the call behind `ps eww`.
     const PROCARGS_PROBE: &str = r#"

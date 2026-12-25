@@ -18,7 +18,11 @@
 //!   `path_policy` deny groups;
 //! - network limited to loopback unless `allow_network` is set; with
 //!   network, the keychain (files and `com.apple.SecurityServer`) is
-//!   reachable on macOS, so `gh`, Docker and Git credential helpers work.
+//!   reachable on macOS, so `gh`, Docker and Git credential helpers work;
+//! - host IPC sockets closed on both platforms, with or without network:
+//!   SSH and GPG agents and container engines (which control the host),
+//!   and on Linux the session bus. Other local sockets (a database's)
+//!   stay reachable.
 //!
 //! macOS: `/usr/bin/sandbox-exec` is invoked by absolute path (a `PATH`
 //! entry can never substitute it) and every path travels as a `-D`
@@ -27,7 +31,13 @@
 //! root's `.git` entry is write-denied by name (no rename, removal,
 //! replacement, or creation), so the `.git` carveouts cannot be relocated
 //! from inside the sandbox: moving `.git` aside, planting a hook, and
-//! moving it back fails at the first step.
+//! moving it back fails at the first step. `(allow network*)` covers unix
+//! sockets, so with network the profile denies connections to launchd's
+//! per-user sockets (the SSH agent), the container engines' and agents'
+//! socket directories under home ([`SEATBELT_IPC_HOME`]) and the sockets
+//! the environment names; those variables are removed from the jail's
+//! environment. `launchctl` and LaunchServices are unreachable already
+//! (their Mach services are not allowed).
 //!
 //! Linux: bubblewrap from a fixed system location; read-only bind of `/`,
 //! writable binds of the roots, masks over blocked files (mode-0000, so a
@@ -64,7 +74,9 @@
 //! - **Other sockets.** Only the known socket locations above are hidden;
 //!   a socket elsewhere (a database's, an agent started under `/tmp`
 //!   without its variable) stays reachable, and so do abstract sockets in
-//!   runs with network, which share the host's network namespace.
+//!   runs with network, which share the host's network namespace. macOS
+//!   has the same gap for sockets outside its known locations in runs
+//!   with network (without network no unix socket is reachable).
 //! - **Nested repositories** (a `.git` below a root, not at it) are not
 //!   anchored on either platform.
 //!
@@ -586,7 +598,11 @@ impl SeatbeltBuilder {
     }
 }
 
-fn seatbelt_profile(policy: &SandboxPolicy, roots: &[PathBuf]) -> SeatbeltBuilder {
+fn seatbelt_profile(
+    policy: &SandboxPolicy,
+    roots: &[PathBuf],
+    inner_env: &Option<Vec<(String, String)>>,
+) -> SeatbeltBuilder {
     let mut b = SeatbeltBuilder {
         profile: String::from(SEATBELT_BASE),
         params: Vec::new(),
@@ -685,11 +701,24 @@ fn seatbelt_profile(policy: &SandboxPolicy, roots: &[PathBuf]) -> SeatbeltBuilde
         rule.push_str("))\n");
         b.profile.push_str(&rule);
     }
+
+    // Host IPC sockets, after the network allows so the denies win.
+    // Without network no unix socket is allowed at all; the denies keep
+    // it so if the loopback rules ever widen.
+    b.profile.push_str(SEATBELT_LAUNCHD_SOCKETS);
+    let source = crate::login_env::source_env();
+    let env = |name: &str| ipc_env_values(inner_env, &source, name);
+    for path in seatbelt_ipc_sockets(policy.home.as_deref(), &env) {
+        let name = b.param("IPC_DENY", path);
+        b.profile.push_str(&format!(
+            "(deny network-outbound (remote unix-socket (subpath (param \"{name}\"))))\n"
+        ));
+    }
     b
 }
 
 fn seatbelt_spec(policy: &SandboxPolicy, roots: &[PathBuf], inner: SpawnSpec) -> SpawnSpec {
-    let built = seatbelt_profile(policy, roots);
+    let built = seatbelt_profile(policy, roots, &inner.env);
     let mut args = vec!["-p".to_string(), built.profile];
     for (name, path) in built.params {
         args.push("-D".to_string());
@@ -702,8 +731,100 @@ fn seatbelt_spec(policy: &SandboxPolicy, roots: &[PathBuf], inner: SpawnSpec) ->
         program: SANDBOX_EXEC.to_string(),
         args,
         cwd: inner.cwd,
-        env: inner.env,
+        env: Some(without_ipc_vars(inner.env)),
     }
+}
+
+/// Connections to launchd's per-user sockets: the SSH agent
+/// (`com.apple.launchd.*/Listeners`, started on demand) and any other
+/// socket a launch agent declares. `/var/run` on current macOS,
+/// `/private/tmp` before; both spellings, since the path matched is the
+/// one the program names.
+const SEATBELT_LAUNCHD_SOCKETS: &str = r#"(deny network-outbound (remote unix-socket (path-regex #"^(/private)?/(var/run|tmp)/com\.apple\.launchd\.[^/]+/")))
+"#;
+
+/// Host sockets and socket directories the macOS jail cannot connect to,
+/// relative to the home folder: container engines (Docker Desktop,
+/// OrbStack, Colima, Lima, Rancher Desktop, Podman machines) control the
+/// host, and the GnuPG and 1Password agents sign with keys whose files
+/// are closed.
+const SEATBELT_IPC_HOME: &[&str] = &[
+    ".docker/run",
+    "Library/Containers/com.docker.docker/Data",
+    ".orbstack/run",
+    ".colima",
+    ".lima",
+    ".rd",
+    ".local/share/containers/podman/machine",
+    ".gnupg",
+    ".1password",
+    "Library/Group Containers/2BUA8C4S2C.com.1password/t",
+];
+
+/// Absolute host sockets the macOS jail cannot connect to.
+const SEATBELT_IPC_SOCKETS: &[&str] = &["/var/run/docker.sock"];
+
+/// The socket paths the Seatbelt profile denies: the known locations
+/// ([`SEATBELT_IPC_HOME`], [`SEATBELT_IPC_SOCKETS`], Podman's machine
+/// sockets in the temporary directory) and the sockets the environment
+/// names ([`IPC_SOCKET_VARS`]). Seatbelt matches at connect time, so
+/// paths that do not exist yet are denied too; each path is listed as
+/// given and resolved, as a symlinked socket is matched by either.
+fn seatbelt_ipc_sockets(home: Option<&Path>, env: &dyn Fn(&str) -> Vec<String>) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = SEATBELT_IPC_SOCKETS.iter().map(PathBuf::from).collect();
+    if let Some(home) = home {
+        paths.extend(SEATBELT_IPC_HOME.iter().map(|entry| home.join(entry)));
+    }
+    paths.push(std::env::temp_dir().join("podman"));
+    for name in IPC_SOCKET_VARS {
+        for value in env(name) {
+            paths.extend(socket_paths(&value));
+        }
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for path in paths.into_iter().filter(|path| path.is_absolute()) {
+        let resolved = resolved(&path);
+        if resolved != path {
+            out.push(resolved);
+        }
+        out.push(path);
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The values of `name` in the jail's environment and in the one commands
+/// start from (the app's, with the login shell's on top): a socket the
+/// login shell names is reachable by path even when the variable is not
+/// passed into the jail.
+fn ipc_env_values(
+    jail: &Option<Vec<(String, String)>>,
+    source: &[(String, String)],
+    name: &str,
+) -> Vec<String> {
+    let mut values: Vec<String> = jail
+        .iter()
+        .flatten()
+        .chain(source)
+        .filter(|(key, value)| key == name && !value.is_empty())
+        .map(|(_, value)| value.clone())
+        .collect();
+    values.dedup();
+    values
+}
+
+/// The jail's environment without [`IPC_ENV_VARS`]. An inherited
+/// environment is copied from the host first.
+fn without_ipc_vars(env: Option<Vec<(String, String)>>) -> Vec<(String, String)> {
+    let vars = env.unwrap_or_else(|| {
+        std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect()
+    });
+    vars.into_iter()
+        .filter(|(key, _)| !IPC_ENV_VARS.contains(&key.as_str()))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1426,6 +1547,86 @@ mod tests {
         assert!(on.paths.iter().any(|p| p.ends_with("Library/Safari")));
     }
 
+    #[test]
+    fn ipc_sockets_named_only_by_the_login_shell_are_denied_too() {
+        let vars = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let jail = Some(vars(&[("PATH", "/bin")]));
+        let source = vars(&[("SSH_AUTH_SOCK", "/opt/agent.sock"), ("DOCKER_HOST", "")]);
+        assert_eq!(
+            ipc_env_values(&jail, &source, "SSH_AUTH_SOCK"),
+            vec!["/opt/agent.sock"]
+        );
+        assert!(ipc_env_values(&jail, &source, "DOCKER_HOST").is_empty());
+        let both = Some(vars(&[("SSH_AUTH_SOCK", "/opt/agent.sock")]));
+        assert_eq!(ipc_env_values(&both, &source, "SSH_AUTH_SOCK").len(), 1);
+        let env = |name: &str| ipc_env_values(&jail, &source, name);
+        let denied = seatbelt_ipc_sockets(None, &env);
+        assert!(
+            denied.contains(&PathBuf::from("/opt/agent.sock")),
+            "{denied:?}"
+        );
+    }
+
+    // Seatbelt argument builder over POSIX paths.
+    #[cfg(unix)]
+    #[test]
+    fn seatbelt_denies_host_ipc_sockets_and_unsets_their_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut spawn = inner(&root);
+        spawn.env = Some(vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("SSH_AUTH_SOCK".into(), "/opt/agents/agent.sock".into()),
+            (
+                "DOCKER_HOST".into(),
+                "unix:///opt/engine/docker.sock".into(),
+            ),
+            ("GPG_AGENT_INFO".into(), "/opt/gpg".into()),
+        ]);
+        for network in [false, true] {
+            let spec = wrap(
+                &SandboxBackend::Seatbelt,
+                &policy(&root, network),
+                spawn.clone(),
+            )
+            .unwrap();
+            let profile = &spec.args[1];
+            assert!(profile.contains(SEATBELT_LAUNCHD_SOCKETS), "{profile}");
+            let denied: Vec<&str> = spec
+                .args
+                .iter()
+                .filter_map(|a| a.strip_prefix("IPC_DENY_"))
+                .filter_map(|a| a.split_once('=').map(|(_, path)| path))
+                .collect();
+            for path in [
+                "/Users/tester/.docker/run",
+                "/Users/tester/.orbstack/run",
+                "/Users/tester/.gnupg",
+                "/var/run/docker.sock",
+                "/opt/agents/agent.sock",
+                "/opt/engine/docker.sock",
+            ] {
+                assert!(denied.contains(&path), "{path} not in {denied:?}");
+            }
+            // The denies follow the network allows, so they win.
+            let allow = profile.rfind("(allow network").unwrap();
+            let deny = profile
+                .find("(deny network-outbound (remote unix-socket")
+                .unwrap();
+            assert!(allow < deny, "{profile}");
+            let env = spec.env.unwrap();
+            assert!(env.iter().any(|(k, _)| k == "PATH"), "{env:?}");
+            for name in ["SSH_AUTH_SOCK", "GPG_AGENT_INFO"] {
+                assert!(!env.iter().any(|(k, _)| k == name), "{name}: {env:?}");
+            }
+        }
+    }
+
     // Seatbelt and bubblewrap argument builders over POSIX paths.
     #[cfg(unix)]
     #[test]
@@ -1585,7 +1786,7 @@ mod tests {
         let mut p = policy(&root, false);
         p.private_dirs = vec![app_data.clone()];
         p.private_exceptions = vec![skills.clone(), base.join("unrelated")];
-        let profile = seatbelt_profile(&p, &[root]);
+        let profile = seatbelt_profile(&p, &[root], &None);
         let param = |prefix: &str, path: &Path| {
             profile
                 .params
@@ -1746,7 +1947,7 @@ mod tests {
 
         // Seatbelt: a path is closed when a deny parameter covers it and no
         // open parameter (a carved exception) does.
-        let built = seatbelt_profile(&p, &roots);
+        let built = seatbelt_profile(&p, &roots, &None);
         let params = |prefix: &str| -> Vec<PathBuf> {
             built
                 .params
