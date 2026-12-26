@@ -249,6 +249,9 @@ pub struct TurnRecorder {
     /// reply ([`crate::store::live_replies`]), from its first output until
     /// its ending is saved.
     live: bool,
+    /// When this run's first event arrived: hosts time a run's header from
+    /// its first response event, so the saved duration matches what showed.
+    run_started: Option<std::time::Instant>,
 }
 
 /// What a continued reply already held.
@@ -258,6 +261,10 @@ struct PriorReply {
     tokens: Option<i64>,
     /// Tool calls it already held (the first entries of `tools`).
     tool_calls: usize,
+    /// How long the runs that wrote it ran ([`Message::duration_ms`]).
+    ///
+    /// [`Message::duration_ms`]: crate::store::models::Message::duration_ms
+    duration_ms: Option<i64>,
 }
 
 /// How a reply's turn ended when it did not complete, saved on the message
@@ -334,6 +341,7 @@ impl TurnRecorder {
             prior: None,
             system_stop: false,
             live: false,
+            run_started: None,
         }
     }
 
@@ -383,6 +391,7 @@ impl TurnRecorder {
             content: message.content,
             tokens: message.tokens,
             tool_calls: steps.tool_calls.len(),
+            duration_ms: message.duration_ms,
         });
         recorder.tools = steps.tool_calls;
         Ok(recorder)
@@ -453,6 +462,7 @@ impl TurnRecorder {
     /// reply's row is not written, each output event retries it and the
     /// other writes wait for it.
     pub async fn record(&mut self, event: &RequestEvent) {
+        self.run_started.get_or_insert_with(std::time::Instant::now);
         if matches!(
             event,
             RequestEvent::Turn(
@@ -771,6 +781,40 @@ impl TurnRecorder {
         }
     }
 
+    /// How long the runs that wrote the reply ran, this one included:
+    /// what it held before, plus this run from its first event. `None`
+    /// before this run's first event when the reply held none.
+    fn duration_ms(&self) -> Option<i64> {
+        let prior = self.prior.as_ref().and_then(|p| p.duration_ms);
+        match self.run_started {
+            Some(started) => {
+                let run = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+                Some(prior.unwrap_or(0).saturating_add(run))
+            }
+            None => prior,
+        }
+    }
+
+    /// Save [`Self::duration_ms`]; a failure is logged, the next save repeats it.
+    async fn save_duration(&self) {
+        if self.pending.is_some() {
+            return;
+        }
+        let Some(duration_ms) = self.duration_ms() else {
+            return;
+        };
+        if let Err(error) = self
+            .db
+            .set_message_duration(&self.message_id, duration_ms)
+            .await
+        {
+            tracing::warn!(
+                "📝 [recorder] Saving the duration of {} failed: {error:#}",
+                self.message_id
+            );
+        }
+    }
+
     async fn save_content(&mut self, content: &str, tokens: Option<i64>) {
         if self.pending.is_some() {
             return;
@@ -780,7 +824,10 @@ impl TurnRecorder {
             .update_message_content(&self.message_id, content, tokens)
             .await
         {
-            Ok(()) => self.notify().await,
+            Ok(()) => {
+                self.save_duration().await;
+                self.notify().await
+            }
             Err(error) => {
                 tracing::warn!("📝 [recorder] Saving {} failed: {error:#}", self.message_id)
             }
@@ -880,6 +927,10 @@ impl TurnRecorder {
                 "📝 [recorder] Saving the process of {} failed: {error:#}",
                 self.message_id
             );
+        }
+        // A long think saves no text: its time is kept here.
+        if !last {
+            self.save_duration().await;
         }
     }
 

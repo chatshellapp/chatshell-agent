@@ -29,6 +29,7 @@ pub mod platform;
 pub mod progress;
 pub mod recorder;
 pub mod request;
+pub mod run_ending;
 pub mod session;
 pub mod skills;
 pub mod unknown_tool;

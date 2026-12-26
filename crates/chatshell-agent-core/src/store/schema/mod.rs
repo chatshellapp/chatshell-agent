@@ -136,6 +136,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<()> {
     ensure_permission_mode_column(pool).await?;
     ensure_reasoning_level_column(pool).await?;
     ensure_message_outcome_column(pool).await?;
+    ensure_message_duration_column(pool).await?;
     ensure_api_style_column(pool).await?;
     ensure_auth_token_column(pool).await?;
     ensure_tool_call_id_column(pool).await?;
@@ -784,6 +785,22 @@ async fn ensure_message_outcome_column(pool: &SqlitePool) -> Result<()> {
             .execute(pool)
             .await?;
         tracing::info!("Added outcome column to messages table");
+    }
+    Ok(())
+}
+
+/// Ensure `messages.duration_ms` exists: how long the runs that wrote a
+/// reply ran, summed over the runs that continued it (NULL for user
+/// messages and replies written before the column). Idempotent.
+async fn ensure_message_duration_column(pool: &SqlitePool) -> Result<()> {
+    let columns: Vec<(String,)> = sqlx::query_as("SELECT name FROM pragma_table_info('messages')")
+        .fetch_all(pool)
+        .await?;
+    if !columns.iter().any(|(name,)| name == "duration_ms") {
+        sqlx::query("ALTER TABLE messages ADD COLUMN duration_ms INTEGER")
+            .execute(pool)
+            .await?;
+        tracing::info!("Added duration_ms column to messages table");
     }
     Ok(())
 }

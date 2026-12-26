@@ -140,7 +140,7 @@ impl Database {
     pub async fn get_message(&self, id: &str) -> Result<Option<Message>> {
         let row = sqlx::query(
             "SELECT id, conversation_id, parent_id, sender_type, sender_id, content, tokens,
-                    created_at, outcome
+                    created_at, outcome, duration_ms
              FROM messages WHERE id = ? AND deleted_at IS NULL",
         )
         .bind(id)
@@ -158,6 +158,7 @@ impl Database {
                 tokens: row.get("tokens"),
                 created_at: row.get("created_at"),
                 outcome: row.get("outcome"),
+                duration_ms: row.get("duration_ms"),
             })),
             None => Ok(None),
         }
@@ -201,7 +202,8 @@ impl Database {
                  WHERE m.deleted_at IS NULL AND chain.depth < {MAX_TREE_DEPTH}
              )
              SELECT msg.id, msg.conversation_id, msg.parent_id, msg.sender_type,
-                    msg.sender_id, msg.content, msg.tokens, msg.created_at, msg.outcome
+                    msg.sender_id, msg.content, msg.tokens, msg.created_at, msg.outcome,
+                    msg.duration_ms
              FROM messages msg JOIN chain ON msg.id = chain.id
              ORDER BY chain.depth DESC, msg.created_at ASC, msg.id ASC",
         ))
@@ -221,6 +223,7 @@ impl Database {
                 tokens: row.get("tokens"),
                 created_at: row.get("created_at"),
                 outcome: row.get("outcome"),
+                duration_ms: row.get("duration_ms"),
             })
             .collect();
 
@@ -529,6 +532,22 @@ impl Database {
         Ok(())
     }
 
+    /// Record how long the runs that wrote a reply ran
+    /// ([`Message::duration_ms`]). Stamps `updated_at` so the change syncs.
+    pub async fn set_message_duration(&self, id: &str, duration_ms: i64) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE messages SET duration_ms = ?, updated_at = ?
+             WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(duration_ms)
+        .bind(&now)
+        .bind(id)
+        .execute(self.pool.as_ref())
+        .await?;
+        Ok(())
+    }
+
     /// Move a message's timestamps to `at` (now when `None`): a host that writes the reply's
     /// row when its run starts restamps it when the run ends, so its
     /// `created_at` minus the user message's is the run time, as for rows
@@ -555,6 +574,56 @@ impl Database {
         .bind(message_id)
         .fetch_all(self.pool.as_ref())
         .await?)
+    }
+
+    /// The user message a regenerate of `message_id` answers again: the
+    /// message itself when it is the user's, else the reply's parent.
+    /// Fails when the message is missing or belongs to another
+    /// conversation.
+    pub async fn regenerate_target(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<Message> {
+        let target = self.message_in(conversation_id, message_id).await?;
+        if target.sender_type == "user" {
+            return Ok(target);
+        }
+        self.reply_parent(&target).await
+    }
+
+    /// Prepare to continue the cut-off reply `reply_id`: checks it is a
+    /// reply in this conversation, keeps it as the active leaf, and
+    /// returns the user message it answers (the turn's prompt).
+    pub async fn continue_target(&self, conversation_id: &str, reply_id: &str) -> Result<Message> {
+        let reply = self.message_in(conversation_id, reply_id).await?;
+        if reply.sender_type == "user" {
+            anyhow::bail!("Only a reply can be continued");
+        }
+        let parent = self.reply_parent(&reply).await?;
+        self.rewind_active_to(conversation_id, reply_id).await?;
+        Ok(parent)
+    }
+
+    async fn message_in(&self, conversation_id: &str, message_id: &str) -> Result<Message> {
+        let message = self
+            .get_message(message_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Message not found: {message_id}"))?;
+        if message.conversation_id.as_deref() != Some(conversation_id) {
+            anyhow::bail!("Message {message_id} does not belong to conversation {conversation_id}");
+        }
+        Ok(message)
+    }
+
+    async fn reply_parent(&self, reply: &Message) -> Result<Message> {
+        let parent_id = reply
+            .parent_id
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Message has no parent turn to answer"))?;
+        self.get_message(parent_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Parent message not found"))
     }
 
     pub async fn rewind_active_to(&self, conversation_id: &str, message_id: &str) -> Result<()> {
@@ -1319,6 +1388,37 @@ mod tests {
         // Switching back to the old user message restores its branch.
         db.set_active_message(&conv_id, &u1.id).await.unwrap();
         assert_eq!(path_contents(&db, &conv_id).await, ["q1", "old answer"]);
+    }
+
+    #[tokio::test]
+    async fn regenerate_and_continue_targets() {
+        let (db, _dir) = test_db().await;
+        let conv_id = conv(&db).await;
+        let other = conv(&db).await;
+        let u1 = send(&db, &conv_id, "q1").await;
+        let a1 = reply(&db, &conv_id, &u1, "a1").await;
+
+        assert_eq!(
+            db.regenerate_target(&conv_id, &u1.id).await.unwrap().id,
+            u1.id
+        );
+        assert_eq!(
+            db.regenerate_target(&conv_id, &a1.id).await.unwrap().id,
+            u1.id
+        );
+        assert!(db.regenerate_target(&other, &u1.id).await.is_err());
+        assert!(db.regenerate_target(&conv_id, "missing").await.is_err());
+
+        // Continue keeps the reply as the leaf, even after the active
+        // pointer moved elsewhere.
+        db.rewind_active_to(&conv_id, &u1.id).await.unwrap();
+        assert_eq!(
+            db.continue_target(&conv_id, &a1.id).await.unwrap().id,
+            u1.id
+        );
+        assert_eq!(path_contents(&db, &conv_id).await, ["q1", "a1"]);
+        assert!(db.continue_target(&conv_id, &u1.id).await.is_err());
+        assert!(db.continue_target(&other, &a1.id).await.is_err());
     }
 
     #[tokio::test]

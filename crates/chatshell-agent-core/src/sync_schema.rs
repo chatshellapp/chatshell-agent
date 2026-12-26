@@ -72,7 +72,11 @@ pub const SYNC_SCHEMA_SQL: &str = include_str!("sync_schema.sql");
 /// v9 added `messages.outcome` (how a reply's turn ended when it did not
 /// complete, so a cut-off reply can be continued on any device). Older
 /// peers drop the column through intersection.
-pub const CANONICAL_SCHEMA_VERSION: i64 = 9;
+///
+/// v10 added `messages.duration_ms` (how long the runs that wrote a reply
+/// ran, so its duration carries on across Continue and shows on any
+/// device). Older peers drop the column through intersection.
+pub const CANONICAL_SCHEMA_VERSION: i64 = 10;
 
 /// `meta` key holding [`CANONICAL_SCHEMA_VERSION`].
 pub const META_SCHEMA_VERSION: &str = "schema_version";
@@ -206,7 +210,7 @@ mod tests {
             seed_row(
                 &src,
                 "messages",
-                "('id','id',NULL,'user',NULL,'c',NULL,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,NULL)",
+                "('id','id',NULL,'user',NULL,'c',NULL,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,NULL,NULL)",
             );
             seed_row(
                 &src,
@@ -260,7 +264,7 @@ mod tests {
             seed_row(
                 &src,
                 "messages",
-                "('id','id',NULL,'user',NULL,'secret content',NULL,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,NULL)",
+                "('id','id',NULL,'user',NULL,'secret content',NULL,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,NULL,NULL)",
             );
             seed_row(
                 &src,

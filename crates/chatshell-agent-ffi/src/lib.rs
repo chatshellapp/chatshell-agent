@@ -28,6 +28,7 @@ mod model_capabilities;
 mod process_model;
 mod providers;
 mod request_history;
+mod run_ending;
 mod session;
 mod site_icon;
 mod skill_document;

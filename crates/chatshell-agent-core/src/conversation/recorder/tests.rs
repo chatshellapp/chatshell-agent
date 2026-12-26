@@ -1012,3 +1012,66 @@ async fn a_continuation_killed_before_any_output_stays_interrupted() {
     let message = db.get_message(&reply_id).await.unwrap().unwrap();
     assert_eq!(message.outcome.as_deref(), Some("interrupted"));
 }
+
+#[tokio::test]
+async fn a_reply_records_how_long_its_run_ran() {
+    let f = fixture().await;
+    let mut recorder = TurnRecorder::new(f.db.clone(), &f.reply_id);
+    recorder.record(&text("Hello")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    recorder.record(&text(" there.")).await;
+    recorder
+        .finish(TurnEnd::Settled(&result("Hello there.")))
+        .await;
+
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    let duration = message.duration_ms.expect("the run's time is saved");
+    assert!(
+        (40..5_000).contains(&duration),
+        "timed from the first event: {duration}"
+    );
+}
+
+#[tokio::test]
+async fn a_continuation_adds_its_run_to_the_reply_duration() {
+    let f = fixture().await;
+    cut_off_reply(&f).await;
+    // The first run's time, as it was saved.
+    f.db.set_message_duration(&f.reply_id, 40_000)
+        .await
+        .unwrap();
+
+    let mut recorder = TurnRecorder::continuing(f.db.clone(), &f.reply_id)
+        .await
+        .unwrap();
+    recorder.record(&text("answer.")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    recorder.record(&text(" Done.")).await;
+    recorder
+        .finish(TurnEnd::Settled(&result("answer. Done.")))
+        .await;
+
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    let duration = message.duration_ms.unwrap();
+    assert!(
+        (40_040..45_000).contains(&duration),
+        "carries on from the first run, not from zero: {duration}"
+    );
+}
+
+#[tokio::test]
+async fn a_continuation_that_adds_nothing_keeps_the_duration() {
+    let f = fixture().await;
+    cut_off_reply(&f).await;
+    f.db.set_message_duration(&f.reply_id, 40_000)
+        .await
+        .unwrap();
+
+    let recorder = TurnRecorder::continuing(f.db.clone(), &f.reply_id)
+        .await
+        .unwrap();
+    recorder.finish(TurnEnd::Failed).await;
+
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    assert_eq!(message.duration_ms, Some(40_000));
+}

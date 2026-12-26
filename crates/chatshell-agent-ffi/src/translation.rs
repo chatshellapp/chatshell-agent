@@ -25,6 +25,8 @@ pub struct TranslationSettingKeys {
     pub set_by_user: String,
     pub hint_dismissed: String,
     pub dismissed_suggestions: String,
+    /// Whether translations fix list and table formatting as Markdown.
+    pub format_markdown: String,
 }
 
 /// Fixed values of the translation page.
@@ -156,6 +158,7 @@ pub fn translation_constants() -> TranslationConstants {
             set_by_user: k::SET_BY_USER.to_string(),
             hint_dismissed: k::HINT_DISMISSED.to_string(),
             dismissed_suggestions: k::DISMISSED_SUGGESTIONS.to_string(),
+            format_markdown: k::FORMAT_MARKDOWN.to_string(),
         },
     }
 }
@@ -280,10 +283,18 @@ pub fn translation_suggestion_resolved(
     tr::SuggestionTracker::from(state).resolved(accepted).into()
 }
 
-/// The translation system prompt.
+/// The translation system prompt; `format_markdown` adds the rules that
+/// turn list- and table-like text into standard Markdown.
 #[uniffi::export]
-pub fn translation_system_prompt(source: String, target: String) -> String {
-    tr::system_prompt(&source, &target)
+pub fn translation_system_prompt(source: String, target: String, format_markdown: bool) -> String {
+    tr::system_prompt(&source, &target, format_markdown)
+}
+
+/// Whether the saved `format_markdown` setting value turns Markdown
+/// formatting on (on unless it reads `"false"`).
+#[uniffi::export]
+pub fn translation_format_markdown_enabled(value: Option<String>) -> bool {
+    tr::format_markdown_enabled(value.as_deref())
 }
 
 /// The "Continue in chat" system prompt.

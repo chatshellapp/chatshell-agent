@@ -87,6 +87,11 @@ pub struct StoredMessage {
     /// user messages). A cut-off reply with output can be continued
     /// (`record_continued_reply`, `continuation`).
     pub outcome: Option<String>,
+    /// How long the runs that wrote the reply ran, in milliseconds, summed
+    /// over the runs that continued it; `None` for user messages and
+    /// replies written before it was recorded. A reply's header shows it
+    /// first.
+    pub duration_ms: Option<i64>,
 }
 
 impl From<Message> for StoredMessage {
@@ -101,6 +106,7 @@ impl From<Message> for StoredMessage {
             tokens: value.tokens,
             created_at: value.created_at,
             outcome: value.outcome,
+            duration_ms: value.duration_ms,
         }
     }
 }
