@@ -82,6 +82,11 @@ pub struct StoredMessage {
     pub content: String,
     pub tokens: Option<i64>,
     pub created_at: String,
+    /// How the reply's turn ended when it did not complete: `interrupted`,
+    /// `output_limited` or `stopped`; `None` when it completed (and for
+    /// user messages). A cut-off reply with output can be continued
+    /// (`record_continued_reply`, `continuation`).
+    pub outcome: Option<String>,
 }
 
 impl From<Message> for StoredMessage {
@@ -95,6 +100,7 @@ impl From<Message> for StoredMessage {
             content: value.content,
             tokens: value.tokens,
             created_at: value.created_at,
+            outcome: value.outcome,
         }
     }
 }
@@ -1480,6 +1486,36 @@ impl ChatShellStore {
                 },
             ),
         ))
+    }
+
+    /// [`ChatShellStore::record_reply`] for a turn that continues
+    /// `message_id`, a saved reply that was cut off: the turn's thinking,
+    /// text and tool calls are appended after what the reply holds, and
+    /// the reply is kept even when the turn adds nothing.
+    pub fn record_continued_reply(
+        &self,
+        message_id: String,
+    ) -> Result<Arc<ReplyRecording>, StoreError> {
+        let db = self.db.clone();
+        let recorder = blocking(async move {
+            chatshell_agent_core::conversation::recorder::TurnRecorder::continuing(db, message_id)
+                .await
+        })?;
+        Ok(self.recording(recorder))
+    }
+
+    /// What a turn continuing `reply_id` sends after the user message the
+    /// reply answers: the reply as saved (tool calls, their results, its
+    /// text), then a note to carry on unless it ends on finished tool
+    /// results. Build the request as for a retry of that user message
+    /// (`request_history`, then the user message), append these, and record
+    /// with `record_continued_reply`.
+    pub fn continuation(&self, reply_id: String) -> Result<Vec<crate::ChatMessage>, StoreError> {
+        let db = self.db.clone();
+        let continuation = blocking(async move {
+            chatshell_agent_core::request_history::continuation(&db, &reply_id).await
+        })?;
+        Ok(continuation.messages.into_iter().map(Into::into).collect())
     }
 
     // ---- Process steps ----

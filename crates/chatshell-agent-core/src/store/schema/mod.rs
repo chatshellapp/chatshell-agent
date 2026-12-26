@@ -135,6 +135,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<()> {
     ensure_working_directory_column(pool).await?;
     ensure_permission_mode_column(pool).await?;
     ensure_reasoning_level_column(pool).await?;
+    ensure_message_outcome_column(pool).await?;
     ensure_api_style_column(pool).await?;
     ensure_auth_token_column(pool).await?;
     ensure_tool_call_id_column(pool).await?;
@@ -163,6 +164,7 @@ pub async fn init_local_schema(pool: &SqlitePool) -> Result<()> {
     prompt_history::create_prompt_history_table(pool).await?;
     translation_history::create_translation_history_table(pool).await?;
     skills::create_skill_local_state_table(pool).await?;
+    super::live_replies::create_live_replies_table(pool).await?;
 
     Ok(())
 }
@@ -769,6 +771,23 @@ async fn ensure_reasoning_level_column(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+/// Ensure `messages.outcome` exists: how a reply's turn ended when it did
+/// not complete (`interrupted`, `output_limited`, `stopped`; NULL when it
+/// completed), so a cut-off reply can be continued after a restart and on
+/// other devices. Idempotent.
+async fn ensure_message_outcome_column(pool: &SqlitePool) -> Result<()> {
+    let columns: Vec<(String,)> = sqlx::query_as("SELECT name FROM pragma_table_info('messages')")
+        .fetch_all(pool)
+        .await?;
+    if !columns.iter().any(|(name,)| name == "outcome") {
+        sqlx::query("ALTER TABLE messages ADD COLUMN outcome TEXT")
+            .execute(pool)
+            .await?;
+        tracing::info!("Added outcome column to messages table");
+    }
+    Ok(())
+}
+
 /// Migration v9 -> v10: Fix skills table unique constraint.
 /// The old schema had `name UNIQUE` which prevented skills with the same name from
 /// different sources (e.g. claude, agents). The new schema uses UNIQUE(name, source).
@@ -972,6 +991,7 @@ mod tests {
         let db = crate::store::Database {
             pool: std::sync::Arc::new(pool),
             local_pool: std::sync::Arc::new(fresh_pool().await),
+            live: std::sync::Arc::new(crate::store::live_replies::LiveOwner::detached()),
         };
         let search = db
             .create_search_result(CreateSearchResultRequest {

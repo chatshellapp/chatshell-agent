@@ -25,6 +25,17 @@
 //! restamped to the end time (a later session derives the run's duration
 //! from it). A turn that produced nothing at all removes the placeholder.
 //!
+//! A cut-off reply can be continued ([`TurnRecorder::continuing`]): the
+//! recorder loads what the reply already holds and appends the new turn's
+//! thinking, text and tool calls after it, in the same order sequence, so
+//! the reply reads as one answer. A continuation never discards the reply.
+//!
+//! When the turn did not complete, the recorder writes how it ended on the
+//! message ([`ReplyOutcome`]); a completed turn clears it. From the turn's
+//! first output until then the outcome is `running` and the reply is listed
+//! as this process's ([`crate::store::live_replies`]), so a process killed
+//! mid-turn leaves a reply the next launch marks interrupted.
+//!
 //! A new reply's row that fails to write stays pending: each later output
 //! event retries it, the end makes three more attempts,
 //! and the other writes wait for the row. A reply that never got its row
@@ -53,6 +64,10 @@ const ROW_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20
 
 /// Text grown by this much since the last save is saved again.
 const SAVE_EVERY_CHARS: usize = 256;
+
+/// Text not saved for this long is saved with the next delta, however
+/// little it grew: a process killed mid-reply loses at most this much.
+const SAVE_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The prefix of a tool output that reports a failed call (how every tool
 /// reports an in-band failure).
@@ -179,6 +194,12 @@ impl ProcessOrder {
     }
 }
 
+/// Whether text grown by `unsaved` bytes since a save at `saved_at` is
+/// saved again now.
+fn due(unsaved: usize, saved_at: std::time::Instant) -> bool {
+    unsaved >= SAVE_EVERY_CHARS || (unsaved > 0 && saved_at.elapsed() >= SAVE_EVERY)
+}
+
 fn append(slot: &mut Option<ProcessSegment>, delta: &str) {
     if delta.is_empty() {
         return;
@@ -215,7 +236,78 @@ pub struct TurnRecorder {
     reasoning: String,
     saved_text: usize,
     saved_reasoning: usize,
+    /// When the text and the thinking were last saved.
+    saved_text_at: std::time::Instant,
+    saved_reasoning_at: std::time::Instant,
     images: Vec<String>,
+    /// What the reply held before this turn, when the turn continues it.
+    prior: Option<PriorReply>,
+    /// The host ended the turn (background time ran out, the app is going
+    /// away) rather than the user: a stop records `interrupted`.
+    system_stop: bool,
+    /// The reply is marked `running` and listed as this process's live
+    /// reply ([`crate::store::live_replies`]), from its first output until
+    /// its ending is saved.
+    live: bool,
+}
+
+/// What a continued reply already held.
+#[derive(Debug, Clone, Default)]
+struct PriorReply {
+    content: String,
+    tokens: Option<i64>,
+    /// Tool calls it already held (the first entries of `tools`).
+    tool_calls: usize,
+}
+
+/// How a reply's turn ended when it did not complete, saved on the message
+/// (`messages.outcome`). A completed reply has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyOutcome {
+    /// The turn failed after producing output (a dropped connection, a
+    /// provider error), or the host ended it.
+    Interrupted,
+    /// The last model call stopped at its output token limit.
+    OutputLimited,
+    /// The user stopped the turn.
+    Stopped,
+}
+
+impl ReplyOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interrupted => "interrupted",
+            Self::OutputLimited => "output_limited",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "interrupted" => Some(Self::Interrupted),
+            "output_limited" => Some(Self::OutputLimited),
+            "stopped" => Some(Self::Stopped),
+            _ => None,
+        }
+    }
+
+    /// How a turn that ended as `end` left its reply (`None`: complete).
+    /// `system_stop`: a cancellation came from the host, not the user.
+    pub fn of(end: TurnEnd<'_>, system_stop: bool) -> Option<Self> {
+        let stopped = if system_stop {
+            Self::Interrupted
+        } else {
+            Self::Stopped
+        };
+        match end {
+            TurnEnd::Stopped => Some(stopped),
+            TurnEnd::Failed => Some(Self::Interrupted),
+            TurnEnd::Settled(result) if result.cancelled => Some(stopped),
+            TurnEnd::Settled(result) if result.interrupted.is_some() => Some(Self::Interrupted),
+            TurnEnd::Settled(result) if result.output_limited => Some(Self::OutputLimited),
+            TurnEnd::Settled(_) => None,
+        }
+    }
 }
 
 impl TurnRecorder {
@@ -236,7 +328,93 @@ impl TurnRecorder {
             reasoning: String::new(),
             saved_text: 0,
             saved_reasoning: 0,
+            saved_text_at: std::time::Instant::now(),
+            saved_reasoning_at: std::time::Instant::now(),
             images: Vec::new(),
+            prior: None,
+            system_stop: false,
+            live: false,
+        }
+    }
+
+    /// Continue `message_id`, a saved reply that was cut off: the new
+    /// turn's thinking, text and tool calls go after what it holds, its
+    /// text is appended to the reply's content and its tokens added to the
+    /// count. The reply is kept even when the turn adds nothing.
+    pub async fn continuing(db: Database, message_id: impl Into<String>) -> anyhow::Result<Self> {
+        let message_id = message_id.into();
+        let message = db
+            .get_message(&message_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Message {message_id} is not a live message"))?;
+        if message.sender_type == "user" {
+            anyhow::bail!("Message {message_id} is a user message, not a reply");
+        }
+        let steps = db.message_steps(&message_id).await?;
+        let mut recorder = Self::new(db, message_id);
+        recorder.conversation_id = message.conversation_id.clone();
+        let mut order = ProcessOrder {
+            has_tool_calls: !steps.tool_calls.is_empty(),
+            thinking: steps.thinking.clone(),
+            blocks: steps.content_blocks.clone(),
+            ..ProcessOrder::default()
+        };
+        order.next = steps
+            .thinking
+            .iter()
+            .chain(&steps.content_blocks)
+            .map(|s| s.display_order)
+            .chain(steps.tool_calls.iter().map(|c| c.display_order))
+            .max()
+            .map_or(0, |max| max + 1);
+        // A reply without tool calls keeps its text only as content. Should
+        // the continuation call a tool, that text becomes the first block,
+        // before the new steps.
+        if !order.has_tool_calls && !message.content.trim().is_empty() {
+            order.blocks.push(ProcessSegment {
+                id: Uuid::now_v7().to_string(),
+                content: message.content.clone(),
+                display_order: order.next,
+            });
+            order.next += 1;
+        }
+        recorder.order = order;
+        recorder.prior = Some(PriorReply {
+            content: message.content,
+            tokens: message.tokens,
+            tool_calls: steps.tool_calls.len(),
+        });
+        recorder.tools = steps.tool_calls;
+        Ok(recorder)
+    }
+
+    /// The seam after the text a continued reply ends with, to fix how the
+    /// continuation's text joins it
+    /// ([`super::continuation_seam::ContinuationSeam`]). `None` for a new
+    /// reply, or one whose last step is not text (a tool call).
+    pub fn continuation_seam(&self) -> Option<super::continuation_seam::ContinuationSeam> {
+        let prior = self.prior.as_ref()?;
+        let last_block = self.order.blocks.iter().max_by_key(|b| b.display_order)?;
+        let last_tool = self.tools.iter().map(|c| c.display_order).max();
+        if last_tool.is_some_and(|tool| tool > last_block.display_order) {
+            return None;
+        }
+        // The content holds all the reply's text, untrimmed: its end is
+        // where the continuation's text goes.
+        super::continuation_seam::ContinuationSeam::after(&prior.content)
+    }
+
+    /// The host, not the user, ended the turn: a stop is saved as
+    /// [`ReplyOutcome::Interrupted`], so the reply can be continued.
+    pub fn mark_system_stop(&mut self) {
+        self.system_stop = true;
+    }
+
+    /// The reply's content: what it held before this turn, then `text`.
+    fn joined(&self, text: &str) -> String {
+        match &self.prior {
+            Some(prior) => format!("{}{text}", prior.content),
+            None => text.to_string(),
         }
     }
 
@@ -283,23 +461,29 @@ impl TurnRecorder {
                     | TurnEvent::ToolCallQueued { .. }
                     | TurnEvent::Image { .. }
             )
-        ) {
-            self.ensure_row().await;
+        ) && self.ensure_row().await
+        {
+            self.mark_live().await;
         }
         match event {
             RequestEvent::Turn(TurnEvent::TextDelta { text }) => {
                 self.text.push_str(text);
                 self.order.on_text(text);
-                if self.text.len() - self.saved_text >= SAVE_EVERY_CHARS {
+                if due(self.text.len() - self.saved_text, self.saved_text_at) {
                     self.saved_text = self.text.len();
-                    self.save_content(&self.text.clone(), None).await;
+                    self.saved_text_at = std::time::Instant::now();
+                    self.save_content(&self.joined(&self.text), None).await;
                 }
             }
             RequestEvent::Turn(TurnEvent::ReasoningDelta { text }) => {
                 self.reasoning.push_str(text);
                 self.order.on_reasoning(text);
-                if self.reasoning.len() - self.saved_reasoning >= SAVE_EVERY_CHARS {
+                if due(
+                    self.reasoning.len() - self.saved_reasoning,
+                    self.saved_reasoning_at,
+                ) {
                     self.saved_reasoning = self.reasoning.len();
+                    self.saved_reasoning_at = std::time::Instant::now();
                     self.save_process_text(false).await;
                 }
             }
@@ -375,15 +559,55 @@ impl TurnRecorder {
     /// Write the reply's final state. Calls still open end `cancelled`
     /// after a stop and `error` when the turn failed.
     pub async fn finish(mut self, end: TurnEnd<'_>) -> RecordedReply {
+        let saved = self.finish_reply(end).await;
+        // The ending replaced `running` (or the row is gone): the reply is
+        // no longer this process's to sweep. Kept listed when the ending
+        // failed to save, so the next launch marks it interrupted.
+        if self.live
+            && saved.1
+            && let Err(error) = self.db.release_live_reply(&self.message_id).await
+        {
+            tracing::warn!(
+                "📝 [recorder] Releasing {} failed: {error:#}",
+                self.message_id
+            );
+        }
+        saved.0
+    }
+
+    /// [`Self::finish`]'s writes; also whether the ending was saved.
+    async fn finish_reply(&mut self, end: TurnEnd<'_>) -> (RecordedReply, bool) {
         let result = match end {
             TurnEnd::Settled(result) => Some(result),
             TurnEnd::Failed | TurnEnd::Stopped => None,
         };
         let parsed = crate::thinking::parse_thinking_content(&self.text);
-        let content = result
+        let from_result = result
             .map(|r| r.content.clone())
-            .filter(|c| !c.trim().is_empty())
-            .unwrap_or(parsed.content);
+            .filter(|c| !c.trim().is_empty());
+        let content = match (&self.prior, from_result) {
+            // A continuation's streamed text went through its seam; the
+            // result's text did not, so it would undo the join.
+            // Its leading space is part of the join: keep the text untrimmed.
+            (Some(_), _) if !parsed.content.trim().is_empty() => {
+                if parsed.thinking_content.is_some() {
+                    parsed.content
+                } else {
+                    self.text.clone()
+                }
+            }
+            (Some(prior), Some(text)) => {
+                match super::continuation_seam::ContinuationSeam::after(&prior.content) {
+                    Some(mut seam) => {
+                        let mut joined = seam.push(&text);
+                        joined.push_str(&seam.flush());
+                        joined
+                    }
+                    None => text,
+                }
+            }
+            (_, from_result) => from_result.unwrap_or(parsed.content),
+        };
         let reasoning = result
             .and_then(|r| r.reasoning.clone())
             .or_else(|| (!self.reasoning.trim().is_empty()).then(|| self.reasoning.clone()))
@@ -406,16 +630,36 @@ impl TurnRecorder {
 
         let has_output = !content.trim().is_empty()
             || reasoning.as_deref().is_some_and(|r| !r.trim().is_empty())
-            || !self.tools.is_empty()
+            || self.tools.len() > self.prior.as_ref().map_or(0, |p| p.tool_calls)
             || !self.images.is_empty();
+        if !has_output && self.prior.is_some() {
+            // A continuation that added nothing leaves the reply as it was,
+            // still cut off.
+            let outcome =
+                ReplyOutcome::of(end, self.system_stop).or(Some(ReplyOutcome::Interrupted));
+            let saved = self.save_outcome(outcome).await;
+            self.notify().await;
+            return (
+                RecordedReply {
+                    discarded: false,
+                    tokens: self.prior.as_ref().and_then(|p| p.tokens),
+                    images: Vec::new(),
+                    error: None,
+                },
+                saved,
+            );
+        }
         if !has_output {
             self.discard().await;
-            return RecordedReply {
-                discarded: true,
-                tokens: None,
-                images: Vec::new(),
-                error: None,
-            };
+            return (
+                RecordedReply {
+                    discarded: true,
+                    tokens: None,
+                    images: Vec::new(),
+                    error: None,
+                },
+                true,
+            );
         }
 
         // Output that arrived only with the result (a provider that does
@@ -435,6 +679,11 @@ impl TurnRecorder {
             .map(|r| r.usage.input_tokens + r.usage.output_tokens)
             .filter(|t| *t > 0)
             .map(|t| i64::try_from(t).unwrap_or(i64::MAX));
+        // A continuation's count covers both turns.
+        let tokens = match self.prior.as_ref().and_then(|p| p.tokens) {
+            Some(prior) => Some(prior.saturating_add(tokens.unwrap_or(0))),
+            None => tokens,
+        };
         if self.pending.is_some() {
             let error = self
                 .row_error
@@ -444,12 +693,15 @@ impl TurnRecorder {
                 "📝 [recorder] Reply {} was not saved: {error}",
                 self.message_id
             );
-            return RecordedReply {
-                discarded: false,
-                tokens,
-                images: std::mem::take(&mut self.images),
-                error: Some(error),
-            };
+            return (
+                RecordedReply {
+                    discarded: false,
+                    tokens,
+                    images: std::mem::take(&mut self.images),
+                    error: Some(error),
+                },
+                true,
+            );
         }
         let cancelled = match end {
             TurnEnd::Settled(result) => result.cancelled,
@@ -465,8 +717,12 @@ impl TurnRecorder {
             self.save_tool(&call).await;
         }
 
+        let content = self.joined(&content);
         self.save_content(&content, tokens).await;
         self.save_process_text(true).await;
+        let saved = self
+            .save_outcome(ReplyOutcome::of(end, self.system_stop))
+            .await;
         if let Err(error) = self.db.restamp_message(&self.message_id, None).await {
             tracing::warn!(
                 "📝 [recorder] Restamping {} failed: {error:#}",
@@ -474,12 +730,15 @@ impl TurnRecorder {
             );
         }
         self.notify().await;
-        RecordedReply {
-            discarded: false,
-            tokens,
-            images: std::mem::take(&mut self.images),
-            error: None,
-        }
+        (
+            RecordedReply {
+                discarded: false,
+                tokens,
+                images: std::mem::take(&mut self.images),
+                error: None,
+            },
+            saved,
+        )
     }
 
     /// The row of the call the turn reports as `id`.
@@ -525,6 +784,43 @@ impl TurnRecorder {
             Err(error) => {
                 tracing::warn!("📝 [recorder] Saving {} failed: {error:#}", self.message_id)
             }
+        }
+    }
+
+    /// Save how the turn ended; `false` when the write failed.
+    async fn save_outcome(&self, outcome: Option<ReplyOutcome>) -> bool {
+        if self.pending.is_some() {
+            return true;
+        }
+        match self
+            .db
+            .set_message_outcome(&self.message_id, outcome.map(ReplyOutcome::as_str))
+            .await
+        {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    "📝 [recorder] Saving the outcome of {} failed: {error:#}",
+                    self.message_id
+                );
+                false
+            }
+        }
+    }
+
+    /// On the first output with the row written: mark the reply `running`
+    /// and list it as this process's, so a process killed mid-turn leaves
+    /// it for the next launch to mark interrupted.
+    async fn mark_live(&mut self) {
+        if self.live {
+            return;
+        }
+        match self.db.track_live_reply(&self.message_id).await {
+            Ok(()) => self.live = true,
+            Err(error) => tracing::warn!(
+                "📝 [recorder] Marking {} as running failed: {error:#}",
+                self.message_id
+            ),
         }
     }
 

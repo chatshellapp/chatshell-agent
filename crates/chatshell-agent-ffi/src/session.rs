@@ -1006,6 +1006,13 @@ impl TurnHandle {
         self.inner.cancel();
     }
 
+    /// Stop the turn for the app's own reasons (background time ran out,
+    /// the app is going away), not the user's: like `cancel`, but a
+    /// recorded reply is saved as interrupted, so it can be continued.
+    pub fn interrupt(&self) {
+        self.inner.interrupt();
+    }
+
     pub fn is_finished(&self) -> bool {
         self.inner.is_finished()
     }

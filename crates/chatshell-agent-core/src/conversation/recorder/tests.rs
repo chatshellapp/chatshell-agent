@@ -13,9 +13,16 @@ struct Fixture {
 
 async fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::new(dir.path().join("t.db").to_str().unwrap())
-        .await
-        .unwrap();
+    let path = dir.path().join("t.db");
+    let mut f = fixture_at(&path).await;
+    f._dir = dir;
+    f
+}
+
+/// A fixture on the store at `path` (its directory belongs to the caller).
+async fn fixture_at(path: &std::path::Path) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::new(path.to_str().unwrap()).await.unwrap();
     let conversation = db
         .create_conversation(CreateConversationRequest {
             id: None,
@@ -692,4 +699,316 @@ async fn a_reply_row_that_fails_until_the_end_is_written_by_the_final_attempts()
         f.db.get_message(&reply.id).await.unwrap().unwrap().content,
         "Hello"
     );
+}
+
+async fn outcome_of(f: &Fixture) -> Option<String> {
+    f.db.get_message(&f.reply_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .outcome
+}
+
+#[tokio::test]
+async fn a_reply_that_did_not_complete_records_how_it_ended() {
+    let cases: [(TurnResult, Option<&str>); 4] = [
+        (result("done"), None),
+        (
+            TurnResult {
+                interrupted: Some("connection reset".into()),
+                ..result("half")
+            },
+            Some("interrupted"),
+        ),
+        (
+            TurnResult {
+                output_limited: true,
+                ..result("long")
+            },
+            Some("output_limited"),
+        ),
+        (
+            TurnResult {
+                cancelled: true,
+                ..result("stop")
+            },
+            Some("stopped"),
+        ),
+    ];
+    for (settled, expected) in cases {
+        let f = fixture().await;
+        run(&f, &[text(&settled.content)], Some(&settled)).await;
+        assert_eq!(outcome_of(&f).await.as_deref(), expected, "{settled:?}");
+    }
+
+    // A failure after output is an interruption.
+    let f = fixture().await;
+    run(&f, &[text("partial")], None).await;
+    assert_eq!(outcome_of(&f).await.as_deref(), Some("interrupted"));
+}
+
+#[tokio::test]
+async fn a_stop_the_host_made_is_saved_as_an_interruption() {
+    let f = fixture().await;
+    let mut recorder = TurnRecorder::new(f.db.clone(), &f.reply_id);
+    recorder.record(&text("partial")).await;
+    recorder.mark_system_stop();
+    recorder.finish(TurnEnd::Stopped).await;
+    assert_eq!(outcome_of(&f).await.as_deref(), Some("interrupted"));
+}
+
+/// A reply cut off after a finished tool call and some text.
+async fn cut_off_reply(f: &Fixture) {
+    let interrupted = TurnResult {
+        interrupted: Some("connection reset".into()),
+        ..result("Searching. Found the ")
+    };
+    run(
+        f,
+        &[
+            text("Searching. "),
+            queued("t1"),
+            completed("t1", "results"),
+            text("Found the "),
+        ],
+        Some(&interrupted),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_continuation_appends_after_what_the_reply_held() {
+    let f = fixture().await;
+    cut_off_reply(&f).await;
+    let (_, blocks_before) = f.db.reply_process_text(&f.reply_id).await.unwrap();
+    let last_order = blocks_before.iter().map(|b| b.display_order).max().unwrap();
+
+    let mut recorder = TurnRecorder::continuing(f.db.clone(), &f.reply_id)
+        .await
+        .unwrap();
+    for event in [
+        text("answer. "),
+        queued("t2"),
+        completed("t2", "more"),
+        text("Done."),
+    ] {
+        recorder.record(&event).await;
+    }
+    let recorded = recorder
+        .finish(TurnEnd::Settled(&result("answer. Done.")))
+        .await;
+
+    assert!(!recorded.discarded);
+    assert_eq!(recorded.tokens, Some(30), "both turns' tokens");
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    assert_eq!(message.content, "Searching. Found the answer. Done.");
+    assert_eq!(message.outcome, None, "the continuation completed it");
+
+    let calls = f.db.reply_tool_calls(&f.reply_id).await.unwrap();
+    assert_eq!(calls.len(), 2, "the first call is kept");
+    assert_eq!(calls[0].tool_output.as_deref(), Some("results"));
+    assert!(calls[1].display_order > last_order, "new steps go after");
+    let (_, blocks) = f.db.reply_process_text(&f.reply_id).await.unwrap();
+    let texts: Vec<&str> = blocks.iter().map(|b| b.content.as_str()).collect();
+    assert_eq!(texts, ["Searching.", "Found the", "answer.", "Done."]);
+    let mut orders: Vec<i32> = blocks.iter().map(|b| b.display_order).collect();
+    orders.extend(calls.iter().map(|c| c.display_order));
+    let count = orders.len();
+    orders.sort();
+    orders.dedup();
+    assert_eq!(orders.len(), count, "one order sequence, no collisions");
+}
+
+#[tokio::test]
+async fn a_text_reply_continued_with_a_tool_keeps_its_text_first() {
+    let f = fixture().await;
+    let limited = TurnResult {
+        output_limited: true,
+        ..result("Part one")
+    };
+    run(&f, &[text("Part one")], Some(&limited)).await;
+    assert_eq!(outcome_of(&f).await.as_deref(), Some("output_limited"));
+
+    let mut recorder = TurnRecorder::continuing(f.db.clone(), &f.reply_id)
+        .await
+        .unwrap();
+    for event in [queued("t1"), completed("t1", "r"), text(" and two")] {
+        recorder.record(&event).await;
+    }
+    recorder.finish(TurnEnd::Settled(&result(" and two"))).await;
+
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    assert_eq!(message.content, "Part one and two");
+    let (_, blocks) = f.db.reply_process_text(&f.reply_id).await.unwrap();
+    let calls = f.db.reply_tool_calls(&f.reply_id).await.unwrap();
+    assert_eq!(blocks[0].content, "Part one");
+    assert!(blocks[0].display_order < calls[0].display_order);
+    assert_eq!(blocks.last().unwrap().content.trim(), "and two");
+}
+
+#[tokio::test]
+async fn a_continuation_that_adds_nothing_keeps_the_reply_cut_off() {
+    let f = fixture().await;
+    cut_off_reply(&f).await;
+
+    let recorder = TurnRecorder::continuing(f.db.clone(), &f.reply_id)
+        .await
+        .unwrap();
+    let recorded = recorder.finish(TurnEnd::Failed).await;
+
+    assert!(!recorded.discarded);
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    assert_eq!(message.content, "Searching. Found the ");
+    assert_eq!(message.outcome.as_deref(), Some("interrupted"));
+    assert_eq!(f.db.reply_tool_calls(&f.reply_id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_continuation_joins_the_text_the_reply_ends_with() {
+    let f = fixture().await;
+    cut_off_reply(&f).await;
+    let recorder = TurnRecorder::continuing(f.db.clone(), &f.reply_id)
+        .await
+        .unwrap();
+    let mut seam = recorder
+        .continuation_seam()
+        .expect("the reply ends on text");
+    // The seam is after "Searching. Found the ": a repeat of the words
+    // after the tool call goes, the ellipsis too.
+    assert_eq!(seam.push("...Searching. Found the answer."), "answer.");
+}
+
+#[tokio::test]
+async fn a_continuation_saves_its_joined_text_not_the_results() {
+    let f = fixture().await;
+    run(&f, &[text("Dawn was not")], Some(&result("Dawn was not"))).await;
+
+    // The session streams the seam's fixed text; the result still holds
+    // the model's own.
+    let mut recorder = TurnRecorder::continuing(f.db.clone(), &f.reply_id)
+        .await
+        .unwrap();
+    recorder.record(&text(" the moment.")).await;
+    recorder
+        .finish(TurnEnd::Settled(&result("the moment.")))
+        .await;
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    assert_eq!(message.content, "Dawn was not the moment.");
+
+    // Text that came only with the result is joined the same way.
+    let f = fixture().await;
+    run(&f, &[text("Dawn was not")], Some(&result("Dawn was not"))).await;
+    let recorder = TurnRecorder::continuing(f.db.clone(), &f.reply_id)
+        .await
+        .unwrap();
+    recorder
+        .finish(TurnEnd::Settled(&result("...the moment.")))
+        .await;
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    assert_eq!(message.content, "Dawn was not the moment.");
+}
+
+#[tokio::test]
+async fn a_reply_ending_on_a_tool_call_has_no_seam() {
+    let f = fixture().await;
+    run(&f, &[text("Looking. "), queued("t1")], None).await;
+    let recorder = TurnRecorder::continuing(f.db.clone(), &f.reply_id)
+        .await
+        .unwrap();
+    assert!(recorder.continuation_seam().is_none());
+
+    let new = TurnRecorder::new(f.db.clone(), "unsaved");
+    assert!(
+        new.continuation_seam().is_none(),
+        "a new reply joins nothing"
+    );
+}
+
+#[tokio::test]
+async fn text_is_saved_after_a_pause_however_little_it_grew() {
+    let f = fixture().await;
+    let mut recorder = TurnRecorder::new(f.db.clone(), &f.reply_id);
+    recorder.record(&text("Hi")).await;
+    tokio::time::sleep(SAVE_EVERY).await;
+    recorder.record(&text(" there")).await;
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    assert_eq!(message.content, "Hi there");
+}
+
+#[tokio::test]
+async fn only_a_reply_can_be_continued() {
+    let f = fixture().await;
+    let reply = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    let user_id = reply.parent_id.unwrap();
+    assert!(
+        TurnRecorder::continuing(f.db.clone(), &user_id)
+            .await
+            .is_err()
+    );
+    assert!(
+        TurnRecorder::continuing(f.db.clone(), "missing")
+            .await
+            .is_err()
+    );
+}
+
+async fn live_count(db: &Database) -> i64 {
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM live_replies")
+        .fetch_one(db.local_pool())
+        .await
+        .unwrap();
+    count
+}
+
+#[tokio::test]
+async fn a_reply_is_running_while_its_turn_writes_it() {
+    let f = fixture().await;
+    let mut recorder = TurnRecorder::new(f.db.clone(), &f.reply_id);
+    recorder.record(&text("partial")).await;
+    assert_eq!(outcome_of(&f).await.as_deref(), Some("running"));
+    assert_eq!(live_count(&f.db).await, 1);
+
+    recorder.finish(TurnEnd::Settled(&result("partial"))).await;
+    assert_eq!(outcome_of(&f).await, None);
+    assert_eq!(live_count(&f.db).await, 0);
+}
+
+#[tokio::test]
+async fn a_turn_killed_mid_reply_is_interrupted_at_the_next_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let f = fixture_at(&path).await;
+    let mut recorder = TurnRecorder::new(f.db.clone(), &f.reply_id);
+    recorder.record(&text("Half of the ")).await;
+    recorder
+        .record(&text(&"answer ".repeat(SAVE_EVERY_CHARS)))
+        .await;
+    // The process dies here: `finish` never runs.
+    drop(recorder);
+    let reply_id = f.reply_id.clone();
+    drop(f);
+
+    let db = Database::new(path.to_str().unwrap()).await.unwrap();
+    let message = db.get_message(&reply_id).await.unwrap().unwrap();
+    assert_eq!(message.outcome.as_deref(), Some("interrupted"));
+    assert!(message.content.starts_with("Half of the "), "{message:?}");
+    assert_eq!(live_count(&db).await, 0);
+}
+
+#[tokio::test]
+async fn a_continuation_killed_before_any_output_stays_interrupted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let f = fixture_at(&path).await;
+    cut_off_reply(&f).await;
+    let recorder = TurnRecorder::continuing(f.db.clone(), &f.reply_id)
+        .await
+        .unwrap();
+    drop(recorder);
+    let reply_id = f.reply_id.clone();
+    drop(f);
+
+    let db = Database::new(path.to_str().unwrap()).await.unwrap();
+    let message = db.get_message(&reply_id).await.unwrap().unwrap();
+    assert_eq!(message.outcome.as_deref(), Some("interrupted"));
 }

@@ -16,6 +16,7 @@ mod conversations;
 mod fetch_results;
 pub mod keys;
 pub mod library_rows;
+pub mod live_replies;
 pub mod message_files;
 mod messages;
 mod model_parameter_presets;
@@ -70,6 +71,9 @@ pub struct Database {
     /// (input and translation history). A separate file, so it is never part
     /// of the snapshot.
     local_pool: Arc<SqlitePool>,
+    /// This process, as the owner of the replies it streams
+    /// ([`live_replies`]).
+    live: Arc<live_replies::LiveOwner>,
 }
 
 /// Path of the device-local database that accompanies `db_path`:
@@ -108,9 +112,10 @@ impl Database {
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("invalid local database path"))?;
 
-        let db = Database {
+        let mut db = Database {
             pool: Arc::new(open_pool(db_path).await?),
             local_pool: Arc::new(open_pool(local_path).await?),
+            live: Arc::new(live_replies::LiveOwner::detached()),
         };
 
         // A file without tables is a new install (an adopted or existing
@@ -129,6 +134,10 @@ impl Database {
             db.seed_default_permission_mode().await?;
         }
         schema::init_local_schema(&db.local_pool).await?;
+        // Before any turn starts: replies a dead process left running
+        // become `interrupted`.
+        db.start_live_replies(&live_replies::live_dir(Path::new(db_path)))
+            .await?;
 
         // Secrets in the store are sealed with the key the host installed
         // (`keys::install`) before opening it.

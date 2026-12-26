@@ -136,6 +136,14 @@ pub enum ReasoningLevel {
     High,
 }
 
+/// Whether a turn's error message says the connection failed (dropped,
+/// timed out, no network) rather than the provider refusing the request:
+/// the reply can be continued once the connection is back.
+#[uniffi::export]
+pub fn is_connection_error(error: String) -> bool {
+    chatshell_agent_core::conversation::is_connection_error(&error)
+}
+
 /// The levels a conversation's reasoning picker offers for `model_id` on
 /// `provider_type` (with the user's `api_style` pick), least reasoning
 /// first; empty hides the picker. `supports_reasoning` is the capability

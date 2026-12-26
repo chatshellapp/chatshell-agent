@@ -139,7 +139,8 @@ impl Database {
 
     pub async fn get_message(&self, id: &str) -> Result<Option<Message>> {
         let row = sqlx::query(
-            "SELECT id, conversation_id, parent_id, sender_type, sender_id, content, tokens, created_at
+            "SELECT id, conversation_id, parent_id, sender_type, sender_id, content, tokens,
+                    created_at, outcome
              FROM messages WHERE id = ? AND deleted_at IS NULL",
         )
         .bind(id)
@@ -156,6 +157,7 @@ impl Database {
                 content: row.get("content"),
                 tokens: row.get("tokens"),
                 created_at: row.get("created_at"),
+                outcome: row.get("outcome"),
             })),
             None => Ok(None),
         }
@@ -199,7 +201,7 @@ impl Database {
                  WHERE m.deleted_at IS NULL AND chain.depth < {MAX_TREE_DEPTH}
              )
              SELECT msg.id, msg.conversation_id, msg.parent_id, msg.sender_type,
-                    msg.sender_id, msg.content, msg.tokens, msg.created_at
+                    msg.sender_id, msg.content, msg.tokens, msg.created_at, msg.outcome
              FROM messages msg JOIN chain ON msg.id = chain.id
              ORDER BY chain.depth DESC, msg.created_at ASC, msg.id ASC",
         ))
@@ -218,6 +220,7 @@ impl Database {
                 content: row.get("content"),
                 tokens: row.get("tokens"),
                 created_at: row.get("created_at"),
+                outcome: row.get("outcome"),
             })
             .collect();
 
@@ -507,6 +510,22 @@ impl Database {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Record how a reply's turn ended when it did not complete
+    /// ([`crate::conversation::recorder::ReplyOutcome`]); `None` marks it
+    /// complete. Stamps `updated_at` so the change syncs.
+    pub async fn set_message_outcome(&self, id: &str, outcome: Option<&str>) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE messages SET outcome = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(outcome)
+        .bind(&now)
+        .bind(id)
+        .execute(self.pool.as_ref())
+        .await?;
         Ok(())
     }
 
