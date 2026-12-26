@@ -65,6 +65,10 @@ const ROW_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20
 /// Text grown by this much since the last save is saved again.
 const SAVE_EVERY_CHARS: usize = 256;
 
+/// Text not saved for this long is saved with the next delta, however
+/// little it grew: a process killed mid-reply loses at most this much.
+const SAVE_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The prefix of a tool output that reports a failed call (how every tool
 /// reports an in-band failure).
 const TOOL_ERROR_PREFIX: &str = "Error:";
@@ -190,6 +194,12 @@ impl ProcessOrder {
     }
 }
 
+/// Whether text grown by `unsaved` bytes since a save at `saved_at` is
+/// saved again now.
+fn due(unsaved: usize, saved_at: std::time::Instant) -> bool {
+    unsaved >= SAVE_EVERY_CHARS || (unsaved > 0 && saved_at.elapsed() >= SAVE_EVERY)
+}
+
 fn append(slot: &mut Option<ProcessSegment>, delta: &str) {
     if delta.is_empty() {
         return;
@@ -226,6 +236,9 @@ pub struct TurnRecorder {
     reasoning: String,
     saved_text: usize,
     saved_reasoning: usize,
+    /// When the text and the thinking were last saved.
+    saved_text_at: std::time::Instant,
+    saved_reasoning_at: std::time::Instant,
     images: Vec<String>,
     /// What the reply held before this turn, when the turn continues it.
     prior: Option<PriorReply>,
@@ -315,6 +328,8 @@ impl TurnRecorder {
             reasoning: String::new(),
             saved_text: 0,
             saved_reasoning: 0,
+            saved_text_at: std::time::Instant::now(),
+            saved_reasoning_at: std::time::Instant::now(),
             images: Vec::new(),
             prior: None,
             system_stop: false,
@@ -371,6 +386,22 @@ impl TurnRecorder {
         });
         recorder.tools = steps.tool_calls;
         Ok(recorder)
+    }
+
+    /// The seam after the text a continued reply ends with, to fix how the
+    /// continuation's text joins it
+    /// ([`super::continuation_seam::ContinuationSeam`]). `None` for a new
+    /// reply, or one whose last step is not text (a tool call).
+    pub fn continuation_seam(&self) -> Option<super::continuation_seam::ContinuationSeam> {
+        let prior = self.prior.as_ref()?;
+        let last_block = self.order.blocks.iter().max_by_key(|b| b.display_order)?;
+        let last_tool = self.tools.iter().map(|c| c.display_order).max();
+        if last_tool.is_some_and(|tool| tool > last_block.display_order) {
+            return None;
+        }
+        // The content holds all the reply's text, untrimmed: its end is
+        // where the continuation's text goes.
+        super::continuation_seam::ContinuationSeam::after(&prior.content)
     }
 
     /// The host, not the user, ended the turn: a stop is saved as
@@ -438,16 +469,21 @@ impl TurnRecorder {
             RequestEvent::Turn(TurnEvent::TextDelta { text }) => {
                 self.text.push_str(text);
                 self.order.on_text(text);
-                if self.text.len() - self.saved_text >= SAVE_EVERY_CHARS {
+                if due(self.text.len() - self.saved_text, self.saved_text_at) {
                     self.saved_text = self.text.len();
+                    self.saved_text_at = std::time::Instant::now();
                     self.save_content(&self.joined(&self.text), None).await;
                 }
             }
             RequestEvent::Turn(TurnEvent::ReasoningDelta { text }) => {
                 self.reasoning.push_str(text);
                 self.order.on_reasoning(text);
-                if self.reasoning.len() - self.saved_reasoning >= SAVE_EVERY_CHARS {
+                if due(
+                    self.reasoning.len() - self.saved_reasoning,
+                    self.saved_reasoning_at,
+                ) {
                     self.saved_reasoning = self.reasoning.len();
+                    self.saved_reasoning_at = std::time::Instant::now();
                     self.save_process_text(false).await;
                 }
             }

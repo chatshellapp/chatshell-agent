@@ -134,6 +134,7 @@ impl Database {
         }
         match self.sweep_interrupted_replies(dir).await {
             Ok(0) => {}
+            Ok(1) => tracing::info!("Marked 1 cut-off reply as interrupted"),
             Ok(count) => tracing::info!("Marked {count} cut-off replies as interrupted"),
             // A failed sweep leaves the list for the next launch and must
             // not block startup.

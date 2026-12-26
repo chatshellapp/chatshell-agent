@@ -864,6 +864,48 @@ async fn a_continuation_that_adds_nothing_keeps_the_reply_cut_off() {
 }
 
 #[tokio::test]
+async fn a_continuation_joins_the_text_the_reply_ends_with() {
+    let f = fixture().await;
+    cut_off_reply(&f).await;
+    let recorder = TurnRecorder::continuing(f.db.clone(), &f.reply_id)
+        .await
+        .unwrap();
+    let mut seam = recorder
+        .continuation_seam()
+        .expect("the reply ends on text");
+    // The seam is after "Searching. Found the ": a repeat of the words
+    // after the tool call goes, the ellipsis too.
+    assert_eq!(seam.push("...Searching. Found the answer."), "answer.");
+}
+
+#[tokio::test]
+async fn a_reply_ending_on_a_tool_call_has_no_seam() {
+    let f = fixture().await;
+    run(&f, &[text("Looking. "), queued("t1")], None).await;
+    let recorder = TurnRecorder::continuing(f.db.clone(), &f.reply_id)
+        .await
+        .unwrap();
+    assert!(recorder.continuation_seam().is_none());
+
+    let new = TurnRecorder::new(f.db.clone(), "unsaved");
+    assert!(
+        new.continuation_seam().is_none(),
+        "a new reply joins nothing"
+    );
+}
+
+#[tokio::test]
+async fn text_is_saved_after_a_pause_however_little_it_grew() {
+    let f = fixture().await;
+    let mut recorder = TurnRecorder::new(f.db.clone(), &f.reply_id);
+    recorder.record(&text("Hi")).await;
+    tokio::time::sleep(SAVE_EVERY).await;
+    recorder.record(&text(" there")).await;
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    assert_eq!(message.content, "Hi there");
+}
+
+#[tokio::test]
 async fn only_a_reply_can_be_continued() {
     let f = fixture().await;
     let reply = f.db.get_message(&f.reply_id).await.unwrap().unwrap();

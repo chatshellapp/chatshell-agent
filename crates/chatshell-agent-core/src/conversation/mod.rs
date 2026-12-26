@@ -21,6 +21,7 @@
 //! on an answer rather than mid-task.
 
 pub mod ask_user;
+pub mod continuation_seam;
 pub mod limit;
 pub mod mcp;
 pub mod permission;
@@ -167,6 +168,40 @@ pub fn strip_internal_prefixes(error: &str) -> String {
         }
     }
     s.to_string()
+}
+
+/// Phrases of transport errors: the connection dropped, timed out or never
+/// reached the network, as opposed to the provider answering with an error.
+const CONNECTION_ERROR_PHRASES: &[&str] = &[
+    "error decoding response body",
+    "error reading a body from connection",
+    "error sending request",
+    "connection reset",
+    "connection aborted",
+    "connection closed",
+    "connection was lost",
+    "broken pipe",
+    "network is unreachable",
+    "network is down",
+    "not connected to the internet",
+    "internet connection appears to be offline",
+    "timed out",
+    "unexpected eof",
+    "end of file before message length reached",
+    "incomplete message",
+    "dns error",
+    "failed to lookup address",
+];
+
+/// Whether a turn's error message says the connection failed (dropped,
+/// timed out, no network) rather than the provider refusing the request.
+/// A reply cut off this way can simply be continued once the connection is
+/// back.
+pub fn is_connection_error(error: &str) -> bool {
+    let error = error.to_lowercase();
+    CONNECTION_ERROR_PHRASES
+        .iter()
+        .any(|phrase| error.contains(phrase))
 }
 
 /// Extract inline assistant images as data URLs, from the final aggregated

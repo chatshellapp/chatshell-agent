@@ -291,9 +291,10 @@ pub async fn continuation(db: &Database, reply_id: &str) -> anyhow::Result<Conti
             .outcome
             .as_deref()
             .and_then(crate::conversation::recorder::ReplyOutcome::parse);
+        let tail = last_text(db, &reply).await;
         out.messages.push(ChatMessage {
             role: MessageRole::User,
-            content: continuation_note(outcome),
+            content: continuation_note(outcome, tail.as_deref()),
             reasoning_content: None,
             images: Vec::new(),
             tool_calls: Vec::new(),
@@ -304,10 +305,36 @@ pub async fn continuation(db: &Database, reply_id: &str) -> anyhow::Result<Conti
     Ok(out)
 }
 
-/// The note a continuation ends with: why the turn stopped, to continue
-/// where it stopped without repeating, and to check an interrupted tool
-/// call's effect before running it again.
-pub fn continuation_note(outcome: Option<crate::conversation::recorder::ReplyOutcome>) -> String {
+/// The text a saved reply ends with, when its last step is text (not a
+/// tool call).
+async fn last_text(db: &Database, reply: &crate::store::models::Message) -> Option<String> {
+    let steps = db.message_steps(&reply.id).await.ok()?;
+    if steps.tool_calls.is_empty() {
+        return Some(reply.content.clone()).filter(|text| !text.trim().is_empty());
+    }
+    // The content holds all the text; it is the reply's end when the last
+    // step is text.
+    let last_tool = steps.tool_calls.iter().map(|c| c.display_order).max();
+    steps
+        .content_blocks
+        .iter()
+        .max_by_key(|b| b.display_order)
+        .filter(|b| last_tool.is_none_or(|tool| b.display_order > tool))
+        .map(|_| reply.content.clone())
+        .filter(|text| !text.trim().is_empty())
+}
+
+/// How much of the reply's last text the note quotes, in characters.
+const NOTE_TAIL_CHARS: usize = 160;
+
+/// The note a continuation ends with: why the turn stopped, where the text
+/// stopped (`tail`, the reply's last text, quoted from its end), to write
+/// only what comes next, and to check an interrupted tool call's effect
+/// before running it again.
+pub fn continuation_note(
+    outcome: Option<crate::conversation::recorder::ReplyOutcome>,
+    tail: Option<&str>,
+) -> String {
     use crate::conversation::recorder::ReplyOutcome;
     let cause = match outcome {
         Some(ReplyOutcome::OutputLimited) => {
@@ -327,6 +354,20 @@ pub fn continuation_note(outcome: Option<crate::conversation::recorder::ReplyOut
          marked as interrupted may or may not have run: check its effect before running it \
          again. If the request is already done, say so in one short line."
     );
+    if let Some(tail) = tail {
+        let start = tail
+            .char_indices()
+            .rev()
+            .nth(NOTE_TAIL_CHARS - 1)
+            .map_or(0, |(index, _)| index);
+        let quoted = &tail[start..];
+        let ellipsis = if start > 0 { "\u{2026}" } else { "" };
+        note.push_str(&format!(
+            " Your text so far ends with: \"{ellipsis}{quoted}\". Write only what comes next: \
+             do not start with an ellipsis or repeat those words. If the cut came mid-word, \
+             finish the word; otherwise start with the space or line break the text needs."
+        ));
+    }
     if outcome == Some(ReplyOutcome::OutputLimited) {
         note.push_str(" Break the remaining work into smaller pieces.");
     }
@@ -871,6 +912,17 @@ mod tests {
         assert!(note.starts_with("[ChatShell note, not a message from the user]"));
         assert!(note.contains("cut off"));
         assert!(note.contains("Do not repeat"));
+        assert!(note.contains("ends with: \"Once upon a\""), "{note}");
+    }
+
+    #[test]
+    fn the_note_quotes_only_the_end_of_a_long_reply() {
+        let tail = format!("{}the final words", "x".repeat(500));
+        let note = continuation_note(None, Some(&tail));
+        assert!(note.contains("\u{2026}"), "{note}");
+        assert!(note.contains("the final words\""), "{note}");
+        assert!(!note.contains(&"x".repeat(200)), "{note}");
+        assert!(!continuation_note(None, None).contains("ends with"));
     }
 
     #[tokio::test]
@@ -914,11 +966,11 @@ mod tests {
     #[test]
     fn the_note_names_the_cause() {
         use crate::conversation::recorder::ReplyOutcome;
-        let limited = continuation_note(Some(ReplyOutcome::OutputLimited));
+        let limited = continuation_note(Some(ReplyOutcome::OutputLimited), None);
         assert!(limited.contains("output token limit"));
         assert!(limited.contains("smaller pieces"));
-        assert!(continuation_note(Some(ReplyOutcome::Stopped)).contains("stopped"));
-        assert!(!continuation_note(None).contains("smaller pieces"));
+        assert!(continuation_note(Some(ReplyOutcome::Stopped), None).contains("stopped"));
+        assert!(!continuation_note(None, None).contains("smaller pieces"));
     }
 
     #[tokio::test]

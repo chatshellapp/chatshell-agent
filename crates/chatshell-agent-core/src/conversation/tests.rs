@@ -918,3 +918,23 @@ async fn results_of_calls_run_together_arrive_in_call_order() {
         .collect();
     assert_eq!(completed, ["c1", "c2", "c3"]);
 }
+
+#[test]
+fn connection_errors_are_told_from_provider_errors() {
+    for error in [
+        "HttpError: Http client error: error decoding response body",
+        "ProviderError: error sending request for url (http://localhost:11434/api/chat)",
+        "Connection reset by peer (os error 54)",
+        "operation timed out",
+        "The Internet connection appears to be offline.",
+    ] {
+        assert!(is_connection_error(error), "{error}");
+    }
+    for error in [
+        "Invalid status code 401 Unauthorized: invalid api key",
+        "model 'gemma9' not found",
+        "Rate limit exceeded",
+    ] {
+        assert!(!is_connection_error(error), "{error}");
+    }
+}

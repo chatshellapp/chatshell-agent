@@ -292,6 +292,11 @@ impl Session {
         };
         let session_gate = self.gate.clone();
         let row_ids = recorder.as_ref().map(TurnRecorder::row_ids);
+        // A continuation's text is joined to the reply it continues.
+        let seam = recorder
+            .as_ref()
+            .and_then(TurnRecorder::continuation_seam)
+            .map(|seam| Arc::new(std::sync::Mutex::new(seam)));
         self.runtime.spawn(async move {
             // The recorder writes on its own task, in event order, so a slow
             // write never holds up the stream.
@@ -309,10 +314,20 @@ impl Session {
                 }
                 None => (None, None),
             };
-            let events: RequestObserver = {
+            let deliver: RequestObserver = {
                 let observer = observer.clone();
                 let record_tx = record_tx.clone();
+                Arc::new(move |event: RequestEvent| {
+                    if let Some(tx) = &record_tx {
+                        let _ = tx.send(Some(event.clone()));
+                    }
+                    observer(SessionEvent::Request(event))
+                })
+            };
+            let events: RequestObserver = {
+                let deliver = deliver.clone();
                 let row_ids = row_ids.clone();
+                let seam = seam.clone();
                 Arc::new(move |event: RequestEvent| {
                     let event = match &row_ids {
                         Some(ids) => ids.map_event(event),
@@ -322,10 +337,10 @@ impl Session {
                         Some(map) => map(event),
                         None => event,
                     };
-                    if let Some(tx) = &record_tx {
-                        let _ = tx.send(Some(event.clone()));
+                    match &seam {
+                        Some(seam) => through_seam(seam, event, &deliver),
+                        None => deliver(event),
                     }
-                    observer(SessionEvent::Request(event))
                 })
             };
             let emit_gate: Arc<dyn Fn(GateEvent) + Send + Sync> = {
@@ -357,6 +372,9 @@ impl Session {
             if let Some(conversation_id) = conversation_id {
                 session_gate.finish(&conversation_id, &|event| emit_gate(event));
             }
+            if let Some(seam) = &seam {
+                flush_seam(seam, &deliver);
+            }
             if let (Some(tx), Some(task)) = (record_tx, recording) {
                 let _ = tx.send(None);
                 match task.await {
@@ -383,6 +401,49 @@ impl Session {
             });
         });
         handle
+    }
+}
+
+/// Pass `event` through a continuation's seam: text deltas until the seam is
+/// behind are fixed (and may be held back); any other output first lets out
+/// what is held. Thinking passes by: it streams before the text.
+fn through_seam(
+    seam: &std::sync::Mutex<super::continuation_seam::ContinuationSeam>,
+    event: RequestEvent,
+    deliver: &RequestObserver,
+) {
+    let held = {
+        let mut seam = seam.lock().unwrap_or_else(|e| e.into_inner());
+        if seam.is_done() {
+            None
+        } else {
+            match &event {
+                RequestEvent::Turn(super::TurnEvent::TextDelta { text }) => {
+                    let text = seam.push(text);
+                    if !text.is_empty() {
+                        deliver(RequestEvent::Turn(super::TurnEvent::TextDelta { text }));
+                    }
+                    return;
+                }
+                RequestEvent::Turn(super::TurnEvent::ReasoningDelta { .. }) => None,
+                _ => Some(seam.flush()),
+            }
+        }
+    };
+    if let Some(text) = held.filter(|text| !text.is_empty()) {
+        deliver(RequestEvent::Turn(super::TurnEvent::TextDelta { text }));
+    }
+    deliver(event)
+}
+
+/// The turn is over: what the seam still holds goes out.
+fn flush_seam(
+    seam: &std::sync::Mutex<super::continuation_seam::ContinuationSeam>,
+    deliver: &RequestObserver,
+) {
+    let text = seam.lock().unwrap_or_else(|e| e.into_inner()).flush();
+    if !text.is_empty() {
+        deliver(RequestEvent::Turn(super::TurnEvent::TextDelta { text }));
     }
 }
 
