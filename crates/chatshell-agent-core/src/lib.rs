@@ -27,6 +27,7 @@ pub mod judgment;
 pub mod language_detect;
 pub mod link_attachments;
 pub mod login_env;
+pub mod markdown_chunks;
 pub mod markdown_math;
 pub mod mcp;
 pub mod mermaid_theme;
