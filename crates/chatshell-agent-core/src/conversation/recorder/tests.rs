@@ -13,9 +13,16 @@ struct Fixture {
 
 async fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::new(dir.path().join("t.db").to_str().unwrap())
-        .await
-        .unwrap();
+    let path = dir.path().join("t.db");
+    let mut f = fixture_at(&path).await;
+    f._dir = dir;
+    f
+}
+
+/// A fixture on the store at `path` (its directory belongs to the caller).
+async fn fixture_at(path: &std::path::Path) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::new(path.to_str().unwrap()).await.unwrap();
     let conversation = db
         .create_conversation(CreateConversationRequest {
             id: None,
@@ -871,4 +878,65 @@ async fn only_a_reply_can_be_continued() {
             .await
             .is_err()
     );
+}
+
+async fn live_count(db: &Database) -> i64 {
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM live_replies")
+        .fetch_one(db.local_pool())
+        .await
+        .unwrap();
+    count
+}
+
+#[tokio::test]
+async fn a_reply_is_running_while_its_turn_writes_it() {
+    let f = fixture().await;
+    let mut recorder = TurnRecorder::new(f.db.clone(), &f.reply_id);
+    recorder.record(&text("partial")).await;
+    assert_eq!(outcome_of(&f).await.as_deref(), Some("running"));
+    assert_eq!(live_count(&f.db).await, 1);
+
+    recorder.finish(TurnEnd::Settled(&result("partial"))).await;
+    assert_eq!(outcome_of(&f).await, None);
+    assert_eq!(live_count(&f.db).await, 0);
+}
+
+#[tokio::test]
+async fn a_turn_killed_mid_reply_is_interrupted_at_the_next_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let f = fixture_at(&path).await;
+    let mut recorder = TurnRecorder::new(f.db.clone(), &f.reply_id);
+    recorder.record(&text("Half of the ")).await;
+    recorder
+        .record(&text(&"answer ".repeat(SAVE_EVERY_CHARS)))
+        .await;
+    // The process dies here: `finish` never runs.
+    drop(recorder);
+    let reply_id = f.reply_id.clone();
+    drop(f);
+
+    let db = Database::new(path.to_str().unwrap()).await.unwrap();
+    let message = db.get_message(&reply_id).await.unwrap().unwrap();
+    assert_eq!(message.outcome.as_deref(), Some("interrupted"));
+    assert!(message.content.starts_with("Half of the "), "{message:?}");
+    assert_eq!(live_count(&db).await, 0);
+}
+
+#[tokio::test]
+async fn a_continuation_killed_before_any_output_stays_interrupted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let f = fixture_at(&path).await;
+    cut_off_reply(&f).await;
+    let recorder = TurnRecorder::continuing(f.db.clone(), &f.reply_id)
+        .await
+        .unwrap();
+    drop(recorder);
+    let reply_id = f.reply_id.clone();
+    drop(f);
+
+    let db = Database::new(path.to_str().unwrap()).await.unwrap();
+    let message = db.get_message(&reply_id).await.unwrap().unwrap();
+    assert_eq!(message.outcome.as_deref(), Some("interrupted"));
 }

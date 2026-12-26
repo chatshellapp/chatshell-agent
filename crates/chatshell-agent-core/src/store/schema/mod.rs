@@ -164,6 +164,7 @@ pub async fn init_local_schema(pool: &SqlitePool) -> Result<()> {
     prompt_history::create_prompt_history_table(pool).await?;
     translation_history::create_translation_history_table(pool).await?;
     skills::create_skill_local_state_table(pool).await?;
+    super::live_replies::create_live_replies_table(pool).await?;
 
     Ok(())
 }
@@ -990,6 +991,7 @@ mod tests {
         let db = crate::store::Database {
             pool: std::sync::Arc::new(pool),
             local_pool: std::sync::Arc::new(fresh_pool().await),
+            live: std::sync::Arc::new(crate::store::live_replies::LiveOwner::detached()),
         };
         let search = db
             .create_search_result(CreateSearchResultRequest {

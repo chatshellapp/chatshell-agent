@@ -31,7 +31,10 @@
 //! the reply reads as one answer. A continuation never discards the reply.
 //!
 //! When the turn did not complete, the recorder writes how it ended on the
-//! message ([`ReplyOutcome`]); a completed turn clears it.
+//! message ([`ReplyOutcome`]); a completed turn clears it. From the turn's
+//! first output until then the outcome is `running` and the reply is listed
+//! as this process's ([`crate::store::live_replies`]), so a process killed
+//! mid-turn leaves a reply the next launch marks interrupted.
 //!
 //! A new reply's row that fails to write stays pending: each later output
 //! event retries it, the end makes three more attempts,
@@ -229,6 +232,10 @@ pub struct TurnRecorder {
     /// The host ended the turn (background time ran out, the app is going
     /// away) rather than the user: a stop records `interrupted`.
     system_stop: bool,
+    /// The reply is marked `running` and listed as this process's live
+    /// reply ([`crate::store::live_replies`]), from its first output until
+    /// its ending is saved.
+    live: bool,
 }
 
 /// What a continued reply already held.
@@ -311,6 +318,7 @@ impl TurnRecorder {
             images: Vec::new(),
             prior: None,
             system_stop: false,
+            live: false,
         }
     }
 
@@ -422,8 +430,9 @@ impl TurnRecorder {
                     | TurnEvent::ToolCallQueued { .. }
                     | TurnEvent::Image { .. }
             )
-        ) {
-            self.ensure_row().await;
+        ) && self.ensure_row().await
+        {
+            self.mark_live().await;
         }
         match event {
             RequestEvent::Turn(TurnEvent::TextDelta { text }) => {
@@ -514,6 +523,24 @@ impl TurnRecorder {
     /// Write the reply's final state. Calls still open end `cancelled`
     /// after a stop and `error` when the turn failed.
     pub async fn finish(mut self, end: TurnEnd<'_>) -> RecordedReply {
+        let saved = self.finish_reply(end).await;
+        // The ending replaced `running` (or the row is gone): the reply is
+        // no longer this process's to sweep. Kept listed when the ending
+        // failed to save, so the next launch marks it interrupted.
+        if self.live
+            && saved.1
+            && let Err(error) = self.db.release_live_reply(&self.message_id).await
+        {
+            tracing::warn!(
+                "📝 [recorder] Releasing {} failed: {error:#}",
+                self.message_id
+            );
+        }
+        saved.0
+    }
+
+    /// [`Self::finish`]'s writes; also whether the ending was saved.
+    async fn finish_reply(&mut self, end: TurnEnd<'_>) -> (RecordedReply, bool) {
         let result = match end {
             TurnEnd::Settled(result) => Some(result),
             TurnEnd::Failed | TurnEnd::Stopped => None,
@@ -552,23 +579,29 @@ impl TurnRecorder {
             // still cut off.
             let outcome =
                 ReplyOutcome::of(end, self.system_stop).or(Some(ReplyOutcome::Interrupted));
-            self.save_outcome(outcome).await;
+            let saved = self.save_outcome(outcome).await;
             self.notify().await;
-            return RecordedReply {
-                discarded: false,
-                tokens: self.prior.as_ref().and_then(|p| p.tokens),
-                images: Vec::new(),
-                error: None,
-            };
+            return (
+                RecordedReply {
+                    discarded: false,
+                    tokens: self.prior.as_ref().and_then(|p| p.tokens),
+                    images: Vec::new(),
+                    error: None,
+                },
+                saved,
+            );
         }
         if !has_output {
             self.discard().await;
-            return RecordedReply {
-                discarded: true,
-                tokens: None,
-                images: Vec::new(),
-                error: None,
-            };
+            return (
+                RecordedReply {
+                    discarded: true,
+                    tokens: None,
+                    images: Vec::new(),
+                    error: None,
+                },
+                true,
+            );
         }
 
         // Output that arrived only with the result (a provider that does
@@ -602,12 +635,15 @@ impl TurnRecorder {
                 "📝 [recorder] Reply {} was not saved: {error}",
                 self.message_id
             );
-            return RecordedReply {
-                discarded: false,
-                tokens,
-                images: std::mem::take(&mut self.images),
-                error: Some(error),
-            };
+            return (
+                RecordedReply {
+                    discarded: false,
+                    tokens,
+                    images: std::mem::take(&mut self.images),
+                    error: Some(error),
+                },
+                true,
+            );
         }
         let cancelled = match end {
             TurnEnd::Settled(result) => result.cancelled,
@@ -626,7 +662,8 @@ impl TurnRecorder {
         let content = self.joined(&content);
         self.save_content(&content, tokens).await;
         self.save_process_text(true).await;
-        self.save_outcome(ReplyOutcome::of(end, self.system_stop))
+        let saved = self
+            .save_outcome(ReplyOutcome::of(end, self.system_stop))
             .await;
         if let Err(error) = self.db.restamp_message(&self.message_id, None).await {
             tracing::warn!(
@@ -635,12 +672,15 @@ impl TurnRecorder {
             );
         }
         self.notify().await;
-        RecordedReply {
-            discarded: false,
-            tokens,
-            images: std::mem::take(&mut self.images),
-            error: None,
-        }
+        (
+            RecordedReply {
+                discarded: false,
+                tokens,
+                images: std::mem::take(&mut self.images),
+                error: None,
+            },
+            saved,
+        )
     }
 
     /// The row of the call the turn reports as `id`.
@@ -689,19 +729,40 @@ impl TurnRecorder {
         }
     }
 
-    async fn save_outcome(&self, outcome: Option<ReplyOutcome>) {
+    /// Save how the turn ended; `false` when the write failed.
+    async fn save_outcome(&self, outcome: Option<ReplyOutcome>) -> bool {
         if self.pending.is_some() {
-            return;
+            return true;
         }
-        if let Err(error) = self
+        match self
             .db
             .set_message_outcome(&self.message_id, outcome.map(ReplyOutcome::as_str))
             .await
         {
-            tracing::warn!(
-                "📝 [recorder] Saving the outcome of {} failed: {error:#}",
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    "📝 [recorder] Saving the outcome of {} failed: {error:#}",
+                    self.message_id
+                );
+                false
+            }
+        }
+    }
+
+    /// On the first output with the row written: mark the reply `running`
+    /// and list it as this process's, so a process killed mid-turn leaves
+    /// it for the next launch to mark interrupted.
+    async fn mark_live(&mut self) {
+        if self.live {
+            return;
+        }
+        match self.db.track_live_reply(&self.message_id).await {
+            Ok(()) => self.live = true,
+            Err(error) => tracing::warn!(
+                "📝 [recorder] Marking {} as running failed: {error:#}",
                 self.message_id
-            );
+            ),
         }
     }
 
