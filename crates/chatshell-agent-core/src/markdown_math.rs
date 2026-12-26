@@ -113,7 +113,7 @@ pub fn math_from_url(url: &str) -> Option<String> {
 
 /// The opening run of a code fence: up to three spaces, then three or more
 /// backticks or tildes.
-fn fence_run(line: &str) -> Option<(char, usize)> {
+pub(crate) fn fence_run(line: &str) -> Option<(char, usize)> {
     let rest = line.trim_start_matches(' ');
     if line.len() - rest.len() > 3 {
         return None;

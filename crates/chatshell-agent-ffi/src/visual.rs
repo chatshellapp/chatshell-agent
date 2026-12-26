@@ -283,3 +283,18 @@ pub fn rewrite_markdown_math(markdown: String) -> String {
 pub fn markdown_math_from_url(url: String) -> Option<String> {
     core::markdown_math::math_from_url(&url)
 }
+
+// ---------------------------------------------------------------------------
+// Chunks (core `markdown_chunks`)
+// ---------------------------------------------------------------------------
+
+/// Long Markdown as runs of whole top-level blocks, each drawn as its own
+/// item of a lazy list; joined, they are the original text. While the text
+/// streams, only the last run changes. Short text is one run.
+#[uniffi::export]
+pub fn split_markdown_chunks(markdown: String) -> Vec<String> {
+    core::markdown_chunks::split_chunks(&markdown, core::markdown_chunks::CHUNK_TARGET_BYTES)
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
