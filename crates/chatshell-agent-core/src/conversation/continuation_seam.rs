@@ -9,6 +9,12 @@
 //! removes text that repeats the end of the reply, and adds the space a new
 //! word or sentence needs. After the seam it passes text through unchanged.
 //!
+//! Shown the reply's whole text, a model often leaves out the space a new
+//! word needs, and that cannot be told from a word cut mid-way. So the
+//! continuation request asks it to start by writing the reply's last words
+//! again ([`restated_words`]): the seam removes them, and what follows keeps
+//! the model's own spacing.
+//!
 //! It holds back only while the text so far could still turn out to repeat
 //! the reply's end, so most continuations stream without delay.
 
@@ -23,6 +29,48 @@ const MIN_OVERLAP_CHARS: usize = 12;
 /// bytes; past it the text goes out as it is.
 const MAX_HELD_BYTES: usize = 1024;
 
+/// How many characters a continuation request asks the model to write
+/// again, at least, when the last line has them.
+const RESTATED_MIN_CHARS: usize = 20;
+
+/// The most characters it asks for: a longer last word (a URL) is not
+/// worth repeating.
+const RESTATED_MAX_CHARS: usize = 120;
+
+/// The last words of `text` a continuation request asks the model to
+/// write again before it goes on: the seam removes them, and what follows
+/// keeps the model's own spacing, which tells a word cut mid-way from one
+/// that was finished. The shortest end of the last line from a word start
+/// with at least [`RESTATED_MIN_CHARS`] characters, or the whole line when
+/// it is shorter, without trailing spaces; empty when the text ends with a
+/// line break (nothing to join) or a longer word.
+pub fn restated_words(text: &str) -> &str {
+    if text.ends_with('\n') {
+        return "";
+    }
+    let line = text[text.rfind('\n').map_or(0, |index| index + 1)..].trim_end();
+    let mut previous = None;
+    let word_starts: Vec<usize> = line
+        .char_indices()
+        .filter_map(|(index, c)| {
+            let starts = previous.is_none_or(is_boundary) && !c.is_whitespace();
+            previous = Some(c);
+            starts.then_some(index)
+        })
+        .collect();
+    let words = word_starts
+        .iter()
+        .rev()
+        .map(|&start| &line[start..])
+        .find(|words| words.chars().count() >= RESTATED_MIN_CHARS)
+        .or_else(|| word_starts.first().map(|&start| &line[start..]))
+        .unwrap_or("");
+    if words.chars().count() > RESTATED_MAX_CHARS {
+        return "";
+    }
+    words
+}
+
 /// Fixes the start of a continuation's text; see the module docs.
 #[derive(Debug)]
 pub struct ContinuationSeam {
@@ -31,6 +79,9 @@ pub struct ContinuationSeam {
     /// Whether the reply's text ended right after a word start, so the
     /// whole tail counts as a word boundary.
     tail_starts_at_boundary: bool,
+    /// The words the request asked the model to write again
+    /// ([`restated_words`]); removed at any length.
+    restated: String,
     held: String,
     done: bool,
 }
@@ -55,6 +106,7 @@ impl ContinuationSeam {
         Some(Self {
             tail: reply_text[start..].to_string(),
             tail_starts_at_boundary,
+            restated: restated_words(reply_text).to_string(),
             held: String::new(),
             done: false,
         })
@@ -94,13 +146,21 @@ impl ContinuationSeam {
         let trimmed = rest.trim_start();
         let mut repeated = false;
         let mut text = rest;
-        match self.overlap(trimmed) {
-            Overlap::Repeats(len) => {
-                text = &trimmed[len..];
-                repeated = true;
+        let restated = self.restated.as_str();
+        if !restated.is_empty() && trimmed.starts_with(restated) {
+            text = &trimmed[restated.len()..];
+            repeated = true;
+        } else if !restated.is_empty() && restated.starts_with(trimmed) && !end {
+            return None;
+        } else {
+            match self.overlap(trimmed) {
+                Overlap::Repeats(len) => {
+                    text = &trimmed[len..];
+                    repeated = true;
+                }
+                Overlap::MayRepeat if !end => return None,
+                Overlap::MayRepeat | Overlap::None => {}
             }
-            Overlap::MayRepeat if !end => return None,
-            Overlap::MayRepeat | Overlap::None => {}
         }
         // A removed repetition with nothing after it yet: what follows
         // still needs its join fixed.
@@ -108,10 +168,24 @@ impl ContinuationSeam {
             return None;
         }
         let mut out = String::new();
-        if needs_space(&self.tail, text, had_ellipsis || repeated) {
+        if repeated {
+            // The model wrote the reply's end again, as its request asks
+            // ([`restated_words`]): what follows is spaced as the model
+            // spaced it, mid-word or not.
+            let text = if self.tail.ends_with(char::is_whitespace) {
+                text.trim_start()
+            } else {
+                text
+            };
+            out.push_str(text);
+            self.done = true;
+            self.held.clear();
+            return Some(out);
+        }
+        if needs_space(&self.tail, text, had_ellipsis) {
             out.push(' ');
         }
-        out.push_str(if had_ellipsis || repeated {
+        out.push_str(if had_ellipsis {
             text.trim_start()
         } else {
             text
@@ -359,5 +433,63 @@ mod tests {
     #[test]
     fn a_reply_without_text_has_no_seam() {
         assert!(ContinuationSeam::after("  \n").is_none());
+    }
+
+    #[test]
+    fn the_last_words_written_again_keep_the_models_spacing() {
+        let reply = "Its light was the only sound that mattered in the";
+        // Asked to write them again, the model shows the join itself.
+        assert_eq!(
+            join(reply, &["mattered in", " the", " vast night."]),
+            format!("{reply} vast night.")
+        );
+        let reply = "Beyond the cliffs rose the distant mount";
+        assert_eq!(
+            join(reply, &["rose the distant mountains."]),
+            "Beyond the cliffs rose the distant mountains."
+        );
+        let reply = "He waited for the morning tide, ";
+        assert_eq!(
+            join(reply, &["for the morning tide, then slept."]),
+            format!("{reply}then slept.")
+        );
+    }
+
+    #[test]
+    fn short_words_written_again_are_removed_too() {
+        let reply = "The storm broke.\n\nThe first";
+        assert_eq!(
+            join(reply, &["The fi", "rst", " sign was a flare."]),
+            format!("{reply} sign was a flare.")
+        );
+        assert_eq!(
+            join("The mount", &["The mountains rose."]),
+            "The mountains rose."
+        );
+        // Another start goes through the usual rules.
+        assert_eq!(
+            join(reply, &[" light went out."]),
+            format!("{reply} light went out.")
+        );
+    }
+
+    #[test]
+    fn the_words_to_write_again_end_the_last_line() {
+        assert_eq!(
+            restated_words("It was the only sound that mattered in the"),
+            "that mattered in the"
+        );
+        // A short last line is asked for whole.
+        assert_eq!(
+            restated_words("First line.\n\nThe distant mount"),
+            "The distant mount"
+        );
+        assert_eq!(restated_words("Found the "), "Found the");
+        assert_eq!(restated_words("A list:\n"), "", "nothing to join");
+        assert_eq!(restated_words(&format!("see {}", "x".repeat(130))), "");
+        assert_eq!(
+            restated_words("He saw it: the lamp, burning bright"),
+            "lamp, burning bright"
+        );
     }
 }

@@ -879,6 +879,36 @@ async fn a_continuation_joins_the_text_the_reply_ends_with() {
 }
 
 #[tokio::test]
+async fn a_continuation_saves_its_joined_text_not_the_results() {
+    let f = fixture().await;
+    run(&f, &[text("Dawn was not")], Some(&result("Dawn was not"))).await;
+
+    // The session streams the seam's fixed text; the result still holds
+    // the model's own.
+    let mut recorder = TurnRecorder::continuing(f.db.clone(), &f.reply_id)
+        .await
+        .unwrap();
+    recorder.record(&text(" the moment.")).await;
+    recorder
+        .finish(TurnEnd::Settled(&result("the moment.")))
+        .await;
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    assert_eq!(message.content, "Dawn was not the moment.");
+
+    // Text that came only with the result is joined the same way.
+    let f = fixture().await;
+    run(&f, &[text("Dawn was not")], Some(&result("Dawn was not"))).await;
+    let recorder = TurnRecorder::continuing(f.db.clone(), &f.reply_id)
+        .await
+        .unwrap();
+    recorder
+        .finish(TurnEnd::Settled(&result("...the moment.")))
+        .await;
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    assert_eq!(message.content, "Dawn was not the moment.");
+}
+
+#[tokio::test]
 async fn a_reply_ending_on_a_tool_call_has_no_seam() {
     let f = fixture().await;
     run(&f, &[text("Looking. "), queued("t1")], None).await;

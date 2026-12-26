@@ -350,7 +350,7 @@ pub fn continuation_note(
     let mut note = format!(
         "[ChatShell note, not a message from the user] {cause} The user already saw everything \
          above. Continue exactly where it stopped, mid-sentence if that is where the cut \
-         happened. Do not repeat, restate or summarize what you already wrote. A tool call \
+         happened. Do not start over or summarize what you already wrote. A tool call \
          marked as interrupted may or may not have run: check its effect before running it \
          again. If the request is already done, say so in one short line."
     );
@@ -363,10 +363,23 @@ pub fn continuation_note(
         let quoted = &tail[start..];
         let ellipsis = if start > 0 { "\u{2026}" } else { "" };
         note.push_str(&format!(
-            " Your text so far ends with: \"{ellipsis}{quoted}\". Write only what comes next: \
-             do not start with an ellipsis or repeat those words. If the cut came mid-word, \
-             finish the word; otherwise start with the space or line break the text needs."
+            " Your text so far ends with: \"{ellipsis}{quoted}\"."
         ));
+        // Written again, the last words show how what follows joins them
+        // (mid-word or after a space); the continuation's seam removes them.
+        let restate = crate::conversation::continuation_seam::restated_words(tail);
+        if restate.is_empty() {
+            note.push_str(
+                " Write only what comes next: do not start with an ellipsis or repeat those \
+                 words. If the cut came mid-word, finish the word; otherwise start with the \
+                 space or line break the text needs.",
+            );
+        } else {
+            note.push_str(&format!(
+                " Start your reply with its last words written again exactly, \"{restate}\", \
+                 then go on from there. Do not start with an ellipsis."
+            ));
+        }
     }
     if outcome == Some(ReplyOutcome::OutputLimited) {
         note.push_str(" Break the remaining work into smaller pieces.");
@@ -911,8 +924,25 @@ mod tests {
         let note = &continuation.messages[1].content;
         assert!(note.starts_with("[ChatShell note, not a message from the user]"));
         assert!(note.contains("cut off"));
-        assert!(note.contains("Do not repeat"));
+        assert!(note.contains("Do not start over"));
         assert!(note.contains("ends with: \"Once upon a\""), "{note}");
+        assert!(
+            note.contains("written again exactly, \"Once upon a\""),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn the_note_asks_for_the_last_words_again() {
+        let note = continuation_note(None, Some("It was the only sound that mattered in the"));
+        assert!(
+            note.contains("written again exactly, \"that mattered in the\""),
+            "{note}"
+        );
+        assert!(!note.contains("finish the word"), "{note}");
+        // Nothing to join after a line break: the plain instruction.
+        let note = continuation_note(None, Some("Steps:\n"));
+        assert!(note.contains("finish the word"), "{note}");
     }
 
     #[test]

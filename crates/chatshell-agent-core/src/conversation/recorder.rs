@@ -582,10 +582,32 @@ impl TurnRecorder {
             TurnEnd::Failed | TurnEnd::Stopped => None,
         };
         let parsed = crate::thinking::parse_thinking_content(&self.text);
-        let content = result
+        let from_result = result
             .map(|r| r.content.clone())
-            .filter(|c| !c.trim().is_empty())
-            .unwrap_or(parsed.content);
+            .filter(|c| !c.trim().is_empty());
+        let content = match (&self.prior, from_result) {
+            // A continuation's streamed text went through its seam; the
+            // result's text did not, so it would undo the join.
+            // Its leading space is part of the join: keep the text untrimmed.
+            (Some(_), _) if !parsed.content.trim().is_empty() => {
+                if parsed.thinking_content.is_some() {
+                    parsed.content
+                } else {
+                    self.text.clone()
+                }
+            }
+            (Some(prior), Some(text)) => {
+                match super::continuation_seam::ContinuationSeam::after(&prior.content) {
+                    Some(mut seam) => {
+                        let mut joined = seam.push(&text);
+                        joined.push_str(&seam.flush());
+                        joined
+                    }
+                    None => text,
+                }
+            }
+            (_, from_result) => from_result.unwrap_or(parsed.content),
+        };
         let reasoning = result
             .and_then(|r| r.reasoning.clone())
             .or_else(|| (!self.reasoning.trim().is_empty()).then(|| self.reasoning.clone()))
