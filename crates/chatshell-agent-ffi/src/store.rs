@@ -92,6 +92,9 @@ pub struct StoredMessage {
     /// replies written before it was recorded. A reply's header shows it
     /// first.
     pub duration_ms: Option<i64>,
+    /// How fast the model generated the reply, summed over the runs that
+    /// wrote it; `None` for user messages and replies nothing was timed for.
+    pub generation: Option<crate::generation_speed::GenerationSpeed>,
 }
 
 impl From<Message> for StoredMessage {
@@ -107,6 +110,7 @@ impl From<Message> for StoredMessage {
             created_at: value.created_at,
             outcome: value.outcome,
             duration_ms: value.duration_ms,
+            generation: value.generation.map(Into::into),
         }
     }
 }
@@ -3359,6 +3363,7 @@ mod tests {
             cancelled: false,
             output_limited: false,
             interrupted: None,
+            speed: None,
         });
 
         assert!(!saved.discarded);

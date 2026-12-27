@@ -1075,3 +1075,56 @@ async fn a_continuation_that_adds_nothing_keeps_the_duration() {
     let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
     assert_eq!(message.duration_ms, Some(40_000));
 }
+
+#[tokio::test]
+async fn generation_speed_is_saved_and_a_continuation_adds_to_it() {
+    use crate::conversation::speed::GenerationSpeed;
+    let f = fixture().await;
+    let first = TurnResult {
+        output_limited: true,
+        speed: Some(GenerationSpeed {
+            output_tokens: 100,
+            generation_ms: 1000,
+            first_token_ms: Some(250),
+            estimated: false,
+        }),
+        ..result("Part one")
+    };
+    run(&f, &[text("Part one")], Some(&first)).await;
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    assert_eq!(message.generation, first.speed);
+
+    let mut recorder = TurnRecorder::continuing(f.db.clone(), &f.reply_id)
+        .await
+        .unwrap();
+    recorder.record(&text(" and two")).await;
+    let next = TurnResult {
+        speed: Some(GenerationSpeed {
+            output_tokens: 50,
+            generation_ms: 1000,
+            first_token_ms: Some(800),
+            estimated: true,
+        }),
+        ..result(" and two")
+    };
+    recorder.finish(TurnEnd::Settled(&next)).await;
+
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    assert_eq!(
+        message.generation,
+        Some(GenerationSpeed {
+            output_tokens: 150,
+            generation_ms: 2000,
+            first_token_ms: Some(250),
+            estimated: true,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_reply_with_nothing_timed_saves_no_speed() {
+    let f = fixture().await;
+    run(&f, &[text("Hi")], Some(&result("Hi"))).await;
+    let message = f.db.get_message(&f.reply_id).await.unwrap().unwrap();
+    assert_eq!(message.generation, None);
+}

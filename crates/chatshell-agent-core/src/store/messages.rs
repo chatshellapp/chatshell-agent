@@ -4,6 +4,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use super::Database;
+use crate::conversation::speed::GenerationSpeed;
 use crate::store::models::{
     ConversationSearchResult, CreateMessageRequest, Message, MessageSearchResult, ReplySender,
     SiblingGroup,
@@ -140,7 +141,7 @@ impl Database {
     pub async fn get_message(&self, id: &str) -> Result<Option<Message>> {
         let row = sqlx::query(
             "SELECT id, conversation_id, parent_id, sender_type, sender_id, content, tokens,
-                    created_at, outcome, duration_ms
+                    created_at, outcome, duration_ms, generation
              FROM messages WHERE id = ? AND deleted_at IS NULL",
         )
         .bind(id)
@@ -159,6 +160,9 @@ impl Database {
                 created_at: row.get("created_at"),
                 outcome: row.get("outcome"),
                 duration_ms: row.get("duration_ms"),
+                generation: GenerationSpeed::from_json(
+                    row.get::<Option<String>, _>("generation").as_deref(),
+                ),
             })),
             None => Ok(None),
         }
@@ -203,7 +207,7 @@ impl Database {
              )
              SELECT msg.id, msg.conversation_id, msg.parent_id, msg.sender_type,
                     msg.sender_id, msg.content, msg.tokens, msg.created_at, msg.outcome,
-                    msg.duration_ms
+                    msg.duration_ms, msg.generation
              FROM messages msg JOIN chain ON msg.id = chain.id
              ORDER BY chain.depth DESC, msg.created_at ASC, msg.id ASC",
         ))
@@ -224,6 +228,9 @@ impl Database {
                 created_at: row.get("created_at"),
                 outcome: row.get("outcome"),
                 duration_ms: row.get("duration_ms"),
+                generation: GenerationSpeed::from_json(
+                    row.get::<Option<String>, _>("generation").as_deref(),
+                ),
             })
             .collect();
 
@@ -525,6 +532,22 @@ impl Database {
             "UPDATE messages SET outcome = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
         )
         .bind(outcome)
+        .bind(&now)
+        .bind(id)
+        .execute(self.pool.as_ref())
+        .await?;
+        Ok(())
+    }
+
+    /// Record how fast the model generated a reply
+    /// ([`Message::generation`]). Stamps `updated_at` so the change syncs.
+    pub async fn set_message_generation(&self, id: &str, speed: &GenerationSpeed) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE messages SET generation = ?, updated_at = ?
+             WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(speed.to_json())
         .bind(&now)
         .bind(id)
         .execute(self.pool.as_ref())

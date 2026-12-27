@@ -32,6 +32,7 @@ pub mod request;
 pub mod run_ending;
 pub mod session;
 pub mod skills;
+pub mod speed;
 pub mod unknown_tool;
 
 use futures::StreamExt;
@@ -145,6 +146,8 @@ pub struct TurnResult {
     /// API reasoning, or the XML thinking content when the API sent none.
     pub reasoning: Option<String>,
     pub usage: TurnUsage,
+    /// How fast the model generated, over the turn's model calls.
+    pub speed: Option<speed::GenerationSpeed>,
     /// The turn was stopped by the cancellation token or the sink.
     pub cancelled: bool,
     /// The last model call stopped at `max_tokens`; the reply is partial.
@@ -254,6 +257,40 @@ macro_rules! stream_error {
     };
 }
 
+/// Feed a stream item to the turn's [`speed::SpeedMeter`].
+fn time_output<E>(
+    meter: &mut speed::SpeedMeter,
+    call_start: &speed::CallStartHook,
+    item: &Result<MultiTurnStreamItem, E>,
+) {
+    let now = std::time::Instant::now();
+    let request_at = call_start.latest();
+    match item {
+        Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(event))) => match event {
+            StreamEvent::Text { text, .. } => meter.output(now, request_at, text, false),
+            StreamEvent::Reasoning { text, .. } => meter.output(now, request_at, text, true),
+            StreamEvent::Arguments { json, .. } => meter.output(now, request_at, json, false),
+            StreamEvent::End { content, .. } => {
+                let (text, reasoning) = match content {
+                    AssistantContent::Text(text) => (text.text.clone(), false),
+                    AssistantContent::Reasoning(reasoning) => (reasoning.text.clone(), true),
+                    AssistantContent::ToolCall(call) => (
+                        serde_json::to_string(&call.function.arguments).unwrap_or_default(),
+                        false,
+                    ),
+                    _ => (String::new(), false),
+                };
+                meter.part_ended(now, request_at, &text, reasoning);
+            }
+            _ => {}
+        },
+        Ok(MultiTurnStreamItem::CompletionCall(call)) => {
+            meter.call_finished(now, request_at, &call.usage)
+        }
+        _ => {}
+    }
+}
+
 /// Run one turn of `agent` over `prompt` and `history`.
 ///
 /// Errors only when the turn produced no output before failing; otherwise
@@ -289,6 +326,9 @@ pub async fn run_turn(
     }
     // After the final-call hook, which ends the turn on any call it rejects.
     request = request.add_hook(unknown_tool::UnknownToolHook::default());
+    let call_start = speed::CallStartHook::default();
+    request = request.add_hook(call_start.clone());
+    let mut meter = speed::SpeedMeter::new(std::time::Instant::now());
     let mut stream = request.stream();
 
     let mut full_content = String::new();
@@ -331,6 +371,8 @@ pub async fn run_turn(
                 }
             }
         };
+
+        time_output(&mut meter, &call_start, &result);
 
         let mut emit = |event: TurnEvent| -> bool {
             if sink.emit(event) {
@@ -637,10 +679,22 @@ pub async fn run_turn(
         full_reasoning.len(),
         reasoning.is_some()
     );
+    let speed = meter.finish(std::time::Instant::now());
+    if let Some(speed) = &speed {
+        tracing::info!(
+            "⚡ [{}] Generation: {} output tokens in {} ms{}, first token {:?} ms",
+            log_prefix,
+            speed.output_tokens,
+            speed.generation_ms,
+            if speed.estimated { " (estimated)" } else { "" },
+            speed.first_token_ms
+        );
+    }
     Ok(TurnResult {
         content: parsed.content,
         reasoning,
         usage,
+        speed,
         cancelled,
         output_limited: output_limited && !cancelled,
         interrupted,

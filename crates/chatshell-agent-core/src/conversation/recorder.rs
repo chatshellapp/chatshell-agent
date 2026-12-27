@@ -265,6 +265,10 @@ struct PriorReply {
     ///
     /// [`Message::duration_ms`]: crate::store::models::Message::duration_ms
     duration_ms: Option<i64>,
+    /// How fast the runs that wrote it generated ([`Message::generation`]).
+    ///
+    /// [`Message::generation`]: crate::store::models::Message::generation
+    generation: Option<super::speed::GenerationSpeed>,
 }
 
 /// How a reply's turn ended when it did not complete, saved on the message
@@ -392,6 +396,7 @@ impl TurnRecorder {
             tokens: message.tokens,
             tool_calls: steps.tool_calls.len(),
             duration_ms: message.duration_ms,
+            generation: message.generation,
         });
         recorder.tools = steps.tool_calls;
         Ok(recorder)
@@ -729,6 +734,21 @@ impl TurnRecorder {
 
         let content = self.joined(&content);
         self.save_content(&content, tokens).await;
+        let generation = super::speed::merge_speed(
+            self.prior.as_ref().and_then(|p| p.generation),
+            result.and_then(|r| r.speed),
+        );
+        if let Some(generation) = generation
+            && let Err(error) = self
+                .db
+                .set_message_generation(&self.message_id, &generation)
+                .await
+        {
+            tracing::warn!(
+                "📝 [recorder] Saving the generation speed of {} failed: {error:#}",
+                self.message_id
+            );
+        }
         self.save_process_text(true).await;
         let saved = self
             .save_outcome(ReplyOutcome::of(end, self.system_stop))

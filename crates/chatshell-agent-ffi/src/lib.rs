@@ -12,6 +12,7 @@ mod conversions;
 mod delta_batch;
 mod documents;
 mod environment_prompt;
+mod generation_speed;
 mod image_question;
 mod language_detect;
 mod link_attachments;
