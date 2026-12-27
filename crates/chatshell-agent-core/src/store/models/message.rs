@@ -38,6 +38,13 @@ pub struct Message {
     #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
     #[sqlx(default)]
     pub duration_ms: Option<i64>,
+    /// How fast the model generated the reply, summed over the runs that
+    /// wrote it (`messages.generation`, JSON). `None` for user messages and
+    /// replies nothing could be timed for.
+    #[cfg_attr(feature = "ts", ts(optional))]
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<crate::conversation::speed::GenerationSpeed>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

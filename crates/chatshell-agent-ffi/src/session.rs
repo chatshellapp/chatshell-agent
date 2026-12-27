@@ -389,6 +389,8 @@ pub enum TurnEvent {
         output_limited: bool,
         /// The provider error that ended the turn after partial output.
         interrupted: Option<String>,
+        /// How fast the model generated, over the turn's model calls.
+        speed: Option<crate::generation_speed::GenerationSpeed>,
     },
     Failed {
         kind: TurnFailureKind,
@@ -543,6 +545,7 @@ impl TurnEvent {
                 cancelled,
                 output_limited,
                 interrupted,
+                speed,
             } => Some(chatshell_agent_core::conversation::TurnResult {
                 content,
                 reasoning,
@@ -550,6 +553,7 @@ impl TurnEvent {
                     input_tokens,
                     output_tokens,
                 },
+                speed: speed.map(Into::into),
                 cancelled,
                 output_limited,
                 interrupted,
@@ -615,6 +619,7 @@ impl From<SessionEvent> for TurnEvent {
                 cancelled: result.cancelled,
                 output_limited: result.output_limited,
                 interrupted: result.interrupted,
+                speed: result.speed.map(Into::into),
             },
             SessionEvent::Failed(error) => failure(error),
             SessionEvent::Recorded(recorded) => Self::ReplyRecorded {

@@ -637,6 +637,41 @@ async fn usage_is_summed_over_every_model_call_of_the_turn() {
 }
 
 #[tokio::test]
+async fn speed_counts_every_model_calls_reported_output() {
+    let (result, _) = record(
+        vec![
+            vec![
+                tool_call_event("call-1", "echo", json!({"text": "first"})),
+                final_event_with_usage(100, 10),
+            ],
+            vec![
+                text_event("Do"),
+                text_event("ne"),
+                final_event_with_usage(200, 30),
+            ],
+        ],
+        true,
+    )
+    .await;
+    let speed = result.expect("turn succeeds").speed.expect("timed");
+    assert_eq!(speed.output_tokens, 40);
+    assert!(speed.generation_ms >= 1);
+    assert!(!speed.estimated);
+}
+
+#[tokio::test]
+async fn speed_is_estimated_when_the_provider_reports_no_usage() {
+    let (result, _) = record(
+        vec![vec![text_event("abcd"), text_event("efgh"), final_event()]],
+        false,
+    )
+    .await;
+    let speed = result.expect("turn succeeds").speed.expect("timed");
+    assert_eq!(speed.output_tokens, 2);
+    assert!(speed.estimated);
+}
+
+#[tokio::test]
 async fn a_refusal_with_text_is_the_reply_not_a_failure() {
     let (result, events) = record(
         vec![vec![

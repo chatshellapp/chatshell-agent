@@ -154,6 +154,7 @@ mod tests {
             cancelled: false,
             output_limited: false,
             interrupted: None,
+            speed: None,
         }
     }
 

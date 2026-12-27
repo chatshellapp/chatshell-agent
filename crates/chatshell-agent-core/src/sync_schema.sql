@@ -201,6 +201,7 @@ CREATE TABLE IF NOT EXISTS messages (
     deleted_at TEXT,
     outcome TEXT,
     duration_ms INTEGER,
+    generation TEXT,
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
 
