@@ -31,6 +31,7 @@ pub mod markdown_chunks;
 pub mod markdown_math;
 pub mod mcp;
 pub mod mermaid_theme;
+pub mod message_preview;
 pub mod model_capabilities;
 pub mod model_logo;
 pub mod mxc_launch;

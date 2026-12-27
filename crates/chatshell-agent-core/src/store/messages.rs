@@ -4,6 +4,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use super::Database;
+use crate::message_preview::preview;
 use crate::store::models::{
     ConversationSearchResult, CreateMessageRequest, Message, MessageSearchResult, ReplySender,
     SiblingGroup,
@@ -966,7 +967,7 @@ impl Database {
                 id: r.id,
                 title: r.title,
                 updated_at: r.updated_at,
-                last_message: r.last_message,
+                last_message: r.last_message.map(|m| preview(&m)),
             })
             .collect();
 

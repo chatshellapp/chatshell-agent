@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use super::Database;
+use crate::message_preview::preview;
 
 /// Title of the throwaway conversation the translation panel streams
 /// through (`translationStore.ts`). It lives only for one translation and
@@ -138,7 +139,9 @@ impl Database {
                 created_at: row.get("created_at"),
                 updated_at: row.get("updated_at"),
                 active_message_id: row.get("active_message_id"),
-                last_message: row.get("last_message"),
+                last_message: row
+                    .get::<Option<String>, _>("last_message")
+                    .map(|m| preview(&m)),
             })),
             None => Ok(None),
         }
@@ -176,7 +179,9 @@ impl Database {
                 created_at: row.get("created_at"),
                 updated_at: row.get("updated_at"),
                 active_message_id: row.get("active_message_id"),
-                last_message: row.get("last_message"),
+                last_message: row
+                    .get::<Option<String>, _>("last_message")
+                    .map(|m| preview(&m)),
             })
             .collect();
 
@@ -1139,6 +1144,29 @@ mod tests {
                 .as_deref(),
             Some("hello")
         );
+    }
+
+    #[tokio::test]
+    async fn last_message_is_a_plain_text_preview() {
+        let (db, _dir) = test_db().await;
+        let conv = new_conversation(&db, "markets").await;
+        add_message(
+            &db,
+            &conv.id,
+            "### Last full week\n\n| Index | Change |\n|---|---|\n| DAX | -0.4% |",
+        )
+        .await;
+        let expected = format!(
+            "Last full week [{}]",
+            crate::message_preview::BlockLabel::Table.marker()
+        );
+        let expected = Some(expected.as_str());
+        let got = db.get_conversation(&conv.id).await.unwrap().unwrap();
+        assert_eq!(got.last_message.as_deref(), expected);
+        let listed = db.list_conversations().await.unwrap();
+        assert_eq!(listed[0].last_message.as_deref(), expected);
+        let found = db.search_conversations("markets", 10).await.unwrap();
+        assert_eq!(found[0].last_message.as_deref(), expected);
     }
 
     #[tokio::test]

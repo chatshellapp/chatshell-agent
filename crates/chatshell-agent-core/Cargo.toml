@@ -77,6 +77,8 @@ ts-rs = { version = "12", features = ["serde-json-impl"], optional = true }
 uuid.workspace = true
 zstd.workspace = true
 blake3 = "1"
+# Plain-text conversation-list previews of Markdown messages.
+pulldown-cmark = { version = "0.13.6", default-features = false }
 
 # Reading the bash process's own working directory (proc_pidinfo on macOS);
 # process-group kills of PowerShell command trees (all Unix).
