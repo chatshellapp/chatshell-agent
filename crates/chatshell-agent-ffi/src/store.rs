@@ -36,7 +36,8 @@ impl From<anyhow::Error> for StoreError {
 }
 
 /// A conversation row, with the beginning of its newest live message on
-/// the active branch (the list preview, [`PREVIEW_CHARS`] characters).
+/// the active branch as plain text (the list preview, see
+/// [`chatshell_agent_core::message_preview`]).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct StoredConversation {
     pub id: String,
@@ -47,17 +48,6 @@ pub struct StoredConversation {
     pub last_message: Option<String>,
 }
 
-/// Characters of the newest message a list row shows. The list refreshes
-/// on every write, and a long reply streaming in should not travel whole.
-pub const PREVIEW_CHARS: usize = 300;
-
-fn preview(text: String) -> String {
-    match text.char_indices().nth(PREVIEW_CHARS) {
-        Some((cut, _)) => text[..cut].to_string(),
-        None => text,
-    }
-}
-
 impl From<Conversation> for StoredConversation {
     fn from(value: Conversation) -> Self {
         Self {
@@ -66,7 +56,7 @@ impl From<Conversation> for StoredConversation {
             active_message_id: value.active_message_id,
             created_at: value.created_at,
             updated_at: value.updated_at,
-            last_message: value.last_message.map(preview),
+            last_message: value.last_message,
         }
     }
 }
@@ -2584,7 +2574,7 @@ impl ChatShellStore {
                     id: row.id,
                     title: row.title,
                     updated_at: row.updated_at,
-                    last_message: row.last_message.map(preview),
+                    last_message: row.last_message,
                 })
                 .collect(),
         )
@@ -3670,6 +3660,24 @@ mod tests {
     }
 
     #[test]
+    fn previews_show_markdown_as_plain_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let conversation = store.create_conversation(None, "t".into()).unwrap();
+        store
+            .create_message(user_message(
+                &conversation.id,
+                "### Weekly *performance*\n\n- S&P 500: **+1.2%**",
+            ))
+            .unwrap();
+        let listed = store.conversations().unwrap();
+        assert_eq!(
+            listed[0].last_message.as_deref(),
+            Some("Weekly performance S&P 500: +1.2%")
+        );
+    }
+
+    #[test]
     fn previews_carry_only_the_beginning_of_a_long_reply() {
         let dir = tempfile::tempdir().unwrap();
         let store = open(&dir);
@@ -3680,7 +3688,10 @@ mod tests {
             .unwrap();
         let listed = store.conversations().unwrap();
         let preview = listed[0].last_message.clone().unwrap();
-        assert_eq!(preview.chars().count(), PREVIEW_CHARS);
+        assert_eq!(
+            preview.chars().count(),
+            chatshell_agent_core::message_preview::PREVIEW_CHARS
+        );
     }
 
     #[test]
